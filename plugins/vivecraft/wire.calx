@@ -1,0 +1,251 @@
+/// Vivecraft's messages on `vivecraft:data`, network versions 0 to 10. Integers and floats are
+/// big-endian and a string has its length before it as a VarInt. A message starts with its number.
+import std.bytes.{f32_be, put_f32_be, put_u64_be}
+import space.{Pose, Quat, V3}
+
+pub const VERSION: u8 = 0
+pub const REQUEST_DATA: u8 = 1
+pub const WORLD_SCALE: u8 = 5
+pub const DRAW: u8 = 6
+pub const UBER: u8 = 8
+pub const TELEPORT: u8 = 9
+pub const CLIMBING: u8 = 10
+pub const SETTING_OVERRIDE: u8 = 11
+pub const HEIGHT: u8 = 12
+pub const ACTIVE_PART: u8 = 13
+pub const CRAWL: u8 = 14
+pub const NETWORK_VERSION: u8 = 15
+pub const VR_SWITCHING: u8 = 16
+pub const VR_ACTIVE: u8 = 17
+pub const VR_STATE: u8 = 18
+pub const DUAL_WIELDING: u8 = 19
+pub const DAMAGE_DIRECTION: u8 = 22
+pub const ATTACK_WHILE_BLOCKING: u8 = 23
+
+/// The network versions the plugin speaks, and the ones that brought what it answers differently.
+pub const NEWEST: i32 = 10
+pub const DUAL_WIELDING_SINCE: i32 = 2
+pub const FULL_BODY_SINCE: i32 = 1
+pub const OPTIONS_SINCE: i32 = 7
+
+/// Body parts, by their number in a message.
+pub const MAIN_HAND: u8 = 0
+pub const OFF_HAND: u8 = 1
+pub const HEAD: u8 = 9
+
+// The bytes a pose takes: three floats of position and four of rotation.
+const POSE: usize = 28
+
+/// What a client says of itself as it joins, and again after every respawn and change of world.
+pub struct Hello {
+    pub name: String
+    pub vr: bool
+    /// The network version to talk in, or none where the client and the plugin share none.
+    pub network: i32?
+}
+
+/// Where a player's head and hands are, from their feet.
+pub struct State {
+    pub seated: bool
+    pub left_handed: bool
+    pub head: Pose
+    pub main: Pose
+    pub off: Pose
+    /// The state as it came, without the trackers.
+    pub arms: List<u8>
+    /// The state as it came, trackers and all.
+    pub whole: List<u8>
+}
+
+/// Reads the client's version, `name VR`, then its newest and oldest network version on lines of
+/// their own. One that doesn't give them is older than network version 0, which the plugin
+/// doesn't speak.
+pub fn read_hello(body: List<u8>) -> Hello? {
+    if body.len() > 512 { return none }
+    let text = String.from_utf8(body.copy()) else return none
+    let lines = text.split("\n")
+    let name = lines[0].trim()
+    var network: i32? = none
+    if lines.len() >= 3 {
+        let newest = i32.parse(lines[1].trim()) else return none
+        let oldest = i32.parse(lines[2].trim()) else return none
+        if newest >= 0 and oldest <= NEWEST and oldest <= newest { network = some(newest.min(NEWEST)) }
+    }
+    return some(Hello { vr: not name.contains("NONVR"), name: name, network: network })
+}
+
+/// Reads a player's state, or none where it's cut short, too long or has a number that isn't one.
+pub fn read_state(body: List<u8>) -> State? {
+    let arms = 3 + 3 * POSE
+    if body.len() < arms { return none }
+    if body.len() > arms {
+        // Waist and feet, then knees and elbows.
+        let trackers = match body[arms] {
+            0 => 0usize,
+            1 => 3usize,
+            2 => 7usize,
+            _ => return none,
+        }
+        if body.len() != arms + 1 + trackers * POSE { return none }
+        for i in 0..trackers {
+            if read_pose(body, arms + 1 + i * POSE) == none { return none }
+        }
+    }
+    let head = read_pose(body, 1) else return none
+    let main = read_pose(body, 2 + POSE) else return none
+    let off = read_pose(body, 3 + 2 * POSE) else return none
+    return some(State {
+        seated: body[0] != 0,
+        left_handed: body[1 + POSE] != 0,
+        head: head,
+        main: main,
+        off: off,
+        arms: body[..arms].copy(),
+        whole: body.copy(),
+    })
+}
+
+fn read_pose(b: List<u8>, at: usize) -> Pose? {
+    let position = read_v3(b, at) else return none
+    let (w, x, y, z) = (f64(f32_be(b, at + 12)), f64(f32_be(b, at + 16)), f64(f32_be(b, at + 20)), f64(f32_be(b, at + 24)))
+    let size = w * w + x * x + y * y + z * z
+    if not size.is_finite() or size < 0.25 or size > 4.0 { return none }
+    return some(Pose { position: position, rotation: Quat { w: w, x: x, y: y, z: z } })
+}
+
+/// Three floats at `at`, or none where they aren't there or one isn't a number.
+pub fn read_v3(b: List<u8>, at: usize) -> V3? {
+    if b.len() < at + 12 { return none }
+    let v = V3 { x: f64(f32_be(b, at)), y: f64(f32_be(b, at + 4)), z: f64(f32_be(b, at + 8)) }
+    return if v.finite() { some(v) } else { none }
+}
+
+/// The only float in `body`, held to `least` and `most`, or none.
+pub fn read_scale(body: List<u8>, least: f32, most: f32) -> f32? {
+    if body.len() != 4 { return none }
+    let v = f32_be(body, 0)
+    return if v.is_finite() { some(v.max(least).min(most)) } else { none }
+}
+
+pub fn flag(number: u8, on: bool) -> List<u8> {
+    return [number, if on { 1u8 } else { 0u8 }]
+}
+
+pub fn put_text(out: mut List<u8>, text: String) {
+    var left = text.len()
+    while left > 127 {
+        out.push(u8.wrap(left & 127) | 128)
+        left = left >> 7
+    }
+    out.push(u8.wrap(left))
+    out.extend(text.to_bytes())
+}
+
+/// `VERSION` with what the server runs.
+pub fn version(text: String) -> List<u8> {
+    var out: List<u8> = [VERSION]
+    put_text(mut out, text)
+    return out
+}
+
+/// How far the client may teleport in survival, or that no such limits hold.
+pub fn teleport_limits(up: i32, down: i32, across: i32) -> List<u8> {
+    var out: List<u8> = [SETTING_OVERRIDE]
+    for (key, value) in [("limitedTeleport", String("true")), ("teleportLimitUp", "{up}"), ("teleportLimitDown", "{down}"), ("teleportLimitHoriz", "{across}"), ("clearOverrides", String("false"))] {
+        put_text(mut out, String(key))
+        put_text(mut out, value)
+    }
+    return out
+}
+
+/// Where the player `most`, `least` has their head and hands, for another client.
+pub fn uber(most: u64, least: u64, state: List<u8>, world_scale: f32, height_scale: f32) -> List<u8> {
+    var out: List<u8> = [UBER]
+    put_u64_be(mut out, most)
+    put_u64_be(mut out, least)
+    out.extend(state)
+    put_f32_be(mut out, world_scale)
+    put_f32_be(mut out, height_scale)
+    return out
+}
+
+/// That the player `most`, `least` stopped or started playing in VR, for another client.
+pub fn vr_active(most: u64, least: u64, on: bool) -> List<u8> {
+    var out = flag(VR_ACTIVE, on)
+    put_u64_be(mut out, most)
+    put_u64_be(mut out, least)
+    return out
+}
+
+pub fn damage_direction(way: V3) -> List<u8> {
+    var out: List<u8> = [DAMAGE_DIRECTION]
+    put_f32_be(mut out, f32.nearest(way.x))
+    put_f32_be(mut out, f32.nearest(way.y))
+    put_f32_be(mut out, f32.nearest(way.z))
+    return out
+}
+
+@test
+fn hello_picks_the_newest_version_both_speak() {
+    let h = read_hello(String("Vivecraft 1.3.19 VR\n10\n0").to_bytes())!
+    assert(h.vr and h.network == some(10) and h.name == "Vivecraft 1.3.19 VR")
+    assert(read_hello(String("Vivecraft 9 VR\n14\n3").to_bytes())!.network == some(10))
+    assert(read_hello(String("Vivecraft 9 VR\n14\n11").to_bytes())!.network == none)
+    let flat = read_hello(String("Vivecraft 1.3.0 NONVR\n4\n0").to_bytes())!
+    assert(not flat.vr and flat.network == some(4))
+    assert(read_hello(String("Vivecraft 1.1 VR").to_bytes())!.network == none)
+    assert(read_hello(String("x VR\nten\n0").to_bytes()) == none)
+    assert(read_hello([255, 254]) == none)
+}
+
+fn sample_pose(out: mut List<u8>, x: f32, y: f32, z: f32) {
+    for v in [x, y, z, 1.0f32, 0.0f32, 0.0f32, 0.0f32] { put_f32_be(mut out, v) }
+}
+
+fn sample_state() -> List<u8> {
+    var b: List<u8> = [0]
+    sample_pose(mut b, 0.0f32, 1.6f32, 0.0f32)
+    b.push(1)
+    sample_pose(mut b, 0.3f32, 1.2f32, -0.4f32)
+    b.push(1)
+    sample_pose(mut b, -0.3f32, 1.2f32, -0.4f32)
+    return b
+}
+
+@test
+fn state_is_read_whole_or_refused() {
+    let plain = sample_state()
+    let s = read_state(plain)!
+    assert(not s.seated and s.left_handed and s.arms == plain and s.whole == plain)
+    assert((s.main.position.x - 0.3).abs() < 0.0001 and (s.off.position.x + 0.3).abs() < 0.0001)
+    for n in 0..plain.len() { assert(read_state(plain[..n].copy()) == none) }
+    var tracked = plain.copy()
+    tracked.push(1)
+    for _ in 0..3 { sample_pose(mut tracked, 0.0f32, 0.5f32, 0.0f32) }
+    let t = read_state(tracked)!
+    assert(t.arms == plain and t.whole == tracked)
+    tracked.push(0)
+    assert(read_state(tracked) == none)
+    var broken = sample_state()
+    // The head's X is no number.
+    broken[1] = 127
+    broken[2] = 192
+    assert(read_state(broken) == none)
+    var flat = sample_state()
+    // The head's rotation is all zeros.
+    for i in 13usize..29 { flat[i] = 0 }
+    assert(read_state(flat) == none)
+}
+
+@test
+fn messages_are_laid_out_as_the_client_reads_them() {
+    assert(version("ab") == [0, 2, 97, 98])
+    assert(flag(CRAWL, true) == [14, 1])
+    var long = List<u8>()
+    put_text(mut long, "{String("x").repeat(200)}")
+    assert(long[0] == 200 and long[1] == 1 and long.len() == 202)
+    let u = uber(1, 2, sample_state(), 1.0f32, 1.0f32)
+    assert(u.len() == 1 + 16 + 87 + 8 and u[8] == 1 and u[16] == 2)
+    assert(vr_active(1, 2, false).len() == 18)
+    assert(read_scale([0x7f, 0xc0, 0, 0], 0.1f32, 10.0f32) == none)
+}

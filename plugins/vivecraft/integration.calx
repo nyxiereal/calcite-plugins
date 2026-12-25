@@ -1,0 +1,332 @@
+/// Runs the packed plugin on a Calcite server in this process: Steve plays in VR, Alex has the mod
+/// on a screen and Zuri has no mod. `make test` runs it.
+module test.vivecraft_local
+
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.notices.{why}
+import protocol.common.{ServerboundCustomPayload}
+import protocol.ids.{packet_names}
+import protocol.play.{ServerboundClientTickEnd, ServerboundMovePlayerPosRot, ServerboundPlayerAction}
+import protocol.state.{Bound, State}
+import protocol.wire.{Reader}
+import resources.identifier.{Identifier}
+import server.i18n.{Locale}
+import std.bytes.{f32_be, put_f32_be}
+import std.env.{variable}
+import std.nbt.{Tag, parse_snbt}
+import test.support.hostile.{Rig, answer, load_vanilla_data, packet, stopped, use_item}
+import test.support.live_probe.{lines, plugin_server}
+import world.digging.{RELEASE_USE_ITEM}
+import world.pos.{BlockPos}
+
+type Spot = (f64, f64, f64)
+
+fn payload(rig: mut Rig, at: usize, path: str, namespace: str, data: List<u8>) {
+    rig.send(at, packet(ServerboundCustomPayload { channel: Identifier { namespace: String(namespace), path: String(path) }, payload: data.copy() }, State.Play))
+}
+
+fn say(rig: mut Rig, at: usize, data: List<u8>) { payload(mut rig, at, "data", "vivecraft", data) }
+
+fn hello(rig: mut Rig, at: usize, text: str) {
+    payload(mut rig, at, "register", "minecraft", String("vivecraft:data").to_bytes())
+    var data: List<u8> = [0]
+    data.extend(String(text).to_bytes())
+    say(mut rig, at, data)
+    rig.tick_n(2)
+}
+
+// What the client was sent on the mod's channel since it was last asked.
+fn heard(rig: mut Rig, at: usize) -> List<List<u8>> {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    var out = List<List<u8>>()
+    for (id, body) in rig.clients[at].play_bytes.copy() ?? List<(i32, List<u8>)>() {
+        if names[usize.wrap(id)] != "custom_payload" { continue }
+        var r = Reader.new(body.copy())
+        if r.string(32767)! == "vivecraft:data" { out.push(r.rest()) }
+    }
+    rig.clients[at].play_bytes = some(List<(i32, List<u8>)>())
+    return out
+}
+
+fn pose(out: mut List<u8>, at: Spot, w: f32, x: f32, y: f32, z: f32) {
+    for v in [f32.nearest(at.0), f32.nearest(at.1), f32.nearest(at.2), w, x, y, z] { put_f32_be(mut out, v) }
+}
+
+// Head up straight, facing negative Z, and both hands there, `right` turned by the quaternion.
+fn state(right: Spot, turn: (f32, f32, f32, f32), left: Spot) -> List<u8> {
+    var b: List<u8> = [18, 0]
+    pose(mut b, (0.0, 1.6, 0.0), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    b.push(0)
+    pose(mut b, right, turn.0, turn.1, turn.2, turn.3)
+    b.push(0)
+    pose(mut b, left, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    return b
+}
+
+fn with_floats(number: u8, values: List<f64>) -> List<u8> {
+    var b: List<u8> = [number]
+    for v in values { put_f32_be(mut b, f32.nearest(v)) }
+    return b
+}
+
+const STRAIGHT: (f32, f32, f32, f32) = (1.0f32, 0.0f32, 0.0f32, 0.0f32)
+// A quarter turn to the left about Y: from negative Z to negative X.
+const LEFT: (f32, f32, f32, f32) = (0.70710677f32, 0.0f32, 0.70710677f32, 0.0f32)
+
+fn no_faults(rig: mut Rig) {
+    for line in lines(mut rig) {
+        assert(not line.contains("fault") and not line.contains("call "), line.copy())
+    }
+}
+
+// Three numbers of an entity's data, its `Pos` or `Motion`.
+fn numbers(rig: mut Rig, who: str, what: str) -> Spot {
+    let reply = answer(mut rig, "data get entity {who} {what}")
+    let parts = reply.split("entity data: ")
+    assert(parts.len() == 2, "{who} {what}: {reply}")
+    let ok(Tag.List(all)) = parse_snbt(parts[1].trim()) else panic("{who} {what}: {reply}")
+    var got = List<f64>()
+    for t in all { if let Tag.Double(v) = t { got.push(v) } }
+    assert(got.len() == 3, reply)
+    return (got[0], got[1], got[2])
+}
+
+fn close(a: Spot, b: Spot, by: f64, what: str) {
+    assert((a.0 - b.0).abs() <= by and (a.1 - b.1).abs() <= by and (a.2 - b.2).abs() <= by, "{what}: {a}, not {b}")
+}
+
+fn speed(m: Spot) -> f64 { return (m.0 * m.0 + m.1 * m.1 + m.2 * m.2).sqrt() }
+
+fn moves(rig: mut Rig, at: usize, to: Spot, yaw: f32) {
+    rig.send(at, packet(ServerboundMovePlayerPosRot { x: to.0, y: to.1, z: to.2, y_rot: yaw, x_rot: 0.0f32, flags: 1u8 }, State.Play))
+    // The server kicks a client that moves twice in one of its own ticks.
+    rig.send(at, packet(ServerboundClientTickEnd {}, State.Play))
+}
+
+fn place(rig: mut Rig, at: usize, name: str, to: Spot) {
+    rig.console("tp {name} {to.0} {to.1} {to.2} 180 0")
+    rig.accept_pending(at)
+    rig.tick_n(2)
+}
+
+fn release() -> List<u8> {
+    return packet(ServerboundPlayerAction { action: RELEASE_USE_ITEM, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play)
+}
+
+// Draws the bow with the right hand on the string, for `ticks`, and lets go, as the client does it.
+fn shoots(rig: mut Rig, at: usize, hands: List<u8>, draw: f64, ticks: i32) {
+    rig.console("kill @e[type=arrow]")
+    say(mut rig, at, hands)
+    rig.send(at, use_item(1, 180.0f32, 0.0f32))
+    say(mut rig, at, hands)
+    rig.tick_n(ticks)
+    // Each packet before the next, in one tick.
+    rig.send_fast(at, payload_of(with_floats(6, [draw])))
+    rig.send_fast(at, payload_of([13, 0, 1]))
+    rig.send_fast(at, release())
+    rig.send_fast(at, payload_of(with_floats(6, [0.0])))
+    rig.send_fast(at, payload_of([13, 0, 0]))
+    rig.send_fast(at, payload_of(hands))
+    rig.console_fast("tick freeze")
+    rig.tick_n(1)
+}
+
+fn payload_of(data: List<u8>) -> List<u8> {
+    return packet(ServerboundCustomPayload { channel: Identifier { namespace: "vivecraft", path: "data" }, payload: data.copy() }, State.Play)
+}
+
+pub fn main() {
+    let dir = variable("VIVECRAFT_TEST_DIR") else panic("Use make test")
+    let settings = Settings { dir: "{dir}/plugins", universe: dir.copy(), cache: "{dir}/cache", reports: "{dir}/reports", trusted: ["vivecraft"] }
+    let v = load_vanilla_data()
+    var host = PluginHost.boot(settings, [], some(v.registries.copy()))
+    for n in host.take_notices() {
+        if let Notice.Refused(who, problem) = n { panic("{who}: {why(problem, Locale.En)}") }
+    }
+    assert(host.load_order == [String("vivecraft")], "{host.load_order}")
+    var rig = plugin_server(host, dir.copy(), true)
+    rig.console("gamerule spawn_mobs false")
+    rig.server.server_started()
+    let steve = rig.join("Steve")
+    let alex = rig.join("Alex")
+    let zuri = rig.join("Zuri")
+    for c in [steve, alex, zuri] { rig.clients[c].play_bytes = some(List<(i32, List<u8>)>()) }
+    rig.console("difficulty normal")
+    rig.console("gamemode creative @a")
+    place(mut rig, alex, "Alex", (6.5, -60.0, 6.5))
+    place(mut rig, zuri, "Zuri", (7.5, -60.0, 6.5))
+    place(mut rig, steve, "Steve", (0.5, -60.0, 0.5))
+    no_faults(mut rig)
+    let at_start: Spot = (0.5, -60.0, 0.5)
+
+    // The welcome, in the order the client needs it: the version first and the network version last.
+    hello(mut rig, steve, "Vivecraft 1.3.19 VR\n10\n0")
+    let told = heard(mut rig, steve)
+    assert(told.map(|m| i32(m[0])) == [0, 1, 9, 14, 23, 16, 19, 15], "{told}")
+    assert(told[2] == [9, 1] and told[3] == [14, 1] and told[6] == [19, 0] and told[7] == [15, 10], "{told}")
+    // An older client isn't sent what it can't read.
+    hello(mut rig, alex, "Vivecraft 1.2.0 NONVR\n0\n0")
+    let older = heard(mut rig, alex)
+    assert(older.map(|m| i32(m[0])) == [0, 1, 9, 14, 16, 15] and older[2] == [9] and older[5] == [15, 0], "{older}")
+    println("welcome: passed")
+
+    // Steve's hands get to Alex, without the trackers Alex's client can't read, and to nobody else.
+    let hands = state((0.3, 1.2, -0.5), STRAIGHT, (-0.3, 1.2, -0.5))
+    var tracked = hands.copy()
+    tracked.push(1)
+    for _ in 0..3 { pose(mut tracked, (0.0, 0.5, 0.0), 1.0f32, 0.0f32, 0.0f32, 0.0f32) }
+    say(mut rig, steve, with_floats(5, [2.0]))
+    say(mut rig, steve, tracked)
+    rig.tick_n(3)
+    let seen = heard(mut rig, alex)
+    assert(seen.len() == 1 and seen[0][0] == 8 and seen[0].len() == 1 + 16 + 87 + 8, "{seen}")
+    assert(seen[0][17..104] == hands[1..88] and f32_be(seen[0], 104) == 2.0f32 and f32_be(seen[0], 108) == 1.0f32)
+    assert(heard(mut rig, zuri).is_empty() and heard(mut rig, steve).is_empty())
+    say(mut rig, steve, with_floats(5, [1.0]))
+    // What makes no sense is dropped, and nothing breaks.
+    let nonsense: List<List<u8>> = [[18, 0], [18], [5, 1], [9, 1, 2], [13], [14], [17], [24, 0], [25], [6, 0x7f, 0xc0, 0, 0], [200, 1, 2], [0, 255, 254]]
+    for bad in nonsense { say(mut rig, steve, bad.copy()) }
+    payload(mut rig, steve, "other", "vivecraft", [18])
+    rig.tick_n(3)
+    assert(heard(mut rig, alex).is_empty())
+    no_faults(mut rig)
+    println("hands: passed")
+
+    // A bow drawn by hand: the arrow leaves the hand on the string, over the other one, with four
+    // fifths of its speed, though the head looks to negative Z.
+    rig.console("item replace entity Steve weapon.mainhand with bow")
+    rig.console("item replace entity Steve weapon.offhand with arrow 64")
+    shoots(mut rig, steve, state((0.4, 1.3, 0.0), STRAIGHT, (-0.4, 1.3, 0.0)), 0.8, 25)
+    let arrow = numbers(mut rig, "@e[type=arrow,limit=1]", "Pos")
+    let flight = numbers(mut rig, "@e[type=arrow,limit=1]", "Motion")
+    no_faults(mut rig)
+    let quick = speed(flight)
+    assert(quick > 2.1 and quick < 2.6 and flight.0 / quick < -0.99, "{flight}")
+    assert(arrow.0 <= 0.9 + 0.01 and arrow.0 > -2.5 and (arrow.1 + 58.7).abs() < 0.2 and (arrow.2 - 0.5).abs() < 0.2, "{arrow}")
+    rig.console("tick unfreeze")
+    println("bow: passed")
+
+    // A bow drawn with a button, from the hand that points left.
+    rig.console("kill @e[type=arrow]")
+    say(mut rig, steve, state((0.4, 1.3, 0.0), LEFT, (-0.4, 1.3, 0.0)))
+    rig.send(steve, use_item(2, 180.0f32, 0.0f32))
+    say(mut rig, steve, state((0.4, 1.3, 0.0), LEFT, (-0.4, 1.3, 0.0)))
+    rig.tick_n(25)
+    rig.send_fast(steve, release())
+    rig.send_fast(steve, payload_of(state((0.4, 1.3, 0.0), LEFT, (-0.4, 1.3, 0.0))))
+    rig.tick_n(1)
+    let pressed = numbers(mut rig, "@e[type=arrow,limit=1]", "Motion")
+    assert(speed(pressed) > 2.7 and pressed.0 / speed(pressed) < -0.99, "{pressed}")
+    println("button bow: passed")
+
+    // A snowball leaves the hand it was thrown with, and one held through a wall stays on this side.
+    rig.console("item replace entity Steve weapon.mainhand with snowball 16")
+    say(mut rig, steve, state((0.6, 1.0, -0.4), LEFT, (-0.3, 1.2, 0.0)))
+    rig.send_fast(steve, use_item(3, 90.0f32, 0.0f32))
+    rig.send_fast(steve, payload_of(state((0.6, 1.0, -0.4), LEFT, (-0.3, 1.2, 0.0))))
+    rig.tick_n(1)
+    let ball = numbers(mut rig, "@e[type=snowball,limit=1]", "Pos")
+    let thrown = numbers(mut rig, "@e[type=snowball,limit=1]", "Motion")
+    assert(thrown.0 / speed(thrown) < -0.99 and (ball.1 + 59.0).abs() < 0.15 and (ball.2 - 0.1).abs() < 0.1, "{ball} {thrown}")
+    rig.tick_n(40)
+    rig.console("fill -3 -60 -1 3 -57 -1 stone")
+    say(mut rig, steve, state((0.0, 1.5, -2.4), STRAIGHT, (-0.3, 1.2, 0.0)))
+    rig.send_fast(steve, use_item(4, 180.0f32, 0.0f32))
+    rig.send_fast(steve, payload_of(state((0.0, 1.5, -2.4), STRAIGHT, (-0.3, 1.2, 0.0))))
+    rig.tick_n(4)
+    assert(answer(mut rig, "execute if entity @e[type=snowball,z=-30,dz=28.5,x=-30,dx=60,y=-64,dy=60]").contains("failed"))
+    rig.console("fill -3 -60 -1 3 -57 -1 air")
+    rig.tick_n(20)
+    no_faults(mut rig)
+    println("throwing: passed")
+
+    // A teleport to a free place, and walking on from there.
+    say(mut rig, steve, with_floats(9, [0.5, -60.0, 20.5]))
+    rig.tick_n(2)
+    rig.accept_pending(steve)
+    close(numbers(mut rig, "Steve", "Pos"), (0.5, -60.0, 20.5), 0.001, "teleport")
+    moves(mut rig, steve, (0.5, -60.0, 20.7), 180.0f32)
+    rig.tick_n(2)
+    close(numbers(mut rig, "Steve", "Pos"), (0.5, -60.0, 20.7), 0.001, "walking on")
+    // Into a wall, too far and to nowhere: none of them.
+    rig.console("setblock 0 -59 24 stone")
+    for z in [24.5, 120.5] {
+        say(mut rig, steve, with_floats(9, [0.5, -60.0, z]))
+        rig.tick_n(2)
+        rig.accept_pending(steve)
+        close(numbers(mut rig, "Steve", "Pos"), (0.5, -60.0, 20.7), 0.01, "a teleport it refuses")
+    }
+    say(mut rig, steve, [9, 0x7f, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    rig.tick_n(2)
+    // Alex isn't in VR, so gets nowhere.
+    let was = numbers(mut rig, "Alex", "Pos")
+    say(mut rig, alex, with_floats(9, [0.5, -60.0, 10.5]))
+    rig.tick_n(2)
+    rig.accept_pending(alex)
+    close(numbers(mut rig, "Alex", "Pos"), was, 0.01, "a teleport out of VR")
+    println("teleport: passed")
+
+    // Crawling gets Steve below the block at head height, which standing up doesn't.
+    rig.console("gamemode survival Steve")
+    let gap: Spot = (0.5, -60.0, 23.9)
+    place(mut rig, steve, "Steve", (0.5, -60.0, 23.5))
+    moves(mut rig, steve, gap, 180.0f32)
+    rig.tick_n(2)
+    rig.accept_pending(steve)
+    let stopped_at = numbers(mut rig, "Steve", "Pos")
+    assert(stopped_at.2 < 23.8, "{stopped_at}")
+    say(mut rig, steve, [14, 1])
+    rig.tick_n(1)
+    moves(mut rig, steve, gap, 180.0f32)
+    rig.tick_n(2)
+    rig.accept_pending(steve)
+    close(numbers(mut rig, "Steve", "Pos"), gap, 0.001, "crawling")
+    say(mut rig, steve, [14, 0])
+    place(mut rig, steve, "Steve", at_start)
+    println("crawling: passed")
+
+    // Where a hit came from, once the client asks. Alex stands at positive X and Z.
+    _ = heard(mut rig, steve)
+    rig.console("damage Steve 1 player_attack by Alex")
+    rig.tick_n(2)
+    assert(heard(mut rig, steve).is_empty())
+    say(mut rig, steve, [22])
+    rig.tick_n(20)
+    rig.console("damage Steve 1 player_attack by Alex")
+    rig.tick_n(20)
+    rig.console("damage Steve 1 fall")
+    rig.tick_n(2)
+    let hits = heard(mut rig, steve)
+    assert(hits.len() == 2 and hits[0][0] == 22 and hits[0].len() == 13, "{hits}")
+    assert((f32_be(hits[0], 1) - 0.7071f32).abs() < 0.01f32 and (f32_be(hits[0], 9) - 0.7071f32).abs() < 0.01f32, "{hits}")
+    assert(f32_be(hits[1], 5) == -1.0f32, "{hits}")
+    println("damage direction: passed")
+
+    // Who's there, then the headset off, which Alex's client is told, and a version nobody speaks.
+    let list = answer(mut rig, "vivecraft")
+    assert(list.contains("Steve: in VR, standing, network version 10") and list.contains("Alex: on a screen, network version 0") and not list.contains("Zuri"), list)
+    _ = heard(mut rig, alex)
+    say(mut rig, steve, [17, 0])
+    rig.tick_n(2)
+    let off = heard(mut rig, alex)
+    assert(off.len() == 1 and off[0].len() == 18 and off[0][0] == 17 and off[0][1] == 0, "{off}")
+    hello(mut rig, zuri, "Vivecraft 1.1.0 VR")
+    assert(heard(mut rig, zuri).is_empty() and not answer(mut rig, "vivecraft").contains("Zuri"))
+    // A respawn's second hello is answered as the first.
+    hello(mut rig, steve, "Vivecraft 1.3.19 VR\n10\n0")
+    assert(heard(mut rig, steve).len() == 8)
+    no_faults(mut rig)
+    println("on and off: passed")
+
+    // A reload keeps who has the mod, as their clients won't say it again.
+    let reloaded = answer(mut rig, "plugin reload vivecraft")
+    rig.tick_n(10)
+    _ = heard(mut rig, alex)
+    say(mut rig, steve, hands)
+    rig.tick_n(3)
+    let after = heard(mut rig, alex)
+    assert(after.len() == 1 and after[0][0] == 8, "{reloaded}: {after}")
+    no_faults(mut rig)
+    println("reload: passed")
+    stopped(mut rig)
+}

@@ -1,0 +1,5 @@
+id = "vivecraft"
+name = "Vivecraft"
+version = "0.1.0"
+api_version = "1.22"
+capabilities = ["live", "modded_clients", "events", "commands", "persistence", "world_write"]
