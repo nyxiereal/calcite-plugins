@@ -86,7 +86,7 @@ impl Outbox {
         if self.missed > 0 {
             let text = format!("{} messages from the game were dropped, as Discord couldn't take them in time", self.missed);
             self.missed = 0;
-            self.lines.push_front(Line::Event { text, icon: None, color: 0xF0_B2_32 });
+            self.lines.push_front(Line::Event { text, icon: None, color: 0xF0B232 });
         }
         let crowded = self.lines.len() > CROWD;
         match self.lines.front()? {

@@ -8,10 +8,10 @@ use crate::{
     text::{link_len, printable, printable_lines},
 };
 
-const BLUE: u32 = 0x58_65_F2;
-const LINK: u32 = 0x55_9C_FF;
-const GRAY: u32 = 0xAA_AA_AA;
-const DARK_GRAY: u32 = 0x77_77_77;
+const BLUE: u32 = 0x5865F2;
+const LINK: u32 = 0x559CFF;
+const GRAY: u32 = 0xAAAAAA;
+const DARK_GRAY: u32 = 0x777777;
 
 /// How deep styles may nest inside each other.
 const MAX_DEPTH: u32 = 8;

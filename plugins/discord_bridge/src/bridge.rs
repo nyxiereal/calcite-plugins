@@ -52,10 +52,10 @@ const MAX_SEEN: usize = 500;
 /// How often each player's advancements are looked at, in ticks.
 const ADVANCEMENT_TICKS: u32 = 60;
 
-const GREEN: u32 = 0x4F_A8_5B;
-const GRAY: u32 = 0x8B_8F_96;
-const RED: u32 = 0xC9_4F_4F;
-const GOLD: u32 = 0xD1_9A_2A;
+const GREEN: u32 = 0x4FA85B;
+const GRAY: u32 = 0x8B8F96;
+const RED: u32 = 0xC94F4F;
+const GOLD: u32 = 0xD19A2A;
 
 /// What an answer from Discord is for.
 #[derive(Clone, Debug, PartialEq)]
