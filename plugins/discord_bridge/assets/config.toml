@@ -35,6 +35,8 @@ server_name = "Minecraft"
 server_avatar_url = ""
 # Let players use Discord's Markdown, such as **bold**. When false it's shown as they typed it.
 markdown = false
+# Send chat that another plugin hid from some players, as a staff chat or a mute may.
+partial_chat = false
 # What players can ping from the game. When all are false, nobody is ever notified.
 ping_everyone = false
 ping_roles = false

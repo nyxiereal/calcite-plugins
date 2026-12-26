@@ -162,6 +162,13 @@ impl<K> Rest<K> {
         self.waiting.push_front(request);
     }
 
+    /// Takes out the waiting requests that `wanted` picks.
+    pub fn take(&mut self, wanted: impl Fn(&K) -> bool) -> Vec<Request<K>> {
+        let (taken, rest): (VecDeque<_>, _) = std::mem::take(&mut self.waiting).into_iter().partition(|request| wanted(&request.kind));
+        self.waiting = rest;
+        taken.into()
+    }
+
     /// Forgets what's under way and waiting, and gives the operations to cancel.
     pub fn clear(&mut self) -> Vec<u64> {
         self.waiting.clear();
@@ -263,7 +270,7 @@ mod tests {
         assert_eq!(kinds(&mut rest, 0), [1, 3]);
         assert_eq!(rest.answered(1, 0, answer(429, &[("retry-after", "2.5")])), Some(Outcome::Again(None)));
         rest.answered(3, 0, answer(200, &[]));
-        assert_eq!(kinds(&mut rest, 2500), []);
+        assert!(kinds(&mut rest, 2500).is_empty());
         assert_eq!(kinds(&mut rest, 2600), [1]);
     }
 
@@ -291,7 +298,7 @@ mod tests {
         rest.answered(1, 0, answer(200, &limits[..1]));
         rest.answered(2, 0, answer(200, &limits));
         rest.push(Request { route: "route 1".into(), ..request(3, "5") });
-        assert_eq!(kinds(&mut rest, 1499), []);
+        assert!(kinds(&mut rest, 1499).is_empty());
         assert_eq!(kinds(&mut rest, 1500), [3]);
     }
 
@@ -305,7 +312,7 @@ mod tests {
             let failed = if failure % 2 == 0 { Err("refused".into()) } else { answer(503, &[]) };
             let Some(Outcome::Again(reason)) = rest.answered(1, now, failed) else { panic!() };
             assert_eq!(reason.is_some(), failure == 0);
-            assert_eq!(kinds(&mut rest, now + 1999), []);
+            assert!(kinds(&mut rest, now + 1999).is_empty());
             now += 60_000;
         }
         assert!(rest.failing("a"));
@@ -319,7 +326,7 @@ mod tests {
     fn old_requests_and_too_many_are_dropped() {
         let mut rest = Rest::default();
         rest.push(Request { expires: 3000, ..request(1, "a") });
-        assert_eq!(kinds(&mut rest, 3000), []);
+        assert!(kinds(&mut rest, 3000).is_empty());
         assert_eq!((0..300).filter(|&kind| rest.push(request(kind, "a"))).count(), 200);
     }
 
