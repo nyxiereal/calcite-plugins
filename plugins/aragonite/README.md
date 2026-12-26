@@ -4,6 +4,10 @@
 
 Aragonite is a storage plugin for [Calcite](https://github.com/ellipog/calcite). It keeps a world's chunks, entities and points of interest in its own files, which take about a sixth of the space of vanilla's region files. Every record comes back byte for byte as the server saved it.
 
+**Aragonite is experimental.** It has only kept test worlds so far, for hours at most. Keep a backup of any world you give it, made with the server stopped. The file format may still change, and a later version may need you to move the world to region files and back.
+
+It needs plugin ABI 1.27, which no Calcite release has yet. Until [ellipog/calcite#1917](https://github.com/ellipog/calcite/pull/1917) is merged and released, you have to build Calcite from that pull request.
+
 ## Sizes
 
 These are worlds this plugin has stored, measured on 26 December 2026 with Minecraft 26.4.1.
@@ -26,7 +30,7 @@ One client that joins with a view distance of 32 has all its chunks in 3.6 s, an
 
 ## Install
 
-You need Calcite with plugin ABI 1.27 or later, on Linux (x86-64 or arm64) or Windows (x86-64).
+You need a Calcite with plugin ABI 1.27, on Linux (x86-64 or arm64) or Windows (x86-64).
 
 1. Put `aragonite.calcite` in `plugins/`.
 2. Trust the plugin in `calcite.properties`, as it's native code:
@@ -79,6 +83,9 @@ The tests cut the power, kill the server and fail calls at random points, flip b
 
 ## Limits
 
-- The arm64 library is built but hasn't been run yet. The Windows codec has been run under Wine, the plugin on Windows hasn't.
+- The arm64 codec and store pass their tests under qemu, and write the same bytes as on x86-64. The Windows codec has been run under Wine. The plugin hasn't been run inside a server on either.
 - Servers that only allow WebAssembly plugins can't use it.
-- zstd in `vendor/` has its own licence, `vendor/zstd-LICENSE`.
+
+## Licence
+
+[MIT](LICENSE). zstd in `vendor/` has its own licence, [vendor/zstd-LICENSE](vendor/zstd-LICENSE), and the package holds both.

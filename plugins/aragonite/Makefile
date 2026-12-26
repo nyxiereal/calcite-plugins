@@ -41,8 +41,11 @@ build/aragonite: tools/aragonite.c tools/files.h src/store.c src/codec.c src/sto
 
 CALCITE ?= ../calcite/build/calcite
 pack: all
-	mkdir -p build/package/native
+	mkdir -p build/package/native build/package/assets
 	cp plugin.toml build/package/
+	cp LICENSE build/package/assets/LICENSE.txt
+	cp vendor/zstd-LICENSE build/package/assets/zstd-LICENSE.txt
+	cp icon.png build/package/assets/
 	cp build/linux-x64.so build/linux-arm64.so build/windows-x64.dll build/package/native/
 	$(CALCITE) --pack-plugin build/package
 	mv build/package.calcite build/aragonite.calcite
