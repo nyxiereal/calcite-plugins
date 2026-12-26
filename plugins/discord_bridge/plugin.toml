@@ -1,0 +1,20 @@
+id = "discord_bridge"
+name = "Discord Bridge"
+version = "0.1.0"
+api_version = "1.20"
+capabilities = ["events", "commands", "persistence", "net_http", "sockets", "data_folder", "console"]
+data_folder = "discord_bridge"
+
+[directory]
+summary = "Relays chat between Minecraft and Discord, with players' names and faces"
+category = "chat"
+tags = ["discord", "chat", "bridge", "webhook"]
+license = "MIT"
+description_file = "assets/description.md"
+commands = ["/discord status", "/discord reload"]
+
+[[directory.compatibility]]
+mc_version = "26.4.1"
+protocol = 779
+calcite_version = "0.1.0"
+players = "no_client_install"
