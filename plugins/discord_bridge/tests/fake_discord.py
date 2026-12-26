@@ -202,6 +202,11 @@ class FakeDiscord:
                     self.identifies.append(data)
                     if data["token"] != TOKEN or not self.token_ok:
                         return socket.close(4004, "Authentication failed.")
+                    shard = data.get("shard", [0, 1])
+                    # Discord refuses a null too.
+                    if not (isinstance(shard, list) and len(shard) == 2 and all(type(n) is int for n in shard) and 0 <= shard[0] < shard[1]):
+                        self.problems.append(f"the shard was {shard}")
+                        return socket.close(4010, "Invalid shard.")
                     if not self.intents_ok:
                         return socket.close(4014, "Disallowed intent(s).")
                     session = f"session-{self.new_id()}"
@@ -336,8 +341,6 @@ class FakeDiscord:
                 return 200, {"url": f"ws://127.0.0.1:{self.port + 1}", "shards": 1, "session_start_limit": {"total": 1000, "remaining": 999, "reset_after": 0, "max_concurrency": 1}}, {}
             case "GET", ["guilds", _, "roles"]:
                 return 200, self.roles, {}
-            case "GET", ["guilds", _, "channels"]:
-                return 200, [channel for channel in self.channels.values() if channel["type"] == 0], {}
             case "POST", ["applications", app, "guilds", guild, "commands"]:
                 if app != str(APP) or not re.fullmatch(r"[-_\w]{1,32}", body["name"]) or not 1 <= len(body["description"]) <= 100:
                     return 400, {"message": "Invalid Form Body"}, {}
@@ -347,6 +350,9 @@ class FakeDiscord:
                 self.check_message(body["data"])
                 self.replies.append(body)
                 return 204, None, {}
+            case "GET", ["webhooks", id_, token]:
+                hook = self.webhooks.get(int(id_))
+                return (200, hook, {}) if hook and hook["token"] == token else (404, {"message": "Unknown Webhook", "code": 10015}, {})
             case "POST", ["webhooks", id_, token]:
                 return self.execute(int(id_), token, query, body)
             case _, ["channels", id_, *_] if int(id_) not in self.channels:
@@ -427,6 +433,8 @@ class FakeDiscord:
         if not self.check_message(body):
             return 400, {"message": "Invalid Form Body", "code": 50035}, headers
         thread = re.search(r"thread_id=(\d+)", query)
+        if thread and (int(thread[1]) not in self.channels or self.channels[int(thread[1])]["parent_id"] != hook["channel_id"]):
+            return 400, {"message": "Unknown Channel", "code": 10003}, headers
         return 200, self.keep(int(thread[1]) if thread else hook["channel_id"], body, hook), headers
 
     def keep(self, channel, body, hook):

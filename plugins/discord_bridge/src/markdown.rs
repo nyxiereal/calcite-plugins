@@ -15,6 +15,9 @@ const DARK_GRAY: u32 = 0x777777;
 
 /// How deep styles may nest inside each other.
 const MAX_DEPTH: u32 = 8;
+/// How many bytes a message's marks may be searched through before the rest is taken as plain text. The
+/// host ends the plugin when a tick's work takes too long, so nobody may write a message that does.
+const MAX_SEARCH: usize = 100_000;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Style {
@@ -111,7 +114,7 @@ pub trait Names {
 /// whether anything was left out.
 pub fn render(content: &str, names: &dyn Names, max_length: usize, max_lines: usize) -> (Vec<Span>, bool) {
     let content = printable_lines(content);
-    let mut reader = Reader { names, out: Vec::new() };
+    let mut reader = Reader { names, out: Vec::new(), left: MAX_SEARCH };
     let mut blocks = content.split("```").peekable();
     let mut code = false;
     while let Some(block) = blocks.next() {
@@ -170,6 +173,8 @@ fn clip(spans: Vec<Span>, max_length: usize, max_lines: usize) -> (Vec<Span>, bo
 struct Reader<'a> {
     names: &'a dyn Names,
     out: Vec<Span>,
+    /// How many more bytes may be searched.
+    left: usize,
 }
 
 impl Reader<'_> {
@@ -222,6 +227,8 @@ impl Reader<'_> {
     fn inline(&mut self, text: &str, style: &Style, depth: u32) {
         let mut at = 0;
         let mut plain = 0;
+        // The marks nothing closes from some place on, so nothing closes them after it either.
+        let mut open = Vec::new();
         while let Some(c) = text[at..].chars().next() {
             let rest = &text[at..];
             let before = text[..at].chars().next_back();
@@ -232,13 +239,13 @@ impl Reader<'_> {
                     self.push(escaped.encode_utf8(&mut [0; 4]), style);
                     2
                 }),
-                _ if depth >= MAX_DEPTH => None,
-                '`' => between(rest, &rest[..rest.len() - rest.trim_start_matches('`').len()]).map(|(inside, len)| {
+                _ if depth >= MAX_DEPTH || self.left == 0 => None,
+                '`' => between(rest, &rest[..rest.len() - rest.trim_start_matches('`').len()], &mut self.left).map(|(inside, len)| {
                     self.push(&text[plain..at], style);
                     self.push(inside.trim(), &Style { color: Some(GRAY), ..style.clone() });
                     len
                 }),
-                '*' | '_' | '~' | '|' => self.styled(rest, before, &text[plain..at], style, depth),
+                '*' | '_' | '~' | '|' => self.styled(rest, before, &text[plain..at], style, depth, &mut open),
                 '[' => self.masked_link(rest, &text[plain..at], style),
                 '<' => self.angled(rest, &text[plain..at], style),
                 'h' if !before.is_some_and(char::is_alphanumeric) => Some(link_len(rest)).filter(|&len| len > 0).map(|len| {
@@ -261,10 +268,16 @@ impl Reader<'_> {
         self.push(&text[plain..], style);
     }
 
-    fn styled(&mut self, rest: &str, before: Option<char>, plain: &str, style: &Style, depth: u32) -> Option<usize> {
+    fn styled(&mut self, rest: &str, before: Option<char>, plain: &str, style: &Style, depth: u32, open: &mut Vec<&str>) -> Option<usize> {
         let marks = ["***", "**", "__", "~~", "||", "*", "_"];
         for mark in marks.into_iter().filter(|mark| rest.starts_with(mark)) {
-            let Some((inside, len)) = between(rest, mark) else { continue };
+            if open.contains(&mark) {
+                continue;
+            }
+            let Some((inside, len)) = between(rest, mark, &mut self.left) else {
+                open.push(mark);
+                continue;
+            };
             let after = rest[len..].chars().next();
             let loose = match mark {
                 // An underscore inside a word, as in some_file_name, is only an underscore.
@@ -284,8 +297,9 @@ impl Reader<'_> {
                 "~~" => inner.strikethrough = true,
                 "||" => {
                     // A spoiler is shown by pointing at it.
-                    let mut hidden = Reader { names: self.names, out: Vec::new() };
+                    let mut hidden = Reader { names: self.names, out: Vec::new(), left: self.left };
                     hidden.inline(inside, &Style::default(), depth + 1);
+                    self.left = hidden.left;
                     let hover = hidden.out.into_iter().map(|span| span.text).collect();
                     self.push("[spoiler]", &Style { color: Some(DARK_GRAY), hover: Some(hover), ..Style::default() });
                     return Some(len);
@@ -304,10 +318,18 @@ impl Reader<'_> {
     }
 
     fn masked_link(&mut self, rest: &str, plain: &str, style: &Style) -> Option<usize> {
-        let (label, tail) = rest[1..].split_once("](")?;
-        let end = tail.find(')')?;
+        // Each search ends at the next `[`, so many of them don't add up.
+        let label = &rest[1..1 + rest[1..].find(['[', ']', '\n'])?];
+        let tail = rest[1 + label.len()..].strip_prefix("](")?;
+        let mut depth = 0;
+        let end = tail.find(|c| {
+            depth += i32::from(c == '(') - i32::from(c == ')');
+            depth < 0 || c == '[' || c == '\n'
+        })?;
         let url = tail[..end].split_whitespace().next()?.trim_start_matches('<').trim_end_matches('>');
-        if label.contains(['[', '\n']) || label.trim().is_empty() || link_len(url) == 0 {
+        // A label that's an address itself would say the link goes where it doesn't. Discord makes no
+        // link of those either.
+        if !tail[end..].starts_with(')') || label.trim().is_empty() || label.contains("://") || link_len(url) == 0 {
             return None;
         }
         self.push(plain, style);
@@ -317,8 +339,8 @@ impl Reader<'_> {
 
     /// A mention, an emoji, a timestamp or an address between angle brackets.
     fn angled(&mut self, rest: &str, plain: &str, base: &Style) -> Option<usize> {
-        let end = rest.find('>')? + 1;
-        let token = &rest[..end];
+        let end = 1 + rest[1..].find(['<', '>', '\n'])? + 1;
+        let token = Some(&rest[..end]).filter(|token| token.ends_with('>'))?;
         let inside = &token[1..end - 1];
         let name = |text: String, color: u32| (printable(&text), Style { color: Some(color), ..base.clone() });
         let (text, style) = if inside.starts_with("http") {
@@ -353,14 +375,19 @@ impl Reader<'_> {
 }
 
 /// The text between `mark` at the start of `rest` and the marks that close it, and the length of all
-/// three. Of a longer run the last ones close it, as in `**bold *both***`.
-fn between<'a>(rest: &'a str, mark: &str) -> Option<(&'a str, usize)> {
+/// three. Of a longer run the last ones close it, as in `**bold *both***`. What it searches is taken
+/// off `left`, and it finds nothing once that's gone.
+fn between<'a>(rest: &'a str, mark: &str, left: &mut usize) -> Option<(&'a str, usize)> {
     let body = &rest[mark.len()..];
     let sign = mark.chars().next()?;
     let mut from = 0;
     while let Some(found) = body[from..].find(sign) {
         let at = from + found;
         let run = body[at..].len() - body[at..].trim_start_matches(sign).len();
+        *left = left.checked_sub(found + run).unwrap_or_default();
+        if *left == 0 {
+            return None;
+        }
         let code = sign == '`';
         let escaped = !code && body[..at].bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1;
         let closes = match mark.len() {
@@ -375,6 +402,7 @@ fn between<'a>(rest: &'a str, mark: &str) -> Option<(&'a str, usize)> {
         }
         from = at + run;
     }
+    *left = left.saturating_sub(body.len() - from);
     None
 }
 
@@ -452,6 +480,14 @@ mod tests {
         let links: Vec<_> = found.iter().filter_map(|span| Some((span.text.as_str(), span.style.link.as_deref()?))).collect();
         assert_eq!(links, [("docs", "https://x.org/a"), ("https://x.org/b_c_d", "https://x.org/b_c_d"), ("https://x.org/?q=ż", "https://x.org/?q=%C5%BC")]);
         assert_eq!(found[1].style.hover.as_deref(), Some("https://x.org/a"));
+        assert_eq!(spans("[wiki](https://x.org/a_(b))")[0].style.link.as_deref(), Some("https://x.org/a_(b)"));
+    }
+
+    #[test]
+    fn a_link_cannot_be_named_after_another() {
+        let found = spans("[https://bank.example](https://evil.example)");
+        assert!(found.iter().all(|span| span.style.link.as_ref().is_none_or(|url| *url == span.text)), "{found:?}");
+        assert_eq!(plain("[https://bank.example](https://evil.example)"), "[https://bank.example](https://evil.example)");
     }
 
     #[test]
@@ -488,10 +524,19 @@ mod tests {
 
     #[test]
     fn hostile_nesting_ends_quickly() {
-        for text in ["*".repeat(2000), "**a".repeat(600), "[a](".repeat(500), "`a``".repeat(500), "||".repeat(1000), "_a*b~~".repeat(300), "<".repeat(2000)] {
-            let start = std::time::Instant::now();
-            render(&text, &Fake, 4000, 50);
-            assert!(start.elapsed().as_millis() < 200, "{}", &text[..8]);
+        let runs: String = (1..90).map(|n| "`".repeat(n) + "a").collect();
+        let repeated = ["*", "**a", "[a](", "`a``", "||", "_a*b~~", "<", "<@", "[", "[a](((", "*\\*", "*\\\\\\*", "* a", "*a **b __c ~~d ||e ", "||*a* ", "http://.", "http://a)", "<http://a", "https://a.b/c "].map(|part| part.repeat(4000 / part.len()));
+        let ended = [format!("{}{}", "http://.".repeat(250), ")".repeat(2000)), format!("{}>", "<".repeat(3999)), format!("h{}", "ttp://a".repeat(500)), runs];
+        for text in repeated.into_iter().chain(ended) {
+            // The fastest of a few, as other tests run at the same time.
+            let took = (0..5).map(|_| {
+                let start = std::time::Instant::now();
+                render(&text, &Fake, 500, 6);
+                start.elapsed()
+            });
+            // A debug build is about 20 times slower than the plugin's.
+            let limit = if cfg!(debug_assertions) { 40 } else { 2 };
+            assert!(took.min().unwrap().as_millis() < limit, "{}", &text[..8]);
         }
     }
 }

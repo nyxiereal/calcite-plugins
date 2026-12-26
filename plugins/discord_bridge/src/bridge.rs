@@ -3,7 +3,10 @@
 //! Everything runs on the server's threads, in calls that only queue and decide. The host does the
 //! network's work elsewhere and calls back with the results as a tick starts.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    hash::{DefaultHasher, Hash, Hasher},
+};
 
 use serde_json::{Value, json};
 use twilight_model::{
@@ -17,11 +20,11 @@ use twilight_model::{
 };
 
 use crate::{
-    abi::{self, Ctx, INFO, WARN},
+    abi::{self, Ctx, INFO, Player, WARN},
     config::{Channel, Config, Webhook},
     game::{self, Advancement, Cause},
-    gateway::{Gateway, State, Step},
-    incoming::{self, Guild, Limits, NamedChannel, Role},
+    gateway::{Gateway, Pace, State, Step},
+    incoming::{self, Guild, Limits, Role},
     names,
     nbt::Tag,
     outbox::{Format, Line, Outbox, Sender, mentions},
@@ -34,13 +37,21 @@ pub const ON_HTTP: u32 = 1;
 pub const ON_SOCKET: u32 = 2;
 pub const ON_ADVANCEMENTS: u32 = 3;
 
+/// Discord's code for a channel or a thread that isn't there.
+const UNKNOWN_CHANNEL: u64 = 10003;
+
 const TOKEN_FILE: &str = "token.txt";
 /// The record the queues are kept in over a reload.
 const QUEUES: &str = "queues";
-const USER_AGENT: &str = concat!("DiscordBot (https://twilight.rs, 0.18) calcite-discord-bridge/", env!("CARGO_PKG_VERSION"));
+/// The record of how often new gateway sessions were started, which a crash doesn't clear, and of who the
+/// bot is, so that its webhooks can be found before the next session starts.
+const PACE: &str = "pace";
+const USER_AGENT: &str = concat!("DiscordBot (https://github.com/nyxiereal/calcite-discord, ", env!("CARGO_PKG_VERSION"), ")");
 
 const SECOND: i64 = 1000;
 const MINUTE: i64 = 60 * SECOND;
+/// A little less than a tick takes.
+const TICK_MS: i64 = 45;
 /// An interaction has to be answered within 3 seconds.
 const ANSWER_MS: i64 = 2500;
 /// How long a stopping server waits for its last messages.
@@ -49,8 +60,24 @@ const HTTP_MS: i32 = 15_000;
 const MAX_TO_GAME: usize = 100;
 /// How many relayed messages are remembered, to show their edits.
 const MAX_SEEN: usize = 500;
-/// How often each player's advancements are looked at, in ticks.
-const ADVANCEMENT_TICKS: u32 = 60;
+/// How often each player's advancements are looked at, in ticks, and the most players looked at in one,
+/// as each takes over a hundred of the host's calls.
+const ADVANCEMENT_TICKS: usize = 60;
+const MAX_LOOKS: usize = 3;
+/// How much of what the gateway sent is read in a tick, in bytes, with some added for each message. The
+/// host ends the plugin when a tick's work takes too long, and a resume can bring thousands at once.
+const MAX_READ: usize = 16_384;
+const READ_COST: usize = 1024;
+/// How many messages of the gateway's may wait to be read.
+const MAX_FRAMES: usize = 5000;
+/// The longest list of roles that's read.
+const MAX_ROLES_BYTES: usize = 400_000;
+/// How many channels' names are asked for in a minute, and for one message, and how many are kept.
+const MAX_LOOKUPS: u32 = 20;
+const MAX_NAMED: usize = 5;
+const MAX_CHANNELS: usize = 500;
+/// How long a socket whose session went on elsewhere stays open for Discord to close.
+const OLD_SOCKET_MS: i64 = MINUTE;
 
 const GREEN: u32 = 0x4FA85B;
 const GRAY: u32 = 0x8B8F96;
@@ -64,10 +91,13 @@ pub enum Kind {
     Channel(u64),
     Webhooks(u64),
     NewWebhook(u64),
+    /// Where a webhook from the config sends to.
+    Hook(u64),
     /// A message, and whether it's already in its simplest form.
     Message(u64, bool),
     Roles(u64),
-    Channels(u64),
+    /// A channel that a message named, after its server.
+    Named(u64, u64),
     Command,
     Reply,
     Topic,
@@ -91,6 +121,10 @@ struct Link {
     guild: Option<Id<GuildMarker>>,
     /// The channel a thread is in, which has its webhooks.
     parent: Option<Id<ChannelMarker>>,
+    /// Whether `parent` was only made out from where the webhook sends to.
+    guessed: bool,
+    /// Whether it's known if this is a thread. Until then a webhook would send to the channel it's in.
+    placed: bool,
     way: Way,
     /// Whether a webhook of the bridge's own went missing once, so it isn't made over and over.
     remade_at: i64,
@@ -106,12 +140,13 @@ struct Link {
 impl Link {
     fn new(settings: Channel, id: Id<ChannelMarker>) -> Link {
         let way = settings.webhook().map_or(Way::Asking, Way::Webhook);
-        Link { id, settings, name: None, guild: None, parent: None, way, remade_at: i64::MIN / 2, outbox: Outbox::default(), again: None, topic: None, topic_at: i64::MIN / 2, held: false }
+        Link { id, settings, name: None, guild: None, parent: None, guessed: false, placed: false, way, remade_at: i64::MIN / 2, outbox: Outbox::default(), again: None, topic: None, topic_at: i64::MIN / 2, held: false }
     }
 
     /// The path and the route of the channel's messages.
     fn path(&self) -> Option<(String, String)> {
         match &self.way {
+            Way::Webhook(_) if !self.placed => None,
             Way::Webhook(hook) => {
                 let thread = self.parent.map_or(String::new(), |_| format!("&thread_id={}", self.id));
                 Some((format!("/webhooks/{}/{}?wait=true{thread}", hook.id, hook.token), format!("webhook {}", hook.id)))
@@ -133,6 +168,12 @@ pub struct Bridge {
     socket: Option<u64>,
     /// The socket from before, open until the new one has the session.
     old_socket: Option<u64>,
+    old_until: i64,
+    /// What the socket brought and isn't read yet, and at the end why it closed.
+    frames: VecDeque<Result<Vec<u8>, String>>,
+    /// When reading began in this tick, and how much was read.
+    read: (i64, usize),
+    pace: Pace,
     rest: Rest<Kind>,
     /// The request that's being handed to the host.
     sending: Option<Request<Kind>>,
@@ -140,6 +181,8 @@ pub struct Bridge {
     applying: bool,
     links: Vec<Link>,
     guilds: HashMap<u64, Guild>,
+    /// When a minute of asking for channels' names began, and how many were asked for.
+    lookups: (i64, u32),
     app: Option<Id<ApplicationMarker>>,
     me: Option<u64>,
     /// The servers the slash commands were sent to.
@@ -151,15 +194,18 @@ pub struct Bridge {
     seen: VecDeque<(u64, String)>,
     warned_blank: bool,
     ticks: u64,
-    players: Vec<String>,
+    players: Vec<Player>,
     max_players: i32,
     presence: String,
     presence_at: i64,
     advancements: Vec<Advancement>,
-    /// Which advancements each player has, a bit each, or none before their first look.
-    done: HashMap<u128, Option<u128>>,
+    /// Which advancements each player has, a bit each, once they were looked at.
+    done: HashMap<u128, u128>,
+    /// Those who joined and weren't looked at yet.
+    joined: VecDeque<u64>,
     /// The last mob that hurt each player, and when.
     hurt: HashMap<u128, (Tag, u64, i64)>,
+    nonce: u64,
     sent: u64,
     received: u64,
     /// Whether the queues were just saved for the next version, which may not have loaded.
@@ -171,6 +217,12 @@ pub struct Bridge {
 fn read_config(ctx: Ctx, text: &str) -> Result<Config, String> {
     let token = ctx.read_file(TOKEN_FILE).ok();
     Config::read(text, token.as_deref())
+}
+
+fn read_pace(ctx: Ctx) -> Pace {
+    let record = ctx.read_record(PACE);
+    let read = |record: Tag| Some(Pace { short: record.int("short")?.try_into().ok()?, last: record.int("last")? });
+    record.and_then(read).unwrap_or_default()
 }
 
 impl Bridge {
@@ -188,11 +240,16 @@ impl Bridge {
             gateway: None,
             socket: None,
             old_socket: None,
+            old_until: 0,
+            frames: VecDeque::new(),
+            read: (0, 0),
+            pace: read_pace(ctx),
             rest: Rest::default(),
             sending: None,
             applying: false,
             links: Vec::new(),
             guilds: HashMap::new(),
+            lookups: (0, 0),
             app: None,
             me: None,
             commanded: HashSet::new(),
@@ -209,14 +266,31 @@ impl Bridge {
             presence_at: i64::MIN / 2,
             advancements: game::advancements(),
             done: HashMap::new(),
+            joined: VecDeque::new(),
             hurt: HashMap::new(),
+            nonce: 0,
             sent: 0,
             received: 0,
             saved: false,
             stopping: false,
         };
         bridge.apply(ctx, config, problem);
+        bridge.remember_bot(ctx);
         bridge
+    }
+
+    /// Who the bot is, from before a reload or a crash, if its token is still the same.
+    fn remember_bot(&mut self, ctx: Ctx) {
+        let Some(record) = ctx.read_record(PACE).filter(|record| record.int("token") == Some(self.token_mark())) else { return };
+        let id = |name: &str| record.int(name).map(|id| id as u64).filter(|&id| id != 0);
+        (self.app, self.me) = (id("app").and_then(Id::new_checked), id("me"));
+    }
+
+    /// What tells one token from another, without being one.
+    fn token_mark(&self) -> i64 {
+        let mut hasher = DefaultHasher::new();
+        self.config.token.hash(&mut hasher);
+        hasher.finish() as i64
     }
 
     /// Puts settings into use. What waits for a channel that's still linked goes on waiting.
@@ -226,7 +300,8 @@ impl Bridge {
             ctx.log(WARN, &format!("Not connected: {problem}. Fix it, then run /discord reload"));
         }
         self.take_back();
-        for op in self.rest.clear() {
+        // A message that's under way goes on. Cancelled, it might be lost, and sent again it might come twice.
+        for op in self.rest.clear(|kind| matches!(kind, Kind::Message(..))) {
             ctx.cancel(op);
         }
         let restart = config.token != self.config.token
@@ -237,7 +312,8 @@ impl Bridge {
                 ctx.cancel(socket);
             }
             let wanted = problem.is_none() && !config.token.is_empty() && !config.channels.is_empty();
-            self.gateway = wanted.then(|| Gateway::new(config.token.clone()));
+            self.frames.clear();
+            self.gateway = wanted.then(|| Gateway::new(config.token.clone(), self.pace));
             self.presence.clear();
         } else if let Some(gateway) = &mut self.gateway
             && matches!(gateway.state, State::Finding(_))
@@ -307,9 +383,11 @@ impl Bridge {
         {
             gateway.closed(now, jitter, "the server was too busy");
         }
-        // These may not have got through, and doing them again does no harm.
+        if self.socket.is_none() {
+            self.frames.clear();
+        }
+        // It may not have got through, and doing it again does no harm.
         self.presence.clear();
-        self.done.retain(|_, done| done.is_some());
     }
 
     /// Puts messages that wait for another try back with their channels.
@@ -350,7 +428,17 @@ impl Bridge {
             self.ask(Kind::Channel(id.get()), "GET", format!("/channels/{id}"), None);
         } else if self.links[at].way == Way::Asking {
             self.links[at].way = Way::Blocked("there's no bot token and no webhook".into(), i64::MAX);
+        } else {
+            self.place(at);
         }
+    }
+
+    /// Asks where the channel's webhook sends to, which tells without a bot whether it's a thread.
+    fn place(&mut self, at: usize) {
+        let Link { id, way, placed: false, .. } = &self.links[at] else { return };
+        let Way::Webhook(hook) = way else { return };
+        let path = format!("/webhooks/{}/{}", hook.id, hook.token);
+        self.rest.push(Request { kind: Kind::Hook(id.get()), method: "GET", route: format!("GET {path}"), path, body: None, bot: false, expires: i64::MAX });
     }
 
     fn look_for_webhook(&mut self, id: u64) {
@@ -441,12 +529,15 @@ impl Bridge {
                 link.topic = json["topic"].as_str().map(str::to_owned);
                 link.guild = guild;
                 link.parent = number(&json["parent_id"]).filter(|_| thread).and_then(Id::new_checked);
+                (link.placed, link.guessed) = (true, false);
+                let name = link.name.clone();
                 if !matches!(link.way, Way::Webhook(_)) {
                     link.way = Way::Asking;
                     self.look_for_webhook(id);
                 }
                 if let Some(guild) = guild {
                     self.learn(now, guild.get());
+                    self.guilds.entry(guild.get()).or_default().channels.insert(id, name);
                     self.register_commands();
                 }
             }
@@ -468,20 +559,26 @@ impl Bridge {
                 Some(hook) => self.use_webhook(ctx, id, hook),
                 None => self.use_bot(ctx, id, "Discord made a webhook without a token"),
             },
-            Kind::Message(id, _) => {
-                self.sent += 1;
+            Kind::Hook(id) => {
+                let channel = number(&answer.json()["channel_id"]).and_then(Id::new_checked);
                 if let Some(link) = self.link(id) {
-                    link.again = None;
+                    link.parent = channel.filter(|channel| *channel != link.id);
+                    (link.placed, link.guessed) = (true, true);
                 }
             }
+            Kind::Message(..) => self.sent += 1,
             Kind::Roles(guild) => {
-                if let Ok(roles) = serde_json::from_slice::<Vec<Role>>(&answer.body) {
+                if answer.body.len() <= MAX_ROLES_BYTES
+                    && let Ok(roles) = serde_json::from_slice::<Vec<Role>>(&answer.body)
+                {
                     self.guilds.entry(guild).or_default().roles = roles.into_iter().map(|role| (role.id.get(), role)).collect();
                 }
             }
-            Kind::Channels(guild) => {
-                if let Ok(channels) = serde_json::from_slice::<Vec<NamedChannel>>(&answer.body) {
-                    self.guilds.entry(guild).or_default().channels = channels.into_iter().filter_map(|channel| Some((channel.id.get(), channel.name?))).collect();
+            Kind::Named(guild, id) => {
+                let json = answer.json();
+                // The bot may see channels of other servers, whose names aren't for this one.
+                if number(&json["guild_id"]) == Some(guild) {
+                    self.guilds.entry(guild).or_default().channels.insert(id, json["name"].as_str().map(printable));
                 }
             }
             Kind::Command | Kind::Reply | Kind::Topic => {}
@@ -536,7 +633,10 @@ impl Bridge {
             Kind::Gateway => self.found_gateway(ctx, now, Err(problem)),
             Kind::Channel(id) => {
                 let Some(link) = self.link(id) else { return };
-                if !matches!(link.way, Way::Webhook(_)) {
+                if matches!(link.way, Way::Webhook(_)) {
+                    let at = self.links.iter().position(|link| link.id.get() == id);
+                    at.into_iter().for_each(|at| self.place(at));
+                } else {
                     link.way = Way::Blocked(format!("the bot can't see the channel ({problem})"), now + 5 * MINUTE);
                 }
                 self.say(ctx, WARN, &format!("The bot can't see channel {id} ({problem}). Check its ID, and that the bot is in the server and has View Channel"));
@@ -545,13 +645,16 @@ impl Bridge {
                 let why = if answer.status == 403 { "it may not manage webhooks".to_owned() } else { problem };
                 self.use_bot(ctx, id, &why);
             }
+            // Sending says more plainly what's wrong with the webhook.
+            Kind::Hook(id) => self.link(id).into_iter().for_each(|link| link.placed = true),
+            Kind::Named(..) => {}
             Kind::Message(id, simple) => self.message_failed(ctx, now, id, simple, request.body.as_deref(), &answer),
-            Kind::Roles(_) | Kind::Channels(_) | Kind::Command | Kind::Reply | Kind::Topic => {
+            Kind::Roles(_) | Kind::Command | Kind::Reply | Kind::Topic => {
                 let what = match request.kind {
                     Kind::Command => "Discord refused a slash command",
                     Kind::Reply => "Discord refused an answer to a slash command",
                     Kind::Topic => "Discord refused a new channel topic. The bot needs the Manage Channels permission",
-                    _ => "Discord didn't give the names of the server's roles or channels",
+                    _ => "Discord didn't give the names of the server's roles",
                 };
                 self.say(ctx, WARN, &format!("{what} ({problem})"));
             }
@@ -565,6 +668,13 @@ impl Bridge {
         let Some(link) = self.link(id) else { return };
         let by_webhook = matches!(link.way, Way::Webhook(_));
         match answer.status {
+            // It was sent before a reload, and how to send it now is still being found out.
+            401 | 403 | 404 if link.way == Way::Asking => link.again = body.map(|body| (body, simple)),
+            400 | 404 if by_webhook && link.guessed && link.parent.is_some() && answer.json()["code"] == UNKNOWN_CHANNEL => {
+                link.parent = None;
+                link.again = body.map(|body| (body, simple));
+                self.say(ctx, WARN, &format!("Channel {id} isn't a thread in its webhook's channel, so messages go to the channel itself. Check the ID in config.toml"));
+            }
             401 | 403 | 404 if by_webhook => {
                 link.again = body.map(|body| (body, simple));
                 let own = link.settings.webhook().is_none();
@@ -603,9 +713,12 @@ impl Bridge {
             ctx.cancel(socket);
         }
         let problem = self.gateway.as_ref().and_then(|gateway| gateway.problem.clone()).unwrap_or_default();
-        for link in &mut self.links {
-            if !matches!(link.way, Way::Webhook(_)) {
-                link.way = Way::Blocked("the bot isn't connected".into(), i64::MAX);
+        self.frames.clear();
+        for at in 0..self.links.len() {
+            if matches!(self.links[at].way, Way::Webhook(_)) {
+                self.place(at);
+            } else {
+                self.links[at].way = Way::Blocked("the bot isn't connected".into(), i64::MAX);
             }
         }
         self.say(ctx, WARN, &format!("Not connected: {problem}. Then run /discord reload"));
@@ -619,6 +732,8 @@ impl Bridge {
                     if let Some(socket) = std::mem::replace(&mut self.old_socket, self.socket.take()) {
                         ctx.cancel(socket);
                     }
+                    // A resume brings what of these wasn't read.
+                    self.frames.clear();
                     match ctx.websocket(&url, ON_SOCKET) {
                         Ok(socket) => self.socket = Some(socket),
                         Err(_) => {
@@ -636,9 +751,8 @@ impl Bridge {
                     }
                 }
                 Step::Settled { resumed } => {
-                    if let Some(socket) = self.old_socket.take() {
-                        ctx.cancel(socket);
-                    }
+                    // Closing it says the session is over, which isn't so after a resume. Discord closes it.
+                    self.old_until = ctx.now() + if resumed { OLD_SOCKET_MS } else { 0 };
                     if !resumed {
                         self.say(ctx, INFO, "Connected to Discord");
                     }
@@ -647,6 +761,15 @@ impl Bridge {
                 Step::Say(text) => self.say(ctx, WARN, &text),
             }
         }
+        if let Some(pace) = self.gateway.as_ref().map(|gateway| gateway.pace).filter(|pace| *pace != self.pace) {
+            self.keep_pace(ctx, pace);
+        }
+    }
+
+    fn keep_pace(&mut self, ctx: Ctx, pace: Pace) {
+        let id = |id: Option<u64>| Tag::Long(id.unwrap_or(0) as i64);
+        let _ = ctx.write_record(PACE, &Tag::map([("short", Tag::Int(pace.short as i32)), ("last", Tag::Long(pace.last)), ("token", Tag::Long(self.token_mark())), ("app", id(self.app.map(Id::get))), ("me", id(self.me))]));
+        self.pace = pace;
     }
 
     pub fn on_socket(&mut self, ctx: Ctx, op: u64) {
@@ -655,32 +778,61 @@ impl Bridge {
             // One that's being replaced may still speak. Resuming brings what it would say.
             if Some(op) != self.old_socket {
                 ctx.cancel(op);
+            } else if result.is_none_or(|result| result.int("ok") != Some(1)) {
+                self.old_socket = None;
             }
             return;
         }
-        let (now, jitter) = (ctx.now(), ctx.random(1000));
-        let Some(gateway) = &mut self.gateway else { return };
         match result {
             Some(Tag::Map(entries)) if entries.iter().any(|(name, value)| name == "ok" && *value == Tag::Byte(1)) => {
-                let data = entries.into_iter().find_map(|(name, value)| match value {
-                    Tag::Bytes(data) if name == "data" => Some(data),
+                self.frames.extend(entries.into_iter().find_map(|(name, value)| match value {
+                    Tag::Bytes(data) if name == "data" => Some(Ok(data)),
                     _ => None,
-                });
-                if let Some(data) = data {
-                    let steps = gateway.message(now, jitter, &data);
-                    self.follow(ctx, steps);
-                }
+                }));
             }
-            result => {
-                self.socket = None;
-                let was_live = gateway.state == State::Live;
-                let error = result.as_ref().and_then(|result| result.text("error")).unwrap_or("no reason given");
-                gateway.closed(now, jitter, error);
-                let problem = gateway.problem.clone().unwrap_or_default();
-                if gateway.state == State::Refused {
-                    self.refused(ctx);
-                } else if was_live {
-                    self.say(ctx, INFO, &format!("Reconnecting to Discord: {problem}"));
+            result => self.frames.push_back(Err(result.as_ref().and_then(|result| result.text("error")).unwrap_or("no reason given").to_owned())),
+        }
+        if self.frames.len() > MAX_FRAMES
+            && let Some(gateway) = &mut self.gateway
+        {
+            // A resume would only bring it all again.
+            gateway.give_up(ctx.now(), ctx.random(1000), "Discord sent more than the server could read");
+            self.frames.clear();
+            self.socket.take().into_iter().for_each(|socket| ctx.cancel(socket));
+            self.say(ctx, WARN, "Discord sent more than the server could read, so some messages were skipped");
+        }
+        self.read_frames(ctx);
+    }
+
+    /// Reads what the gateway sent, as much of it as a tick has time for.
+    fn read_frames(&mut self, ctx: Ctx) {
+        let now = ctx.now();
+        // An empty server that has paused has no ticks, but still gets what the socket brings.
+        if now - self.read.0 >= TICK_MS {
+            self.read = (now, 0);
+        }
+        while self.read.1 < MAX_READ {
+            let (Some(frame), Some(gateway)) = (self.frames.front(), &mut self.gateway) else { return };
+            let jitter = ctx.random(1000);
+            match frame {
+                Ok(data) => {
+                    self.read.1 += data.len() + READ_COST;
+                    let steps = gateway.message(now, jitter, data);
+                    self.follow(ctx, steps);
+                    // Only now, so that it's read again if the host stops this call.
+                    self.frames.pop_front();
+                }
+                Err(error) => {
+                    let was_live = gateway.state == State::Live;
+                    gateway.closed(now, jitter, error);
+                    self.socket = None;
+                    self.frames.clear();
+                    let problem = gateway.problem.clone().unwrap_or_default();
+                    if gateway.state == State::Refused {
+                        self.refused(ctx);
+                    } else if was_live {
+                        self.say(ctx, INFO, &format!("Reconnecting to Discord: {problem}"));
+                    }
                 }
             }
         }
@@ -691,6 +843,7 @@ impl Bridge {
             "READY" => {
                 self.app = serde_json::from_value(data["application"]["id"].clone()).ok();
                 self.me = number(&data["user"]["id"]);
+                self.keep_pace(ctx, self.pace);
                 self.register_commands();
                 let held: Vec<_> = self.links.iter().filter(|link| link.held).map(|link| link.id.get()).collect();
                 held.into_iter().for_each(|id| self.look_for_webhook(id));
@@ -752,7 +905,7 @@ impl Bridge {
         let guild_id = message.guild_id.map(Id::get).or_else(|| self.links.iter().find(|link| Some(link.id.get()) == channel).and_then(|link| link.guild).map(Id::get));
         let guild = guild_id.and_then(|id| self.guilds.get(&id)).unwrap_or(&empty);
         let shown = incoming::show(&message, &data, guild, &limits);
-        let place = channel.and_then(|id| guild.channels.get(&id).cloned().or_else(|| self.links.iter().find(|link| link.id.get() == id)?.name.clone())).unwrap_or_default();
+        let place = channel.and_then(|id| self.links.iter().find(|link| link.id.get() == id)?.name.clone()).unwrap_or_default();
         let (format, edit_format) = self.lines.get_or_insert_with(|| {
             let read = |markup: &str| ctx.parse_markup(markup).unwrap_or_else(|| Tag::str(markup));
             (read(&settings.format), read(&settings.edit_format))
@@ -772,20 +925,43 @@ impl Bridge {
             self.missed += 1;
         }
         self.to_game.push_back(line);
-        if shown.unknown && let Some(guild) = guild_id {
-            self.learn(ctx.now(), guild);
+        if let Some(guild) = guild_id {
+            let now = ctx.now();
+            if shown.unknown_role {
+                self.learn(now, guild);
+            }
+            self.learn_channels(now, guild, &shown.unknown_channels);
         }
     }
 
-    /// Asks for the names of a server's roles and channels, at most once a minute.
+    /// Asks for the names of a server's roles, at most once a minute.
     fn learn(&mut self, now: i64, guild: u64) {
-        let known = self.guilds.entry(guild).or_insert_with(|| Guild { asked_at: i64::MIN / 2, ..Guild::default() });
-        if now - known.asked_at < MINUTE {
+        let known = self.guilds.entry(guild).or_default();
+        if known.asked_at.is_some_and(|at| now - at < MINUTE) {
             return;
         }
-        known.asked_at = now;
+        known.asked_at = Some(now);
         self.ask(Kind::Roles(guild), "GET", format!("/guilds/{guild}/roles"), None);
-        self.ask(Kind::Channels(guild), "GET", format!("/guilds/{guild}/channels"), None);
+    }
+
+    /// Asks for the names of channels a message named, for the next one that does. The list of all of a
+    /// server's channels can be too long to read in a tick.
+    fn learn_channels(&mut self, now: i64, guild: u64, ids: &[u64]) {
+        if now - self.lookups.0 >= MINUTE {
+            self.lookups = (now, 0);
+        }
+        for &id in ids.iter().take(MAX_NAMED) {
+            let known = &mut self.guilds.entry(guild).or_default().channels;
+            if self.lookups.1 == MAX_LOOKUPS || known.contains_key(&id) {
+                continue;
+            }
+            if known.len() >= MAX_CHANNELS {
+                known.clear();
+            }
+            known.insert(id, None);
+            self.lookups.1 += 1;
+            self.ask(Kind::Named(guild, id), "GET", format!("/channels/{id}"), None);
+        }
     }
 
     fn show_messages(&mut self, ctx: Ctx, now: i64) {
@@ -868,7 +1044,7 @@ impl Bridge {
     }
 
     fn player_list(&self) -> String {
-        let names: Vec<_> = self.players.iter().map(|name| escape(name, Allowed::default())).collect();
+        let names: Vec<_> = self.players.iter().map(|player| escape(&player.name, Allowed::default())).collect();
         let count = format!("**{}** of {} players online", names.len(), self.max_players);
         if names.is_empty() { count } else { cut(&format!("{count}: {}", names.join(", ")), 1900) }
     }
@@ -949,6 +1125,9 @@ impl Bridge {
     }
 
     pub fn on_join(&mut self, ctx: Ctx, input: &Tag) {
+        if let Some(player) = input.handle("player").filter(|_| self.wants_advancements()) {
+            self.joined.push_back(player);
+        }
         // A plugin takes the message out for a player who comes unseen.
         if let Some(player) = input.handle("player").filter(|_| input.get("message").is_some()) {
             let template = self.config.events.join.clone();
@@ -1003,10 +1182,29 @@ impl Bridge {
         self.event(ctx, &template, Some(player), &[("death", &line)], RED);
     }
 
-    /// Looks for advancements a player got since the last time, as the host has no event for them.
+    fn wants_advancements(&self) -> bool {
+        !self.config.events.advancement.is_empty() && !self.links.is_empty()
+    }
+
+    /// Has the players who just joined looked at, and some of the others in each tick, so that everyone has their turn every 3 seconds, or
+    /// less often when there are many.
+    fn go_round(&mut self, ctx: Ctx) {
+        for _ in 0..self.joined.len().min(MAX_LOOKS) {
+            self.joined.pop_front().into_iter().for_each(|player| ctx.soon(player, ON_ADVANCEMENTS));
+        }
+        let count = self.players.len();
+        let round = ADVANCEMENT_TICKS.max(count.div_ceil(MAX_LOOKS));
+        let turn = self.ticks as usize % round;
+        for at in turn * count / round..(turn + 1) * count / round {
+            ctx.soon(self.players[at].handle, ON_ADVANCEMENTS);
+        }
+    }
+
+    /// Looks for advancements a player got since the last time, as the host has no event for them. The
+    /// host answers this only in a task of the player's.
     pub fn on_advancements(&mut self, ctx: Ctx, player: u64) {
         let Some(uuid) = ctx.player_uuid(player) else { return };
-        let before = self.done.get(&uuid).copied().flatten();
+        let before = self.done.get(&uuid).copied();
         let mut done = before.unwrap_or(0);
         let mut new = Vec::new();
         for at in (0..self.advancements.len()).filter(|at| done >> at & 1 == 0).collect::<Vec<_>>() {
@@ -1016,10 +1214,15 @@ impl Bridge {
                 Ok(true) => done |= 1 << at,
                 // -9 is one this server doesn't have. Anything else means the player isn't ready.
                 Ok(false) | Err(crate::abi::Status(-9)) => {}
-                Err(_) => return,
+                Err(_) => {
+                    if before.is_none() {
+                        self.joined.push_back(player);
+                    }
+                    return;
+                }
             }
         }
-        self.done.insert(uuid, Some(done));
+        self.done.insert(uuid, done);
         let name = ctx.player_name(player).unwrap_or_default();
         for at in new {
             let title = ctx.plain(&self.advancements[at].title()).unwrap_or_default();
@@ -1027,7 +1230,7 @@ impl Bridge {
             let template = self.config.events.advancement.clone();
             self.event(ctx, &template, Some(player), &[("advancement", &line), ("title", &title)], GOLD);
             done |= 1 << at;
-            self.done.insert(uuid, Some(done));
+            self.done.insert(uuid, done);
         }
     }
 
@@ -1054,9 +1257,14 @@ impl Bridge {
             }
             let link = &mut self.links[at];
             let format = Format { server: &self.server, webhook: matches!(link.way, Way::Webhook(_)), cards: self.config.events.cards, mentions: &self.mentions };
-            let Some((body, simple)) = link.again.take().or_else(|| link.outbox.next(&format).map(|body| (body, false))) else { continue };
+            let Some((mut body, simple)) = link.again.take().or_else(|| link.outbox.next(&format).map(|body| (body, false))) else { continue };
             let kind = Kind::Message(link.id.get(), simple);
             let bot = link.way == Way::Bot;
+            if bot {
+                // Sent again after an answer that got lost, Discord knows it by this. Webhooks have no such thing.
+                self.nonce += 1;
+                (body["nonce"], body["enforce_nonce"]) = (format!("{now}-{}", self.nonce).into(), true.into());
+            }
             self.rest.push(Request { kind, method: "POST", path, body: Some(body.to_string()), route, bot, expires: i64::MAX });
         }
     }
@@ -1076,9 +1284,16 @@ impl Bridge {
         if self.ticks % 20 == 1 {
             self.count_players(ctx, now);
         }
+        self.read_frames(ctx);
         if let Some(gateway) = &mut self.gateway {
             let steps = gateway.tick(now, ctx.random(1000));
             self.follow(ctx, steps);
+        }
+        if now >= self.old_until && self.socket.is_some() && self.gateway.as_ref().is_some_and(|gateway| gateway.state == State::Live) {
+            self.old_socket.take().into_iter().for_each(|socket| ctx.cancel(socket));
+        }
+        if self.wants_advancements() {
+            self.go_round(ctx);
         }
         self.show_messages(ctx, now);
         self.pump(ctx, now);
@@ -1091,27 +1306,16 @@ impl Bridge {
     }
 
     fn count_players(&mut self, ctx: Ctx, now: i64) {
-        let players = ctx.players();
+        self.players = ctx.players();
         self.max_players = ctx.max_players();
-        if !self.config.events.advancement.is_empty() && !self.links.is_empty() {
-            for player in &players {
-                if let Some(uuid) = ctx.player_uuid(player.handle)
-                    && !self.done.contains_key(&uuid)
-                    && ctx.every(player.handle, 1, ADVANCEMENT_TICKS, ON_ADVANCEMENTS).is_ok()
-                {
-                    self.done.insert(uuid, None);
-                }
-            }
-        }
-        self.players = players.into_iter().map(|player| player.name).collect();
         let counts = [("online", self.players.len().to_string()), ("max", self.max_players.to_string())];
         let values: Vec<_> = counts.iter().map(|(name, value)| (*name, value.as_str())).collect();
         let presence = fill_text(&self.config.bot.presence, &values);
         if presence != self.presence && now - self.presence_at >= 15 * SECOND {
             (self.presence, self.presence_at) = (presence, now);
             let activity: Activity = MinimalActivity { kind: ActivityType::Watching, name: cut(&self.presence, 128), url: None }.into();
-            let shown = UpdatePresencePayload::new([activity], false, None, Presence::Online);
-            if let (Some(gateway), Ok(shown), false) = (&mut self.gateway, shown, self.presence.is_empty()) {
+            let shown = UpdatePresencePayload::new([activity], false, None, Presence::Online).ok().filter(|_| !self.presence.trim().is_empty());
+            if let Some(gateway) = &mut self.gateway {
                 let step = gateway.show(shown);
                 self.follow(ctx, step.into_iter().collect());
             }
@@ -1190,6 +1394,8 @@ impl Bridge {
         if self.stopping {
             return;
         }
+        // A reload is asked for, so the sessions before it don't count as ones that ended too soon.
+        self.keep_pace(ctx, Pace { short: self.pace.short.min(1), ..self.pace });
         self.take_back();
         let waits = |link: &&Link| !link.outbox.is_empty() || link.again.is_some();
         let queues: HashMap<_, _> = self.links.iter().filter(waits).map(|link| (link.id.get(), (link.again.as_ref().map(|(body, _)| body), link.outbox.lines()))).collect();
@@ -1218,6 +1424,7 @@ impl Bridge {
     pub fn reload(&mut self, ctx: Ctx) -> Result<(), String> {
         let text = ctx.read_file("config.toml").map_err(|_| format!("config.toml can't be read: {}", ctx.last_error()))?;
         let config = read_config(ctx, &text)?;
+        self.pace.short = self.pace.short.min(1);
         self.apply(ctx, config, None);
         Ok(())
     }

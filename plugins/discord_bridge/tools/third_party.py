@@ -25,7 +25,9 @@ for package in sorted(packages, key=lambda p: p["name"]):
     else:
         missing.append(name)
 
-out = ["# Third-party licences", "", "The plugin contains these crates."]
+out = ["# Third-party licences", "", "The plugin contains Rust's standard library, with the crates inside it, and these crates."]
+rust = (root / "tools/rust-license.txt").read_text().strip()
+out += ["", "- [Rust's standard library](https://github.com/rust-lang/rust), MIT OR Apache-2.0", "", "```text", rust, "```"]
 for text, names in texts.items():
     out += ["", *(f"- {name}" for name in names), "", "```text", text, "```"]
 if missing:

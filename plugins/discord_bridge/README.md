@@ -7,9 +7,13 @@ A Calcite plugin that links chat on a Minecraft server with channels on Discord,
 - Joins, leaves, deaths, advancements, and the server's start and stop are sent to Discord. You can reword each one or turn it off.
 - `/players` in Discord lists who is online. The bot's status line shows how many are.
 
-It's written in Rust and runs as one sandboxed WebAssembly file. It needs plugin API 1.20 or newer and was tested on Calcite 0.1.0 for Minecraft 26.4.1.
+It's written in Rust and runs as one sandboxed WebAssembly file. It needs plugin API 1.20 or newer and was tested on Calcite 1.0.0 for Minecraft 26.4.1.
 
-## Set it up
+This is an early version. Most of its tests run real servers against a stand-in for Discord. With the real Discord, only the login, messages from Discord to the game, and the server's start message have been tried.
+
+## Install
+
+Download `discord_bridge.calcite` from the [releases](https://github.com/nyxiereal/calcite-discord/releases), then follow these steps.
 
 ### 1. Make the bot
 
@@ -86,7 +90,7 @@ If your server records its inputs for replays, turn that off or delete the recor
 | `from_discord` | `true` | Shows the channel's messages in the game. |
 | `chat` | `true` | Sends players' chat to the channel. |
 | `events` | `true` | Sends what `[events]` describes to the channel. |
-| `webhook_url` | empty | A webhook to send through. When empty, the bot uses its own. With a webhook and no token, the bridge only sends. |
+| `webhook_url` | empty | A webhook to send through. When empty, the bot uses its own. With a webhook and no token, the bridge only sends. For a thread, use a webhook of the channel it's in. |
 
 `[to_discord]`:
 
@@ -150,22 +154,27 @@ Tell your players that their chat goes to Discord.
 ## Limits
 
 - Discord takes about 5 messages from a webhook every 2 seconds. When a player says several things quickly, they share a message. When more than 20 lines wait, all players share messages from the server, with a name before each line.
-- When Discord is down, up to 500 lines wait for each channel. After that the oldest are dropped, and Discord is told how many. Lines that wait survive `/plugin reload`, but not a restart.
-- As the server stops, the bridge sends the lines that still wait, as far as Discord's limit allows. The log says how many were left out.
+- When Discord is down, up to 500 lines wait for each channel. After that the oldest are dropped, and Discord is told how many. Lines that wait survive `/plugin reload`, but not a restart. One that is being sent at that moment isn't sent again if it fails.
+- When Discord takes a message but its answer gets lost, the bridge sends the message again. A webhook's message can then appear twice.
+- As the server stops, the bridge sends the lines that still wait, as far as Discord's limit allows. The log says how many were left out. These go out at once, so the last few messages can arrive in another order.
+- The first time a message mentions a channel you didn't link, the game shows it as `#a channel`, as the bridge only then asks for its name.
 - Up to 100 messages from Discord wait for the game. After that the oldest are skipped, and players are told how many.
 - Discord refuses names with `discord` or `clyde` in them, so a letter becomes `*`, as in `d*scord`.
 - Calcite tells plugins the cause of a death but not its message. The bridge rebuilds the message, without weapons' names and the special messages for falls. Death and advancement messages are in English.
-- Calcite has no event for advancements, so the bridge looks for new ones every 3 seconds. It knows the game's own, and not those of data packs.
+- Calcite has no event for advancements, so the bridge looks for new ones every 3 seconds, or less often with more than 180 players. It knows the game's own, and not those of data packs.
 - Calcite stops plugins' calls in a tick that runs late, and doesn't repeat them. While a server lags, some lines of chat never reach the bridge. In a test where most ticks were late, 4 to 6 lines of 100 were lost. The bridge goes on as soon as ticks are on time.
+- Calcite restarts a plugin that takes too long in a tick, and turns it off after five times in a minute. The bridge spreads its work over ticks to stay clear of that. It was tested with 300 players and with 600 messages from Discord at once. A restart loses the lines that wait.
+- After a short disconnect, Discord sends the messages the bridge missed. When Discord ends the session, it doesn't, so messages written before the new session starts never reach the game.
+- Discord allows a bot 1,000 new sessions a day. When sessions keep ending soon after they start, the bridge waits longer before each new one, up to 10 minutes.
 - `/players` also lists players that a vanish plugin hides.
 
 ## Why these libraries
 
 The bridge uses [twilight](https://twilight.rs) 0.18, a maintained Discord library for Rust. `twilight-model` has the types, `twilight-validate` the limits and `twilight-mention` the mention parser. The parts of twilight that open connections aren't used, and neither is serenity. Both need the tokio runtime, which can't run in Calcite's sandbox.
 
-A native plugin could use them. It would need a build for each system, would crash the whole server when it crashes, and would have to stop its own threads at every reload. On the Calcite version tested, a native plugin made outside Calx also crashed the server as it stopped, even when it did nothing.
+A native plugin could use them. It would need a build for each system, would crash the whole server when it crashes, and would have to stop its own threads at every reload.
 
-So Calcite's own HTTP and WebSocket calls carry the traffic, on the server's network threads. They give the plugin its answers at the start of a tick. The gateway session and the rate limits are in `src/gateway.rs` and `src/rest.rs`. Calcite sends only binary WebSocket messages, so the gateway speaks Erlang's term format, one of the two that Discord supports, through the `eetf` crate.
+So Calcite's own HTTP and WebSocket calls carry the traffic, on the server's network threads. They give the plugin its answers at the start of a tick. The gateway session and the rate limits are in `src/gateway.rs` and `src/rest.rs`. Calcite sends only binary WebSocket messages, so the gateway speaks Erlang's term format, one of the two that Discord supports. `src/etf.rs` reads and writes it.
 
 ## Build and test
 
@@ -175,9 +184,10 @@ You need Rust with the `wasm32-unknown-unknown` target, a Calcite binary, and Py
 make CALCITE=/path/to/calcite         # writes build/discord_bridge.calcite
 make test CALCITE=/path/to/calcite    # unit tests, then real servers with real clients
 make ticks CALCITE=/path/to/calcite   # tick times under a flood of chat
+make soak CALCITE=/path/to/calcite    # 11 minutes with 80 players and a Discord that keeps failing
 ```
 
-The tests run against `tests/fake_discord.py`, a stand-in for Discord's gateway and API on localhost. They use a made-up token, ports 25800 to 25849, and never contact Discord.
+The tests run against `tests/fake_discord.py`, a stand-in for Discord's gateway and API on localhost. They use a made-up token, ports 25800 to 25999, and never contact Discord.
 
 The same `.calcite` file is for every system Calcite runs on. It was tested on Linux x86-64 only.
 

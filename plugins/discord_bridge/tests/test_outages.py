@@ -26,7 +26,7 @@ def gateway():
         maple = Bot(PORT, "Maple")
         assert maple.ready.wait(20)
         identify = discord.identifies[0]
-        assert identify["intents"] == 1 << 9 | 1 << 15 and identify["shard"] is None if "shard" in identify else True
+        assert identify["intents"] == 1 << 9 | 1 << 15 and identify["shard"] == [0, 1], identify
         wait(lambda: discord.beats >= 2, 10, "no heartbeats")
 
         def resumed(cause, text):

@@ -1,18 +1,21 @@
 //! A Discord message, as the parts of a line of chat.
 
-use std::collections::HashMap;
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 use twilight_model::{
     channel::{Attachment, Message, message::{MessageType, sticker::MessageSticker}},
-    id::{Id, marker::{ChannelMarker, RoleMarker, UserMarker}},
+    id::{Id, marker::{RoleMarker, UserMarker}},
 };
 
 use crate::{
     markdown::{Names, Span, Style, render},
     nbt::Tag,
-    text::{cut, printable},
+    text::{cut, is_visible, printable},
 };
 
 /// The parts of a role the bridge shows. Discord sends far more.
@@ -26,20 +29,14 @@ pub struct Role {
     pub position: i64,
 }
 
-#[derive(Clone, Debug, Deserialize)]
-pub struct NamedChannel {
-    pub id: Id<ChannelMarker>,
-    #[serde(default)]
-    pub name: Option<String>,
-}
-
 /// What the bridge knows of a Discord server.
 #[derive(Default)]
 pub struct Guild {
     pub roles: HashMap<u64, Role>,
-    pub channels: HashMap<u64, String>,
-    /// When its names were last asked for.
-    pub asked_at: i64,
+    /// The channels that were asked for, and none for one that has no name to give.
+    pub channels: HashMap<u64, Option<String>>,
+    /// When its roles were last asked for.
+    pub asked_at: Option<i64>,
 }
 
 pub struct Limits {
@@ -54,14 +51,17 @@ pub struct Shown {
     pub username: String,
     pub role: String,
     pub message: Vec<Tag>,
-    /// Whether it named a role or a channel that `Guild` doesn't have.
-    pub unknown: bool,
+    /// Whether it named a role that `Guild` doesn't have.
+    pub unknown_role: bool,
+    /// The channels it named that `Guild` doesn't have.
+    pub unknown_channels: Vec<u64>,
 }
 
 struct Lookup<'a> {
     guild: &'a Guild,
     users: HashMap<u64, String>,
-    unknown: std::cell::Cell<bool>,
+    unknown_role: Cell<bool>,
+    unknown_channels: RefCell<Vec<u64>>,
 }
 
 impl Names for Lookup<'_> {
@@ -71,14 +71,15 @@ impl Names for Lookup<'_> {
 
     fn role(&self, id: u64) -> Option<(String, Option<u32>)> {
         let role = self.guild.roles.get(&id);
-        self.unknown.set(self.unknown.get() || role.is_none());
+        self.unknown_role.set(self.unknown_role.get() || role.is_none());
         role.map(|role| (role.name.clone(), (role.color != 0).then_some(role.color)))
     }
 
     fn channel(&self, id: u64) -> Option<String> {
-        let channel = self.guild.channels.get(&id);
-        self.unknown.set(self.unknown.get() || channel.is_none());
-        channel.cloned()
+        self.guild.channels.get(&id).cloned().unwrap_or_else(|| {
+            self.unknown_channels.borrow_mut().push(id);
+            None
+        })
     }
 }
 
@@ -117,7 +118,7 @@ pub fn is_blank(message: &Message) -> bool {
 
 /// The name people see: the nickname on this server, else the display name, else the username.
 fn display(nick: Option<&str>, global: Option<&str>, name: &str, id: Id<UserMarker>) -> String {
-    let named = |name: &str| Some(cut(printable(name).trim(), 32)).filter(|name| !name.is_empty());
+    let named = |name: &str| Some(cut(printable(name).trim(), 32)).filter(|name| is_visible(name));
     [nick, global, Some(name)].into_iter().flatten().find_map(named).unwrap_or_else(|| id.to_string())
 }
 
@@ -139,10 +140,13 @@ fn author(message: &Message) -> String {
 }
 
 pub fn show(message: &Message, raw: &Value, guild: &Guild, limits: &Limits) -> Shown {
-    let names = Lookup { guild, users: mentioned(raw), unknown: false.into() };
+    let names = Lookup { guild, users: mentioned(raw), unknown_role: false.into(), unknown_channels: RefCell::default() };
     let mut spans = Vec::new();
     if let Some(original) = &message.referenced_message {
-        let (quote, more) = render(&original.content, &names, 100, 1);
+        // A quote is short, so there's no need to read the whole message for it.
+        let (start, rest) = original.content.split_at(original.content.char_indices().nth(400).map_or(original.content.len(), |(at, _)| at));
+        let (quote, more) = render(start, &names, 100, 1);
+        let more = more || !rest.is_empty();
         let quote: String = quote.into_iter().map(|span| span.text).collect();
         let hover = format!("{}{}", if quote.is_empty() { "(no text)" } else { &quote }, if more { "…" } else { "" });
         spans.push(Span::new(format!("(to {}) ", author(original)), Style { hover: Some(hover), ..Span::gray("").style }));
@@ -184,7 +188,8 @@ pub fn show(message: &Message, raw: &Value, guild: &Guild, limits: &Limits) -> S
         username,
         role: roles.first().map(|role| printable(&role.name)).unwrap_or_default(),
         message: spans.iter().map(Span::component).collect(),
-        unknown: names.unknown.get(),
+        unknown_role: names.unknown_role.get(),
+        unknown_channels: names.unknown_channels.into_inner(),
     }
 }
 
@@ -221,7 +226,7 @@ mod tests {
 
     fn guild() -> Guild {
         let role = |id, name: &str, color, position| (id, Role { id: Id::new(id), name: name.into(), color, position });
-        Guild { roles: HashMap::from([role(20, "Mods", 0xFF0000, 5), role(21, "Everyone's friend", 0, 9)]), channels: HashMap::from([(30, "general".into())]), asked_at: 0 }
+        Guild { roles: HashMap::from([role(20, "Mods", 0xFF0000, 5), role(21, "Everyone's friend", 0, 9)]), channels: HashMap::from([(30, Some("general".into()))]), asked_at: None }
     }
 
     /// A message as the gateway sends it, with `more` in place of what it has.
@@ -256,15 +261,16 @@ mod tests {
         assert_eq!((found.username.as_str(), found.role.as_str()), ("ann_1", "Everyone's friend"));
         let member = json!({"roles": [], "nick": "§kAnn\nBee", "joined_at": null, "deaf": false, "mute": false, "flags": 0});
         assert_eq!(plain(&shown(json!({"member": member})).name), "kAnn Bee");
-        let author = json!({"id": "50", "username": "\u{202e}", "global_name": "\u{200b}", "discriminator": "0", "avatar": null});
+        let author = json!({"id": "50", "username": "\u{202e}", "global_name": "\u{3164}\u{200d}", "discriminator": "0", "avatar": null});
         assert_eq!(plain(&shown(json!({"author": author})).name), "50");
     }
 
     #[test]
     fn mentions_use_display_names() {
         let found = shown(json!({"content": "<@51> <@&20> <#30>", "mentions": [{"id": "51", "username": "bob", "global_name": "Bob", "discriminator": "0", "avatar": null, "member": {"nick": "Bobby"}}]}));
-        assert_eq!((text(&found), found.unknown), ("@Bobby @Mods #general".into(), false));
-        assert!(shown(json!({"content": "<#31>"})).unknown);
+        assert_eq!((text(&found), found.unknown_role, &found.unknown_channels[..]), ("@Bobby @Mods #general".into(), false, &[][..]));
+        assert_eq!(shown(json!({"content": "<#31>"})).unknown_channels, [31]);
+        assert!(shown(json!({"content": "<@&31>"})).unknown_role);
     }
 
     #[test]

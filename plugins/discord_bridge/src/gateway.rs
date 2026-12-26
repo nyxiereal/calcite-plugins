@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 use twilight_model::gateway::{
-    Capabilities, Intents, OpCode,
+    Capabilities, Intents, OpCode, ShardId,
     payload::outgoing::{
         Identify, Resume,
         identify::{IdentifyInfo, IdentifyProperties},
@@ -19,6 +19,12 @@ const PATIENCE_MS: i64 = 30_000;
 const MAX_BACKOFF_MS: i64 = 120_000;
 /// How many tries at resuming may fail in a row before a new session is started.
 const MAX_RESUMES: u32 = 4;
+/// How far apart new sessions start. Discord takes one every 5 seconds, and 1000 a day. At the 1000th
+/// it resets the bot's token.
+const SPACING_MS: i64 = 5500;
+const MAX_SPACING_MS: i64 = 600_000;
+/// How long a session has to last before the next one needn't wait longer than the last.
+const STABLE_MS: i64 = 300_000;
 
 #[derive(Debug)]
 pub enum Step {
@@ -54,6 +60,22 @@ struct Session {
     url: String,
 }
 
+/// How often new sessions were started lately. The bridge keeps it where a crash doesn't reach, as one
+/// that crashes over and over also starts sessions over and over.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Pace {
+    /// How many sessions in a row ended soon after they started.
+    pub short: u32,
+    pub last: i64,
+}
+
+impl Pace {
+    /// When the next session may start.
+    fn next(self) -> i64 {
+        if self.short == 0 { 0 } else { self.last + (SPACING_MS << (self.short - 1).min(8)).min(MAX_SPACING_MS) }
+    }
+}
+
 struct Heart {
     every: i64,
     next: i64,
@@ -70,12 +92,15 @@ pub struct Gateway {
     seq: Option<u64>,
     heart: Option<Heart>,
     failures: u32,
+    pub pace: Pace,
+    /// When Discord has new sessions left again.
     next_identify: i64,
+    live_since: i64,
     presence: Option<UpdatePresencePayload>,
 }
 
 impl Gateway {
-    pub fn new(token: String) -> Gateway {
+    pub fn new(token: String, pace: Pace) -> Gateway {
         Gateway {
             token,
             state: State::Waiting(0),
@@ -85,20 +110,27 @@ impl Gateway {
             seq: None,
             heart: None,
             failures: 0,
+            pace,
             next_identify: 0,
+            live_since: 0,
             presence: None,
         }
     }
 
     /// The status shown for the bot, from its next session or, while it's live, at once.
-    pub fn show(&mut self, presence: UpdatePresencePayload) -> Option<Step> {
-        self.presence = Some(presence);
-        (self.state == State::Live).then(|| self.send(OpCode::PresenceUpdate, json!(self.presence)))
+    /// None shows no status.
+    pub fn show(&mut self, presence: Option<UpdatePresencePayload>) -> Option<Step> {
+        self.presence = presence;
+        let shown = self.presence.as_ref().map_or_else(|| json!({"activities": [], "afk": false, "since": null, "status": "online"}), |presence| json!(presence));
+        (self.state == State::Live).then(|| self.send(OpCode::PresenceUpdate, shown))
     }
 
     /// Does what's due. `jitter` is a random number below 1000.
     pub fn tick(&mut self, now: i64, jitter: i64) -> Vec<Step> {
         let mut steps = Vec::new();
+        if self.state == State::Live && now - self.live_since >= STABLE_MS {
+            self.pace.short = 0;
+        }
         match self.state {
             State::Waiting(until) if now >= until => match (&self.session, &self.url) {
                 (Some(Session { url, .. }), _) => {
@@ -109,8 +141,7 @@ impl Gateway {
                     steps.push(Step::Find);
                     self.state = State::Finding(now);
                 }
-                // Discord takes one new session every 5 seconds.
-                (None, Some(_)) if now < self.next_identify => self.state = State::Waiting(self.next_identify),
+                (None, Some(_)) if now < self.next_identify.max(self.pace.next()) => self.state = State::Waiting(self.next_identify.max(self.pace.next())),
                 (None, Some(url)) => {
                     steps.push(Step::Connect(url.clone()));
                     self.state = State::Opening(now);
@@ -154,7 +185,7 @@ impl Gateway {
     pub fn refuse(&mut self, problem: String) {
         self.problem = Some(problem);
         self.state = State::Refused;
-        self.session = None;
+        self.end_session();
         self.heart = None;
     }
 
@@ -167,11 +198,13 @@ impl Gateway {
         let refused = match code {
             Some(4004) => "Discord doesn't accept the bot's token. Copy a new one from the Bot page of the developer portal",
             Some(4013 | 4014) => "Turn on Message Content Intent on the Bot page of the developer portal",
-            Some(4010..=4012) => "Discord doesn't accept this version of the bridge",
+            Some(4010) => "Discord refused the bridge's login. This is a fault in the bridge, so please report it",
+            Some(4011) => "The bot is on too many Discord servers for the bridge. Make a bot just for this server",
+            Some(4012) => "Discord doesn't accept this version of the bridge",
             _ => {
                 // 1000 and 1001 end a session, as do a bad sequence number and a timeout.
                 if matches!(code, Some(1000 | 1001 | 4003 | 4007 | 4009)) {
-                    self.session = None;
+                    self.end_session();
                 }
                 return self.failed(now, jitter, &format!("the connection to Discord's gateway ended: {error}"));
             }
@@ -179,16 +212,23 @@ impl Gateway {
         self.refuse(refused.into());
     }
 
+    /// Starts over with a new session, as this one can't go on.
+    pub fn give_up(&mut self, now: i64, jitter: i64, problem: &str) {
+        self.end_session();
+        self.failed(now, jitter, problem);
+    }
+
+    /// The next session begins with a look at how many Discord still allows today.
+    fn end_session(&mut self) {
+        (self.session, self.seq, self.url) = (None, None, None);
+    }
+
     fn failed(&mut self, now: i64, jitter: i64, problem: &str) {
         self.problem = Some(problem.to_owned());
         self.heart = None;
         self.failures += 1;
         if self.failures > MAX_RESUMES {
-            self.session = None;
-        }
-        if self.failures > 2 * MAX_RESUMES {
-            // The address may have changed too.
-            self.url = None;
+            self.end_session();
         }
         // The first try comes at once, as most disconnects are routine.
         let wait = if self.failures == 1 { 0 } else { (1000 << self.failures.min(8)).min(MAX_BACKOFF_MS) };
@@ -223,20 +263,21 @@ impl Gateway {
             }
             Some(9) => {
                 if body != &Value::Bool(true) {
-                    self.session = None;
-                    self.seq = None;
+                    self.end_session();
                 }
-                self.heart = None;
-                self.problem = Some("Discord ended the session".into());
-                self.state = State::Waiting(now + 1000 + 4 * jitter);
+                self.failed(now, jitter, "Discord ended the session");
+                if let State::Waiting(until) = &mut self.state {
+                    // Discord asks for a pause of 1 to 5 seconds, at random.
+                    *until = (*until).max(now + 1000 + 4 * jitter);
+                }
                 Vec::new()
             }
-            Some(0) => self.event(payload),
+            Some(0) => self.event(now, payload),
             _ => Vec::new(),
         }
     }
 
-    fn event(&mut self, mut payload: Value) -> Vec<Step> {
+    fn event(&mut self, now: i64, mut payload: Value) -> Vec<Step> {
         self.seq = payload["s"].as_u64().or(self.seq);
         let name = payload["t"].as_str().unwrap_or_default().to_owned();
         let data = payload["d"].take();
@@ -248,6 +289,7 @@ impl Gateway {
                 self.session = text("session_id").zip(url).map(|(id, url)| Session { id, url });
             }
             self.state = State::Live;
+            self.live_since = now;
             self.failures = 0;
             self.problem = None;
             steps.push(Step::Settled { resumed: name == "RESUMED" });
@@ -261,7 +303,7 @@ impl Gateway {
             let resume = Resume::new(seq, session.id.clone(), self.token.clone());
             return Step::Send(etf::encode(&json!(resume)));
         }
-        self.next_identify = now + 5500;
+        self.pace = Pace { short: self.pace.short + 1, last: now };
         let library = "calcite-discord-bridge";
         let identify = Identify::new(IdentifyInfo {
             capabilities: Capabilities::empty(),
@@ -272,7 +314,8 @@ impl Gateway {
             large_threshold: 50,
             presence: self.presence.clone(),
             properties: IdentifyProperties::new(library, library, "calcite"),
-            shard: None,
+            // Left out, it would go as null, which Discord refuses with code 4010.
+            shard: Some(ShardId::ONE),
             token: self.token.clone(),
         });
         Step::Send(etf::encode(&json!(identify)))
@@ -309,7 +352,7 @@ mod tests {
 
     /// A gateway that has found its address, connected and got a session.
     fn live() -> Gateway {
-        let mut gateway = Gateway::new("secret".into());
+        let mut gateway = Gateway::new("secret".into(), Pace::default());
         assert!(matches!(gateway.tick(0, 0)[..], [Step::Find]));
         gateway.found(0, 0, Ok((URL.into(), 0)));
         let steps = gateway.tick(0, 0);
@@ -317,6 +360,7 @@ mod tests {
         let steps = gateway.message(0, 500, &frame(json!({"op": 10, "d": {"heartbeat_interval": 40_000}})));
         let identify = sent(&steps);
         assert_eq!((&identify["op"], &identify["d"]["token"], &identify["d"]["intents"]), (&json!(2), &json!("secret"), &json!(33_280)));
+        assert_eq!(identify["d"]["shard"], json!([0, 1]));
         gateway.message(0, 0, &frame(json!({"op": 0, "s": 1, "t": "READY", "d": {"session_id": "abc", "resume_gateway_url": "wss://resume.example"}})));
         assert_eq!(gateway.state, State::Live);
         gateway
@@ -324,7 +368,7 @@ mod tests {
 
     /// The first connection made from `now` on, looking every tick.
     fn next_connect(gateway: &mut Gateway, mut now: i64) -> (i64, String) {
-        for _ in 0..10_000 {
+        for _ in 0..20_000 {
             for step in gateway.tick(now, 500) {
                 match step {
                     Step::Connect(url) => return (now, url),
@@ -381,7 +425,7 @@ mod tests {
             gateway.closed(10_000, 0, error);
             assert_eq!(next_connect(&mut gateway, 10_000).1.contains("resume"), resumes, "{error}");
         }
-        for (error, word) in [("closed: 4004 Authentication failed.", "token"), ("closed: 4014 Disallowed intent(s).", "Message Content")] {
+        for (error, word) in [("closed: 4004 Authentication failed.", "token"), ("closed: 4014 Disallowed intent(s).", "Message Content"), ("closed: 4010 Invalid shard.", "report"), ("closed: 4011 Sharding required.", "too many"), ("closed: 4012 Invalid API version.", "version")] {
             let mut gateway = live();
             gateway.closed(10_000, 0, error);
             assert_eq!(gateway.state, State::Refused);
@@ -404,9 +448,42 @@ mod tests {
         assert!(waits.iter().all(|&wait| wait <= 160_000) && *waits.last().unwrap() >= 120_000, "{waits:?}");
     }
 
+    /// How many sessions are started in `span`, when each ends by `end` as soon as it's up.
+    fn sessions(span: i64, end: impl Fn(&mut Gateway, i64)) -> usize {
+        let (mut gateway, mut now, mut count) = (live(), 0, 1);
+        end(&mut gateway, now);
+        loop {
+            (now, _) = next_connect(&mut gateway, now);
+            if now > span {
+                return count;
+            }
+            let steps = gateway.message(now, 500, &frame(json!({"op": 10, "d": {"heartbeat_interval": 40_000}})));
+            count += usize::from(sent(&steps)["op"] == 2);
+            gateway.message(now, 0, &frame(json!({"op": 0, "s": 1, "t": "READY", "d": {"session_id": "abc"}})));
+            end(&mut gateway, now);
+        }
+    }
+
+    #[test]
+    fn sessions_that_end_at_once_come_ever_more_slowly() {
+        let day = 86_400_000;
+        let refused = |gateway: &mut Gateway, now| drop(gateway.message(now, 500, &frame(json!({"op": 9, "d": false}))));
+        let closed = |gateway: &mut Gateway, now| gateway.closed(now, 500, "closed: 4009");
+        assert!(sessions(60_000, refused) <= 6 && sessions(60_000, closed) <= 6);
+        assert!(sessions(day, refused) < 200 && sessions(day, closed) < 200);
+        // One that lasted lets the next start at once, and a new gateway goes on at the old one's pace.
+        let mut gateway = live();
+        assert_eq!(gateway.pace.short, 1);
+        gateway.message(200_000, 0, &frame(json!({"op": 11})));
+        gateway.tick(STABLE_MS, 0);
+        assert_eq!(gateway.pace.short, 0);
+        let mut next = Gateway::new("secret".into(), Pace { short: 4, last: 1000 });
+        assert!(next_connect(&mut next, 1000).0 >= 45_000);
+    }
+
     #[test]
     fn new_sessions_are_spaced_and_silence_ends() {
-        let mut gateway = Gateway::new("secret".into());
+        let mut gateway = Gateway::new("secret".into(), Pace::default());
         gateway.tick(0, 0);
         gateway.found(0, 0, Ok((URL.into(), 60_000)));
         assert!(next_connect(&mut gateway, 0).0 >= 60_000);
@@ -417,7 +494,7 @@ mod tests {
 
     #[test]
     fn the_token_is_not_sent_in_the_clear() {
-        let mut gateway = Gateway::new("secret".into());
+        let mut gateway = Gateway::new("secret".into(), Pace::default());
         gateway.tick(0, 0);
         gateway.found(0, 0, Ok(("ws://gateway.example".into(), 0)));
         assert_eq!(gateway.state, State::Refused);

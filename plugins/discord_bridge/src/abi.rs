@@ -314,10 +314,11 @@ impl Ctx {
         unsafe { raw::data_remove(self.0, OWNER_GLOBAL, 0, LIFETIME_SESSION, name.as_ptr(), name.len()) };
     }
 
-    /// Runs `callback` for `player`, with their handle, every `period` ticks until they leave.
-    pub fn every(self, player: u64, delay: u32, period: u32, callback: u32) -> Result<()> {
-        let data = player.to_le_bytes();
-        self.handle(|out| unsafe { raw::task_schedule(self.0, TASK_ON_PLAYER, player, delay, period, callback, data.as_ptr(), data.len(), out) }).map(drop)
+    /// Runs `callback` once for `player`, with their handle, where they are in the next tick.
+    pub fn soon(self, player: u64, callback: u32) {
+        let (data, mut task) = (player.to_le_bytes(), 0);
+        // It fails for a player who left, and then there's nothing to do.
+        unsafe { raw::task_schedule(self.0, TASK_ON_PLAYER, player, 1, 0, callback, data.as_ptr(), data.len(), &mut task) };
     }
 
     pub fn http(self, request: &Tag, callback: u32) -> Result<u64> {

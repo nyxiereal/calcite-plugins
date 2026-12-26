@@ -8,6 +8,7 @@ use crate::nbt::Tag;
 /// The most requests that wait besides chat, which waits in its channel's own queue.
 const MAX_WAITING: usize = 200;
 const MAX_BACKOFF_MS: i64 = 60_000;
+const MAX_ROUTES: usize = 64;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Request<K> {
@@ -57,8 +58,7 @@ impl Answer {
     }
 
     fn seconds(&self, name: &str) -> Option<i64> {
-        let seconds: f64 = self.header(name)?.trim().parse().ok()?;
-        (seconds.is_finite() && seconds >= 0.0).then(|| (seconds.min(86_400.0) * 1000.0).ceil() as i64)
+        milliseconds(self.header(name)?.trim().parse().ok()?)
     }
 
     pub fn json(&self) -> serde_json::Value {
@@ -70,6 +70,11 @@ impl Answer {
         let json = self.json();
         format!("{} {}", self.status, json["message"].as_str().unwrap_or("with no reason")).chars().take(200).collect()
     }
+}
+
+/// A wait that an answer states in seconds, of a day at most.
+fn milliseconds(seconds: f64) -> Option<i64> {
+    (seconds.is_finite() && seconds >= 0.0).then(|| (seconds.min(86_400.0) * 1000.0).ceil() as i64)
 }
 
 /// What became of a request.
@@ -196,16 +201,31 @@ impl<K> Rest<K> {
         taken.into()
     }
 
-    /// Forgets what's under way and waiting, and gives the operations to cancel.
-    pub fn clear(&mut self) -> Vec<u64> {
-        self.waiting.clear();
-        self.routes.values_mut().for_each(|route| route.busy = false);
-        self.sent.drain().map(|(op, _)| op).collect()
+    /// Forgets what's waiting and what's under way but for the kinds that `keep` picks, and gives the
+    /// operations to cancel.
+    pub fn clear(&mut self, keep: impl Fn(&K) -> bool) -> Vec<u64> {
+        self.waiting.retain(|request| keep(&request.kind));
+        let gone: Vec<_> = self.sent.extract_if(|_, request| !keep(&request.kind)).collect();
+        for (_, request) in &gone {
+            self.routes.entry(request.route.clone()).or_default().busy = false;
+        }
+        gone.into_iter().map(|(op, _)| op).collect()
+    }
+
+    /// Forgets the routes and buckets that no longer hold anything back, once there are many. Each
+    /// slash command has a route of its own.
+    fn prune(&mut self, now: i64) {
+        if self.routes.len() > MAX_ROUTES {
+            self.buckets.retain(|_, bucket| bucket.resets_at > now);
+            let buckets = &self.buckets;
+            self.routes.retain(|_, route| route.busy || route.failures > 0 || route.ready_at > now || route.bucket.as_ref().is_some_and(|bucket| buckets.contains_key(bucket)));
+        }
     }
 
     /// Takes in an answer. None for an operation that isn't one of its requests.
     pub fn answered(&mut self, op: u64, now: i64, answer: Result<Answer, String>) -> Option<Outcome<K>> {
         let request = self.sent.remove(&op)?;
+        self.prune(now);
         let route = self.routes.entry(request.route.clone()).or_default();
         route.busy = false;
         let backoff = |failures: u32| (1000 << failures.min(6)).min(MAX_BACKOFF_MS);
@@ -233,7 +253,7 @@ impl<K> Rest<K> {
             route.bucket = Some(key);
         }
         if answer.status == 429 {
-            let wait = answer.seconds("retry-after").or_else(|| answer.json()["retry_after"].as_f64().map(|s| (s * 1000.0) as i64)).unwrap_or(5000);
+            let wait = answer.seconds("retry-after").or_else(|| answer.json()["retry_after"].as_f64().and_then(milliseconds)).unwrap_or(5000);
             let global = answer.header("x-ratelimit-global").is_some() || answer.header("x-ratelimit-scope") == Some("global");
             // A little more than it asks, as its clock and the server's differ.
             let until = now + wait + 100;
@@ -375,6 +395,43 @@ mod tests {
         let Some(Outcome::Failed(_, answer)) = rest.answered(1, now, answer(403, &[])) else { panic!() };
         assert_eq!(answer.problem(), "403 Nope");
         assert!(rest.is_empty() && !rest.failing("a"));
+    }
+
+    #[test]
+    fn a_wait_of_any_size_is_read() {
+        for (body, ready) in [(r#"{"retry_after": 1e300}"#, 86_400_100), (r#"{"retry_after": -1}"#, 5100), (r#"{"retry_after": 0.25}"#, 350)] {
+            let mut rest = Rest::default();
+            rest.push(request(1, "a"));
+            kinds(&mut rest, 0);
+            rest.answered(1, 0, Ok(Answer { status: 429, headers: Vec::new(), body: body.into() }));
+            assert!(kinds(&mut rest, ready - 1).is_empty(), "{body}");
+            assert_eq!(kinds(&mut rest, ready), [1]);
+        }
+    }
+
+    #[test]
+    fn routes_that_are_done_with_are_forgotten() {
+        let mut rest = Rest::default();
+        for kind in 0..1000 {
+            rest.push(request(kind, &format!("reply {kind}")));
+            kinds(&mut rest, 0);
+            let limits = [("x-ratelimit-bucket", "abc"), ("x-ratelimit-remaining", "1"), ("x-ratelimit-reset-after", "1")];
+            rest.answered(kind.into(), i64::from(kind) * 5000, answer(200, &limits));
+        }
+        assert!(rest.routes.len() <= MAX_ROUTES + 2 && rest.buckets.len() <= MAX_ROUTES + 2);
+    }
+
+    #[test]
+    fn a_message_under_way_outlives_a_reload() {
+        let mut rest = Rest::default();
+        for (kind, route) in [(1, "a"), (1, "a"), (2, "b"), (2, "b")] {
+            rest.push(request(kind, route));
+        }
+        assert_eq!(kinds(&mut rest, 0), [1, 2]);
+        assert_eq!(rest.clear(|&kind| kind == 1), [2]);
+        assert!(!rest.idle("a") && rest.idle("b"));
+        rest.answered(1, 0, answer(200, &[]));
+        assert_eq!(kinds(&mut rest, 0), [1]);
     }
 
     #[test]

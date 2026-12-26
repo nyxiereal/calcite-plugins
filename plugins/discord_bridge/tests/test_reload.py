@@ -79,7 +79,8 @@ def reload():
         thread.join(5)
         assert took < 10, took
         wait(lambda: discord.socket is None, 5, "its connection stayed open")
-        assert "The server has stopped" in shown(discord.messages[-1])
+        # Several may go out at once then, so another may come after it.
+        assert any("The server has stopped" in shown(message) for message in discord.messages)
         got = numbers(discord, "busy")
         heard = [int(number) for number in re.findall(r"<Maple> busy (\d+)", server.log())]
         lost = sorted(set(heard) - set(got))
@@ -140,8 +141,8 @@ def stop():
         start = time.monotonic()
     took = time.monotonic() - start
     got = numbers(discord, "last")
-    assert got == list(range(150)) and took < 8, (got, took)
-    assert "The server has stopped" in shown(discord.messages[-1])
+    assert sorted(got) == list(range(150)) and took < 8, (got, took)
+    assert any("The server has stopped" in shown(message) for message in discord.messages)
 
     step("and one that can't reach Discord doesn't wait for it")
     lab = Lab("stop", PORT + 5)

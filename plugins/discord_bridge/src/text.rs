@@ -8,6 +8,8 @@ pub const MAX_MESSAGE: usize = 2000;
 fn hidden(c: char) -> bool {
     c.is_control()
         || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
+        // Letters and marks that are drawn as nothing.
+        || matches!(c, '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{2800}' | '\u{3164}' | '\u{ffa0}')
         // Minecraft reads the character after a section sign as a colour, even inside a component.
         || c == '§'
 }
@@ -15,6 +17,12 @@ fn hidden(c: char) -> bool {
 /// `text` without characters that can't be seen, on one line.
 pub fn printable(text: &str) -> String {
     text.chars().map(|c| if c == '\n' || c == '\t' { ' ' } else { c }).filter(|&c| !hidden(c)).collect()
+}
+
+/// Whether there's anything to see in `text`. The joiners and variation selectors that emoji are made
+/// with can't be seen by themselves.
+pub fn is_visible(text: &str) -> bool {
+    text.chars().any(|c| !c.is_whitespace() && !hidden(c) && !matches!(c, '\u{200c}' | '\u{200d}' | '\u{fe00}'..='\u{fe0f}'))
 }
 
 /// As `printable`, with its line breaks kept.
@@ -35,22 +43,28 @@ pub struct Allowed {
 pub fn link_len(text: &str) -> usize {
     let Some(rest) = text.strip_prefix("https://").or_else(|| text.strip_prefix("http://")) else { return 0 };
     let start = text.len() - rest.len();
-    let end = rest.find(|c: char| !c.is_alphanumeric() && !"-._~:/?#[]@!$&'()*+,;=%".contains(c)).unwrap_or(rest.len());
+    if !rest.starts_with(char::is_alphanumeric) {
+        return 0;
+    }
+    // Square brackets end it, or `https://[x](https://y)` would be sent on as a link that hides where
+    // it goes.
+    let end = rest.find(|c: char| !c.is_alphanumeric() && !"-._~:/?#@!$&'()*+,;=%".contains(c)).unwrap_or(rest.len());
     let mut link = &rest[..end];
     // Punctuation after an address belongs to the sentence, and so does a bracket it didn't open.
+    let mut unopened = link.bytes().fold(0, |count, byte| count + i32::from(byte == b')') - i32::from(byte == b'('));
     while let Some(last) = link.chars().next_back() {
         let stray = match last {
             '.' | ',' | ':' | ';' | '!' | '?' | '\'' | '*' | '_' | '~' => true,
-            ')' => link.matches(')').count() > link.matches('(').count(),
-            ']' => link.matches(']').count() > link.matches('[').count(),
+            ')' => unopened > 0,
             _ => false,
         };
         if !stray {
             break;
         }
+        unopened -= i32::from(last == ')');
         link = &link[..link.len() - last.len_utf8()];
     }
-    if link.starts_with(|c: char| c.is_alphanumeric() || c == '[') { start + link.len() } else { 0 }
+    start + link.len()
 }
 
 /// Whether `text` starts with a mention that players may make, such as `<@123>`.
@@ -184,12 +198,17 @@ mod tests {
         assert_eq!(show("(https://x.org/a_(b))"), r"(https://x.org/a_(b))");
         assert_eq!(show("https://x.org/|| spoiler ||"), r"https://x.org/\|\| spoiler \|\|");
         assert_eq!(show("https:// _x_"), r"https:// \_x\_");
+        assert_eq!(show("https://[free](https://evil.example)"), r"https://\[free\](https://evil.example)");
+        assert_eq!(show("https://x.org[free](https://evil.example)"), r"https://x.org\[free\](https://evil.example)");
+        assert_eq!(show("(see https://x.org/a_(b)).)"), r"(see https://x.org/a_(b)).)");
     }
 
     #[test]
     fn hidden_characters_are_dropped() {
         assert_eq!(printable("a\u{202e}b\u{0}c\nd§ce\u{e0041}"), "abc dce");
         assert_eq!(printable_lines("a\r\nb"), "a\nb");
+        assert_eq!(printable("a\u{3164}\u{2800}b"), "ab");
+        assert!(is_visible("👩\u{200d}🚀") && !is_visible("\u{200d} \u{fe0f}\u{3164}"));
         assert_eq!(printable("👩\u{200d}🚀 zażółć"), "👩\u{200d}🚀 zażółć");
     }
 
