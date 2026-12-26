@@ -22,7 +22,7 @@ A world that was played on for months has more block entities and more edits tha
 
 ## Speed
 
-One client that joins with a view distance of 32 has all its chunks in 3.6 s, and in 3.2 s from region files. With eight players flying at 30 blocks a second the median tick took 5.2 ms, and 4.4 ms with region files. New Overworld terrain is generated about 13% slower.
+One client that joins with a view distance of 32 has all its chunks in 3.6 s, and in 3.2 s from region files. With eight players flying at 30 blocks a second the median tick took 5.2 ms, and 4.4 ms with region files. New Overworld terrain is generated 9% slower, 2,873 chunks a second against 3,144.
 
 ## Install
 
