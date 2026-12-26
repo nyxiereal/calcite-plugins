@@ -14,7 +14,7 @@ SRC = src/plugin.c src/store.c src/codec.c $(SDK)/native/calcite_v1_native.c
 DEPS = $(SRC) src/codec.h src/store.h src/dictionary.h src/exports.map vendor/zstd.c $(SDK)/include/calcite_v1.h Makefile
 SHARED = -std=gnu11 -shared -fvisibility=hidden -I$(SDK)/include
 
-.PHONY: native all pack test clean
+.PHONY: native all pack tool test clean
 native: build/linux-x64.so
 all: build/linux-x64.so build/linux-arm64.so build/windows-x64.dll
 
@@ -31,6 +31,13 @@ build/windows-x64.dll: $(DEPS)
 	@mkdir -p build
 	x86_64-w64-mingw32-gcc -O3 $(ZSTD) -c vendor/zstd.c -o build/zstd-win.o
 	x86_64-w64-mingw32-gcc $(CFLAGS) $(GCC) $(SHARED) $(SRC) build/zstd-win.o -static -lpthread -o $@
+
+# The tool that checks and packs a stopped server's worlds.
+tool: build/aragonite
+build/aragonite: tools/aragonite.c tools/files.h src/store.c src/codec.c src/store.h src/codec.h src/dictionary.h vendor/zstd.c
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(ZSTD) -c vendor/zstd.c -o build/zstd-tool.o
+	$(CC) $(CFLAGS) -D_GNU_SOURCE tools/aragonite.c src/store.c src/codec.c build/zstd-tool.o -o $@
 
 CALCITE ?= ../calcite/build/calcite
 pack: all
