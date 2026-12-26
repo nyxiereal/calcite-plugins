@@ -90,12 +90,20 @@ struct Route {
     bucket: Option<String>,
 }
 
+/// How much of a limit is left, as an answer said.
+#[derive(Default)]
+struct Bucket {
+    left: usize,
+    resets_at: i64,
+    ready_at: i64,
+}
+
 pub struct Rest<K> {
     waiting: VecDeque<Request<K>>,
     sent: HashMap<u64, Request<K>>,
     routes: HashMap<String, Route>,
     /// When each bucket, which several routes can share, has room again.
-    buckets: HashMap<String, i64>,
+    buckets: HashMap<String, Bucket>,
     /// When the limit on all of the bot's requests ends.
     ready_at: i64,
 }
@@ -129,13 +137,19 @@ impl<K> Rest<K> {
         self.routes.get(route).is_none_or(|route| !route.busy) && !self.waiting.iter().any(|request| request.route == route)
     }
 
+    /// Whether a request on `route` could go out now.
+    pub fn ready(&self, route: &str, now: i64) -> bool {
+        self.idle(route) && self.routes.get(route).is_none_or(|route| self.has_room(route, now))
+    }
+
+    fn has_room(&self, route: &Route, now: i64) -> bool {
+        let bucket = route.bucket.as_ref().and_then(|bucket| self.buckets.get(bucket));
+        !route.busy && now >= route.ready_at && bucket.is_none_or(|bucket| now >= bucket.ready_at)
+    }
+
     fn open(&self, request: &Request<K>, now: i64) -> bool {
         let global = !request.bot || now >= self.ready_at;
-        global
-            && self.routes.get(&request.route).is_none_or(|route| {
-                let bucket = route.bucket.as_ref().and_then(|bucket| self.buckets.get(bucket));
-                !route.busy && now >= route.ready_at && bucket.is_none_or(|&at| now >= at)
-            })
+        global && self.routes.get(&request.route).is_none_or(|route| self.has_room(route, now))
     }
 
     /// The next request that may go out now. `sent` or `unsent` has to follow.
@@ -154,6 +168,19 @@ impl<K> Rest<K> {
     pub fn sent(&mut self, op: u64, request: Request<K>) {
         self.routes.entry(request.route.clone()).or_default().busy = true;
         self.sent.insert(op, request);
+    }
+
+    /// The operations of what's under way.
+    pub fn under_way(&self) -> Vec<u64> {
+        self.sent.keys().copied().collect()
+    }
+
+    /// The host dropped the operation before it began, so its request goes first in line.
+    pub fn dropped(&mut self, op: u64) {
+        if let Some(request) = self.sent.remove(&op) {
+            self.routes.entry(request.route.clone()).or_default().busy = false;
+            self.waiting.push_front(request);
+        }
     }
 
     /// The host didn't take the request, so it waits a while.
@@ -196,8 +223,12 @@ impl<K> Rest<K> {
             // A bucket is counted apart for each channel, server or webhook.
             let major = request.path.split(['/', '?']).skip(1).take(2).collect::<Vec<_>>().join("/");
             let key = format!("{bucket} {major}");
-            if answer.header("x-ratelimit-remaining") == Some("0") {
-                self.buckets.insert(key.clone(), now + answer.seconds("x-ratelimit-reset-after").unwrap_or(1000));
+            let count = |name: &str| answer.header(name).and_then(|count| count.parse::<usize>().ok());
+            if let Some(left) = count("x-ratelimit-remaining") {
+                let resets_at = now + answer.seconds("x-ratelimit-reset-after").unwrap_or(1000);
+                // The last one is kept for a server that stops, which can't wait.
+                let spare = usize::from(count("x-ratelimit-limit").is_some_and(|limit| limit > 2));
+                self.buckets.insert(key.clone(), Bucket { left, resets_at, ready_at: if left <= spare { resets_at } else { 0 } });
             }
             route.bucket = Some(key);
         }
@@ -219,6 +250,15 @@ impl<K> Rest<K> {
         }
         route.failures = 0;
         Some(if (200..300).contains(&answer.status) { Outcome::Done(request, answer) } else { Outcome::Failed(request, answer) })
+    }
+
+    /// How many requests `route` can take at once now, as far as is known.
+    pub fn room(&self, route: &str, now: i64) -> usize {
+        let Some(route) = self.routes.get(route) else { return 1 };
+        let bucket = route.bucket.as_ref().and_then(|bucket| self.buckets.get(bucket));
+        // Webhooks take 5 in 2 seconds. A bucket that was reset has at least that.
+        let left = bucket.map_or(1, |bucket| if now >= bucket.resets_at { 5 } else { bucket.left });
+        left.saturating_sub(route.busy.into())
     }
 
     /// Whether requests on `route` have been failing for reasons that may pass.
@@ -300,6 +340,21 @@ mod tests {
         rest.push(Request { route: "route 1".into(), ..request(3, "5") });
         assert!(kinds(&mut rest, 1499).is_empty());
         assert_eq!(kinds(&mut rest, 1500), [3]);
+    }
+
+    #[test]
+    fn the_last_of_a_bucket_is_kept_for_a_stopping_server() {
+        let mut rest = Rest::default();
+        let limits = |left| [("x-ratelimit-bucket", "abc"), ("x-ratelimit-limit", "5"), ("x-ratelimit-remaining", left), ("x-ratelimit-reset-after", "2")];
+        for kind in [1, 2, 3] {
+            rest.push(request(kind, "a"));
+        }
+        assert_eq!((rest.room("a", 0), kinds(&mut rest, 0)), (1, vec![1]));
+        rest.answered(1, 0, answer(200, &limits("3")));
+        assert_eq!((rest.room("a", 0), kinds(&mut rest, 0), rest.room("a", 0)), (3, vec![2], 2));
+        rest.answered(2, 0, answer(200, &limits("1")));
+        assert_eq!((rest.room("a", 1999), kinds(&mut rest, 1999)), (1, vec![]));
+        assert_eq!((rest.room("a", 2000), kinds(&mut rest, 2000)), (5, vec![3]));
     }
 
     #[test]

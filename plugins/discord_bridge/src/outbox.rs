@@ -54,17 +54,17 @@ pub struct Outbox {
 
 impl Outbox {
     pub fn push(&mut self, line: Line) {
-        if self.lines.len() == MAX_LINES {
-            self.lines.pop_front();
-            self.missed += 1;
-            self.dropped += 1;
-        }
         match line {
             Line::Chat { sender, player, text } => {
                 let pieces = split(&text, MAX_MESSAGE);
                 self.lines.extend(pieces.into_iter().map(|text| Line::Chat { sender: sender.clone(), player: player.clone(), text }));
             }
             event => self.lines.push_back(event),
+        }
+        while self.lines.len() > MAX_LINES {
+            self.lines.pop_front();
+            self.missed += 1;
+            self.dropped += 1;
         }
     }
 
@@ -76,7 +76,7 @@ impl Outbox {
         self.lines.is_empty()
     }
 
-    /// Takes every line, to keep them over a reload.
+    /// Every line, to keep them over a reload.
     pub fn lines(&self) -> Vec<Line> {
         self.lines.iter().cloned().collect()
     }
@@ -106,6 +106,11 @@ impl Outbox {
         }
     }
 
+    /// Whether what waits fits in one message.
+    pub fn fits(&self) -> bool {
+        self.lines.iter().map(|line| len(&plain(line)) + 1).sum::<usize>() <= MAX_MESSAGE
+    }
+
     /// Everything that's left in one message, for a server that's stopping. When it doesn't all fit,
     /// the newest stays.
     pub fn last(&mut self, format: &Format) -> Option<Value> {
@@ -123,6 +128,7 @@ impl Outbox {
             lines.push(line);
             self.lines.pop_back();
         }
+        self.dropped += self.lines.len();
         self.lines.clear();
         lines.reverse();
         Some(message(format.server, json!({"content": lines.join("\n")}), format))
@@ -239,6 +245,9 @@ mod tests {
         let first = sent[0]["content"].as_str().unwrap();
         assert!(first.starts_with("7 messages from the game were dropped") && first.contains("line 7.") && !first.contains("line 6."), "{first}");
         assert_eq!(outbox.missed, 0);
+        // A line that splits in two is still held to the limit.
+        (0..MAX_LINES).for_each(|_| outbox.push(chat("Ann", &"x".repeat(MAX_MESSAGE + 1))));
+        assert_eq!(outbox.len(), MAX_LINES);
     }
 
     #[test]

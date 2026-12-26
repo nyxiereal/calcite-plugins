@@ -21,7 +21,10 @@ pub mod rest;
 pub mod template;
 pub mod text;
 
-use std::cell::RefCell;
+use std::{
+    cell::UnsafeCell,
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
+};
 
 use abi::{
     CALL_ASYNC, CALL_COMMAND, CALL_EVENT, CALL_TASK, CAP_CONSOLE, CAP_NET_HTTP, CAP_SOCKETS, Ctx, EVENT_ENTITY_DAMAGE, EVENT_PLAYER_CHAT, EVENT_PLAYER_DEATH, EVENT_PLAYER_JOIN,
@@ -43,16 +46,41 @@ const EVENTS: [u64; 8] = [
     EVENT_SERVER_STOPPING,
 ];
 
-thread_local! {
-    static BRIDGE: RefCell<Option<Bridge>> = const { RefCell::new(None) };
+struct Slot(UnsafeCell<Option<Bridge>>);
+
+// The host makes one call at a time, and a module without threads has only the one.
+unsafe impl Sync for Slot {}
+
+static BRIDGE: Slot = Slot(UnsafeCell::new(None));
+/// Whether a call is at work. When a new one finds it set, the host stopped the last one.
+static AT_WORK: AtomicBool = AtomicBool::new(false);
+
+/// Runs one of the host's calls, on a bridge that's fit for it.
+///
+/// The host stops a call that's at work when its tick runs late, without a word, and keeps the
+/// plugin's memory as it was at that moment.
+fn at_work(ctx: Ctx, run: impl FnOnce(&mut Option<Bridge>)) {
+    let stopped = AT_WORK.load(Relaxed);
+    if stopped && !abi::stopped_at_host() {
+        // It may have been in the middle of moving memory around. This ends the call as a crash
+        // does, after which the host starts the plugin over.
+        #[cfg(target_arch = "wasm32")]
+        core::arch::wasm32::unreachable();
+    }
+    // In a tick that's already late the host stops the call here, before it has touched anything.
+    ctx.now();
+    AT_WORK.store(true, Relaxed);
+    let slot = unsafe { &mut *BRIDGE.0.get() };
+    if stopped && let Some(bridge) = slot {
+        bridge.recover(ctx);
+    }
+    run(slot);
+    AT_WORK.store(false, Relaxed);
 }
 
-fn with<T>(ctx: Ctx, run: impl FnOnce(&mut Bridge) -> T) -> Option<T> {
-    BRIDGE.with(|cell| {
-        // The host never calls in while a call runs. If it did, that call would be left out.
-        let mut bridge = cell.try_borrow_mut().ok()?;
-        Some(run(bridge.get_or_insert_with(|| Bridge::start(ctx))))
-    })
+/// As `at_work`, with the bridge made if there's none yet.
+fn with(ctx: Ctx, run: impl FnOnce(&mut Bridge)) {
+    at_work(ctx, |slot| run(slot.get_or_insert_with(|| Bridge::start(ctx))));
 }
 
 /// Has a panic say where it was before it ends the call. Its message may quote what it was working
@@ -106,10 +134,8 @@ fn load(ctx: Ctx) -> abi::Result<()> {
 pub extern "C" fn calcite_v1_on_unload(ctx: u64) -> i32 {
     // A bridge that never started has nothing to save, and mustn't connect now.
     let ctx = Ctx(ctx);
-    BRIDGE.with(|cell| {
-        if let Ok(mut bridge) = cell.try_borrow_mut()
-            && let Some(bridge) = bridge.as_mut()
-        {
+    at_work(ctx, |slot| {
+        if let Some(bridge) = slot {
             bridge.save(ctx);
         }
     });
@@ -182,16 +208,15 @@ fn on_command(ctx: Ctx, input: &Tag) {
     };
     let line = |text: &str, color: &str| Tag::map([("text", Tag::str(text)), ("color", Tag::str(color))]);
     match word {
-        "status" => {
-            for (text, good) in with(ctx, |bridge| bridge.status()).unwrap_or_default() {
+        "status" => with(ctx, |bridge| {
+            for (text, good) in bridge.status() {
                 ctx.reply(&line(&text, if good { "white" } else { "yellow" }), false);
             }
-        }
-        "reload" => match with(ctx, |bridge| bridge.reload(ctx)) {
-            Some(Ok(())) => ctx.reply(&line("Read config.toml again. See /discord status", "white"), false),
-            Some(Err(problem)) => ctx.reply(&line(&format!("Kept the old settings. {problem}"), "red"), true),
-            None => {}
-        },
+        }),
+        "reload" => with(ctx, |bridge| match bridge.reload(ctx) {
+            Ok(()) => ctx.reply(&line("Read config.toml again. See /discord status", "white"), false),
+            Err(problem) => ctx.reply(&line(&format!("Kept the old settings. {problem}"), "red"), true),
+        }),
         _ => {}
     }
 }

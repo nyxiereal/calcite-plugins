@@ -1,0 +1,160 @@
+"""The plugin is reloaded and stopped in the middle of its work."""
+
+import os
+import random
+import re
+import shutil
+import signal
+import threading
+import time
+
+from fake_discord import shown
+from lab import WASM, Lab, run, step
+from mc import Bot, wait
+
+PORT = 25825
+
+
+def numbers(discord, word):
+    return [int(number) for message in list(discord.messages) for number in re.findall(rf"{word} (\d+)", shown(message))]
+
+
+def reload():
+    with Lab("reload", PORT) as lab:
+        discord, server = lab.discord, lab.server
+        maple = Bot(PORT, "Maple")
+        assert maple.ready.wait(20)
+        discord.find("Maple joined")
+        step("chat goes on through reloads, with nothing lost")
+        sent = 0
+        for turn in range(4):
+            for _ in range(25):
+                maple.chat(f"line {sent}")
+                discord.say(f"answer {sent}")
+                sent += 1
+                time.sleep(0.01)
+            server.run("plugin reload discord_bridge", "(?i)reloaded")
+            wait(lambda: len(discord.identifies) == turn + 2, 15, "it didn't connect again")
+        maple.chat(f"line {sent}")
+        discord.find(f"line {sent}", 40)
+        got = numbers(discord, "line")
+        assert sorted(set(got)) == list(range(sent + 1)), sorted(set(range(sent + 1)) - set(got))
+        assert len(got) == len(set(got)), "lines came twice"
+
+        step("a version that doesn't load leaves the old one at work")
+        wasm = server.folder / "plugins" / "discord_bridge.wasm"
+        maple.chat("waits 1")
+        wasm.write_bytes(b"\0asm broken")
+        start = len(server.lines)
+        server.run("plugin reload discord_bridge", "(?i)fail|refused|couldn't|can't|isn't")
+        maple.chat("waits 2")
+        discord.find("waits 2", 15)
+        assert numbers(discord, "waits") == [1, 2], (numbers(discord, "waits"), server.lines[start:])
+        shutil.copy(WASM, wasm)
+
+        step("it's reloaded, and the server stopped, while both sides talk")
+        done, count = threading.Event(), [0]
+        def talk():
+            while not done.is_set():
+                try:
+                    maple.chat(f"busy {count[0]}")
+                except OSError:
+                    return
+                discord.say(f"busy too {count[0]}")
+                count[0] += 1
+                time.sleep(0.01)
+        thread = threading.Thread(target=talk, daemon=True)
+        thread.start()
+        before = len(discord.identifies)
+        for turn in range(3):
+            server.run("plugin reload discord_bridge", "Reloaded plugin")
+            wait(lambda: len(discord.identifies) == before + turn + 1, 15, "it didn't connect again")
+            time.sleep(0.5)
+        # The new version learns what's left of Discord's limit from its first answers.
+        time.sleep(2.5)
+        start = time.monotonic()
+        assert server.stop() == 0
+        took = time.monotonic() - start
+        done.set()
+        thread.join(5)
+        assert took < 10, took
+        wait(lambda: discord.socket is None, 5, "its connection stayed open")
+        assert "The server has stopped" in shown(discord.messages[-1])
+        got = numbers(discord, "busy")
+        heard = [int(number) for number in re.findall(r"<Maple> busy (\d+)", server.log())]
+        lost = sorted(set(heard) - set(got))
+        assert len(got) == len(set(got)), "lines came twice"
+        # What Discord's limit left no room for at the stop is counted in the log.
+        told = sum(int(number) for number in re.findall(r"(\d+) messages may not", server.log()))
+        assert len(lost) <= told, f"{len(lost)} of {len(heard)} lines were lost, and the log says {told}: {lost[:10]}"
+
+
+def lag():
+    """Calcite stops plugins' calls in ticks that run late. The bridge has to work on after that."""
+    with Lab("lag", PORT + 10) as lab:
+        discord, server = lab.discord, lab.server
+        maple = Bot(PORT + 10, "Maple")
+        assert maple.ready.wait(20)
+        done = threading.Event()
+        def talk():
+            count = 0
+            while not done.is_set():
+                maple.chat(f"laggy {count}")
+                discord.say(f"laggy too {count}")
+                count += 1
+                time.sleep(0.01)
+        thread = threading.Thread(target=talk, daemon=True)
+        thread.start()
+        end = time.monotonic() + 20
+        while time.monotonic() < end:
+            os.killpg(server.process.pid, signal.SIGSTOP)
+            time.sleep(random.uniform(0.01, 0.12))
+            os.killpg(server.process.pid, signal.SIGCONT)
+            time.sleep(random.uniform(0.005, 0.1))
+        done.set()
+        thread.join()
+        got, heard = numbers(discord, "laggy"), len(set(re.findall(r"<Maple> laggy \d+", server.log())))
+        step(f"of {heard} lines said while ticks ran late, {len(set(got))} are there so far, {len(got) - len(set(got))} of them twice")
+        maple.chat("steady 1")
+        discord.find("steady 1", 30)
+        discord.say("steady 2")
+        wait(lambda: any("steady 2" in text for text in maple.texts()), 15, "Discord's chat no longer comes")
+        got = numbers(discord, "laggy")
+        step(f"{heard - len(set(got))} never came, as the host stopped the calls that told of them")
+        assert len(got) - len(set(got)) <= 5
+        assert not re.search("(?i)plugin discord_bridge.*disabled", server.log()), "the bridge was cut off for good"
+        maple.close()
+
+
+def stop():
+    """A server that stops with messages waiting sends them with its goodbye."""
+    lab = Lab("stop", PORT + 5)
+    with lab:
+        discord = lab.discord
+        maple = Bot(PORT + 5, "Maple")
+        assert maple.ready.wait(20)
+        discord.find("Maple joined")
+        for number in range(150):
+            maple.chat(f"last {number}")
+        lab.server.run("discord status", "messages sent")
+        start = time.monotonic()
+    took = time.monotonic() - start
+    got = numbers(discord, "last")
+    assert got == list(range(150)) and took < 8, (got, took)
+    assert "The server has stopped" in shown(discord.messages[-1])
+
+    step("and one that can't reach Discord doesn't wait for it")
+    lab = Lab("stop", PORT + 5)
+    with lab:
+        maple = Bot(PORT + 5, "Maple")
+        assert maple.ready.wait(20)
+        lab.discord.fail = 503
+        maple.chat("never")
+        lab.server.wait_log("can't be reached", 10)
+        start = time.monotonic()
+    assert time.monotonic() - start < 8, time.monotonic() - start
+    assert re.search(r"\d+ messages may not have got to Discord", lab.server.log())
+
+
+if __name__ == "__main__":
+    run(reload, lag, stop)

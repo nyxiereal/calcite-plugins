@@ -17,7 +17,7 @@ use twilight_model::{
 };
 
 use crate::{
-    abi::{Ctx, INFO, WARN},
+    abi::{self, Ctx, INFO, WARN},
     config::{Channel, Config, Webhook},
     game::{self, Advancement, Cause},
     gateway::{Gateway, State, Step},
@@ -134,6 +134,10 @@ pub struct Bridge {
     /// The socket from before, open until the new one has the session.
     old_socket: Option<u64>,
     rest: Rest<Kind>,
+    /// The request that's being handed to the host.
+    sending: Option<Request<Kind>>,
+    /// Whether new settings are being put into use.
+    applying: bool,
     links: Vec<Link>,
     guilds: HashMap<u64, Guild>,
     app: Option<Id<ApplicationMarker>>,
@@ -185,6 +189,8 @@ impl Bridge {
             socket: None,
             old_socket: None,
             rest: Rest::default(),
+            sending: None,
+            applying: false,
             links: Vec::new(),
             guilds: HashMap::new(),
             app: None,
@@ -215,6 +221,7 @@ impl Bridge {
 
     /// Puts settings into use. What waits for a channel that's still linked goes on waiting.
     fn apply(&mut self, ctx: Ctx, config: Config, problem: Option<String>) {
+        self.applying = true;
         if let Some(problem) = &problem {
             ctx.log(WARN, &format!("Not connected: {problem}. Fix it, then run /discord reload"));
         }
@@ -269,6 +276,40 @@ impl Bridge {
         for at in 0..self.links.len() {
             self.look_up(at);
         }
+        self.applying = false;
+    }
+
+    /// Goes on after a call the host stopped in the middle, as it does with any call that's still at
+    /// work when a tick runs late. The host drops what that call did, and here it's half done.
+    pub fn recover(&mut self, ctx: Ctx) {
+        if self.applying {
+            *self = Bridge::start(ctx);
+            return;
+        }
+        for op in self.rest.under_way() {
+            if ctx.is_gone(op) {
+                self.rest.dropped(op);
+            }
+        }
+        let now = ctx.now();
+        if let Some(request) = self.sending.take() {
+            match abi::last_op() {
+                op if ctx.is_gone(op) => self.rest.unsent(request, now),
+                op => self.rest.sent(op, request),
+            }
+        }
+        self.socket = self.socket.filter(|&socket| !ctx.is_gone(socket));
+        self.old_socket = self.old_socket.filter(|&socket| !ctx.is_gone(socket));
+        let jitter = ctx.random(1000);
+        if let Some(gateway) = &mut self.gateway
+            && self.socket.is_none()
+            && matches!(gateway.state, State::Opening(_) | State::Starting(_) | State::Live)
+        {
+            gateway.closed(now, jitter, "the server was too busy");
+        }
+        // These may not have got through, and doing them again does no harm.
+        self.presence.clear();
+        self.done.retain(|_, done| done.is_some());
     }
 
     /// Puts messages that wait for another try back with their channels.
@@ -350,7 +391,11 @@ impl Bridge {
             if request.bot && !self.has_bot() {
                 continue;
             }
-            match self.submit(ctx, &request, HTTP_MS) {
+            // Kept where `recover` finds it, should the host stop the call here.
+            self.sending = Some(request.clone());
+            let started = self.submit(ctx, &request, HTTP_MS);
+            self.sending = None;
+            match started {
                 Ok(op) => self.rest.sent(op, request),
                 Err(_) => {
                     self.rest.unsent(request, now);
@@ -369,6 +414,8 @@ impl Bridge {
             Outcome::Again(Some(problem)) => self.say(ctx, WARN, &format!("Discord can't be reached, so messages wait: {problem}")),
             Outcome::Again(None) => {}
         }
+        // The host doesn't stop this call when ticks run late, as it does with a tick's own.
+        self.pump(ctx, now);
     }
 
     fn link(&mut self, id: u64) -> Option<&mut Link> {
@@ -470,6 +517,7 @@ impl Bridge {
     fn failed(&mut self, ctx: Ctx, now: i64, request: Request<Kind>, answer: Answer) {
         let problem = answer.problem();
         if answer.status == 401 && request.bot {
+            let known = !self.has_bot();
             if let Kind::Message(id, simple) = request.kind
                 && let Some(link) = self.link(id)
             {
@@ -478,7 +526,11 @@ impl Bridge {
             if let Some(gateway) = &mut self.gateway {
                 gateway.refuse("Discord doesn't accept the bot's token. Copy a new one from the Bot page of the developer portal".into());
             }
-            return self.refused(ctx);
+            // Requests that were under way at once are refused together.
+            if !known {
+                self.refused(ctx);
+            }
+            return;
         }
         match request.kind {
             Kind::Gateway => self.found_gateway(ctx, now, Err(problem)),
@@ -546,6 +598,7 @@ impl Bridge {
 
     /// The bot can't be used as it's set up. Webhooks from the config still work.
     fn refused(&mut self, ctx: Ctx) {
+        self.take_back();
         for socket in [self.socket.take(), self.old_socket.take()].into_iter().flatten() {
             ctx.cancel(socket);
         }
@@ -642,7 +695,8 @@ impl Bridge {
                 let held: Vec<_> = self.links.iter().filter(|link| link.held).map(|link| link.id.get()).collect();
                 held.into_iter().for_each(|id| self.look_for_webhook(id));
             }
-            "MESSAGE_CREATE" | "MESSAGE_UPDATE" => self.on_message(ctx, data, name == "MESSAGE_UPDATE"),
+            "MESSAGE_CREATE" => self.on_message(ctx, data, false),
+            "MESSAGE_UPDATE" => self.on_message(ctx, data, true),
             "INTERACTION_CREATE" => self.on_interaction(ctx, data),
             _ => {}
         }
@@ -673,6 +727,10 @@ impl Bridge {
             return;
         }
         let id = message.id.get();
+        // A session that's taken up again may repeat what already came.
+        if !edited && self.seen.iter().any(|(seen, _)| *seen == id) {
+            return;
+        }
         if edited {
             // Discord also says a message changed when it adds a link's preview.
             let changed = self.config.to_minecraft.edits && self.seen.iter_mut().rev().find(|(seen, _)| *seen == id).is_some_and(|(_, content)| std::mem::replace(content, message.content.clone()) != message.content);
@@ -735,16 +793,23 @@ impl Bridge {
             self.window = (now, 0);
         }
         let limit = self.config.to_minecraft.max_per_second.max(1);
-        while self.window.1 < limit && !self.to_game.is_empty() {
-            if self.missed > 0 {
-                let text = format!("{} messages from Discord came too fast and were skipped", std::mem::take(&mut self.missed));
-                let _ = ctx.broadcast(&Tag::map([("text", Tag::Str(text)), ("color", Tag::str("gray")), ("italic", Tag::Byte(1))]));
-            }
-            if let Some(line) = self.to_game.pop_front() && ctx.broadcast(&line).is_err() {
+        let count = self.to_game.len().min((limit - self.window.1.min(limit)) as usize);
+        if count == 0 {
+            return;
+        }
+        if self.missed > 0 {
+            let text = format!("{} messages from Discord came too fast and were skipped", self.missed);
+            let _ = ctx.broadcast(&Tag::map([("text", Tag::Str(text)), ("color", Tag::str("gray")), ("italic", Tag::Byte(1))]));
+        }
+        for line in self.to_game.iter().take(count) {
+            if ctx.broadcast(line).is_err() {
                 self.say(ctx, WARN, &format!("A message from Discord couldn't be shown: {}", ctx.last_error()));
             }
-            self.window.1 += 1;
         }
+        // They're forgotten last. If the host stops this call, it shows none of them.
+        self.to_game.drain(..count);
+        self.missed = 0;
+        self.window.1 += count as u32;
     }
 
     // --- slash commands ---------------------------------------------------------------------------
@@ -946,26 +1011,23 @@ impl Bridge {
         let mut new = Vec::new();
         for at in (0..self.advancements.len()).filter(|at| done >> at & 1 == 0).collect::<Vec<_>>() {
             match ctx.advancement_done(player, self.advancements[at].id) {
-                Ok(true) => {
-                    done |= 1 << at;
-                    new.push(at);
-                }
+                Ok(true) if before.is_some() => new.push(at),
+                // The first look only learns what they had before.
+                Ok(true) => done |= 1 << at,
                 // -9 is one this server doesn't have. Anything else means the player isn't ready.
                 Ok(false) | Err(crate::abi::Status(-9)) => {}
                 Err(_) => return,
             }
         }
         self.done.insert(uuid, Some(done));
-        // The first look only learns what they had before.
-        if before.is_none() {
-            return;
-        }
         let name = ctx.player_name(player).unwrap_or_default();
         for at in new {
             let title = ctx.plain(&self.advancements[at].title()).unwrap_or_default();
             let line = ctx.plain(&self.advancements[at].line(&name, &title)).unwrap_or_default();
             let template = self.config.events.advancement.clone();
             self.event(ctx, &template, Some(player), &[("advancement", &line), ("title", &title)], GOLD);
+            done |= 1 << at;
+            self.done.insert(uuid, Some(done));
         }
     }
 
@@ -986,7 +1048,8 @@ impl Bridge {
                 continue;
             }
             let Some((path, route)) = self.links[at].path() else { continue };
-            if !self.rest.idle(&route) {
+            // Lines go on gathering while the route is held back, and then share a message.
+            if !self.rest.ready(&route, now) {
                 continue;
             }
             let link = &mut self.links[at];
@@ -1017,9 +1080,14 @@ impl Bridge {
             let steps = gateway.tick(now, ctx.random(1000));
             self.follow(ctx, steps);
         }
+        self.show_messages(ctx, now);
+        self.pump(ctx, now);
+    }
+
+    /// Sends what can go out now.
+    fn pump(&mut self, ctx: Ctx, now: i64) {
         self.send_chat(now);
         self.send_requests(ctx, now);
-        self.show_messages(ctx, now);
     }
 
     fn count_players(&mut self, ctx: Ctx, now: i64) {
@@ -1075,22 +1143,31 @@ impl Bridge {
         self.event(ctx, &template, None, &[], RED);
         self.stopping = true;
         self.take_back();
+        let now = ctx.now();
         let mut lost = 0;
         for at in 0..self.links.len() {
             let link = &mut self.links[at];
             let format = Format { server: &self.server, webhook: matches!(link.way, Way::Webhook(_)), cards: self.config.events.cards, mentions: &self.mentions };
+            let dropped = link.outbox.dropped;
             let waiting = link.outbox.len() + usize::from(link.again.is_some());
             let reachable = link.path().filter(|(_, route)| !self.rest.failing(route));
             let Some((path, route)) = reachable else {
                 lost += waiting;
                 continue;
             };
-            let bodies = [link.again.take().map(|(body, _)| body), link.outbox.last(&format)];
+            let room = self.rest.room(&route, now);
+            let mut bodies: Vec<_> = link.again.take().map(|(body, _)| body).into_iter().collect();
+            while bodies.len() + 1 < room && !link.outbox.fits() {
+                bodies.extend(link.outbox.next(&format));
+            }
+            bodies.extend(link.outbox.last(&format));
+            lost += link.outbox.dropped - dropped;
             let (kind, bot) = (Kind::Message(link.id.get(), true), link.way == Way::Bot);
-            for body in bodies.into_iter().flatten() {
+            for (at, body) in bodies.into_iter().enumerate() {
                 let request = Request { kind: kind.clone(), method: "POST", path: path.clone(), body: Some(body.to_string()), route: route.clone(), bot, expires: i64::MAX };
-                if self.submit(ctx, &request, LAST_WORDS_MS).is_err() {
-                    lost += 1;
+                // Discord likely refuses what goes over its limit, and there's no later to try again in.
+                if self.submit(ctx, &request, LAST_WORDS_MS).is_err() || at >= room {
+                    lost += lines_in(&body);
                 }
             }
             let topic = &self.config.bot.topic_offline;
@@ -1102,7 +1179,7 @@ impl Bridge {
             }
         }
         if lost > 0 {
-            self.say(ctx, WARN, &format!("{lost} messages never got to Discord"));
+            self.say(ctx, WARN, &format!("{lost} messages may not have got to Discord"));
         }
     }
 
@@ -1203,6 +1280,11 @@ fn simplest(mut body: Value) -> (Value, bool) {
         fields.retain(|name, _| name == "content" || name == "allowed_mentions");
     }
     (body, true)
+}
+
+/// How many lines of the outbox a message has, as far as can be told from it.
+fn lines_in(body: &Value) -> usize {
+    body["embeds"].as_array().map_or_else(|| body["content"].as_str().unwrap_or_default().lines().count(), Vec::len)
 }
 
 /// Whether `line` starts with all the words of `allowed`.
