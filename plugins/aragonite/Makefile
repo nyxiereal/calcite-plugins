@@ -49,7 +49,9 @@ pack: all
 
 SAN = -std=gnu11 -O1 -g -Wall -Wextra -Wno-psabi -fsanitize=address,undefined -fno-sanitize-recover=undefined
 SEEDS = 1 2 3 4
-test: $(DEPS) tests/store.c tests/fuzz.c tests/twin.c tests/sample.bin.zst
+# What the sample's packs hash to on every platform. If it changes, worlds packed before can't be read.
+DIGEST = 11 packs 9ddf12f07d521ee6
+test: $(DEPS) tests/store.c tests/fuzz.c tests/twin.c tests/digest.c tests/sample.bin.zst
 	@mkdir -p build/test
 	zstd -qdf tests/sample.bin.zst -o build/test/sample.bin
 	$(CC) -O2 $(ZSTD) -c vendor/zstd.c -o build/test/zstd.o
@@ -58,6 +60,8 @@ test: $(DEPS) tests/store.c tests/fuzz.c tests/twin.c tests/sample.bin.zst
 	$(CC) $(CFLAGS) $(NEWER) -c src/codec.c -o build/test/newer.o
 	$(CC) $(CFLAGS) src/codec.c build/test/newer.o tests/twin.c -o build/test/twin
 	build/test/twin build/test/sample.bin
+	$(CC) $(CFLAGS) src/codec.c tests/digest.c -o build/test/digest
+	test "$$(build/test/digest build/test/sample.bin)" = "$(DIGEST)"
 	@for s in $(SEEDS); do ASAN_OPTIONS=detect_leaks=0 build/test/store 40 $$s & p="$$p $$!"; done; \
 	for s in 0 3 6; do build/test/fuzz build/test/sample.bin $$s 900 & p="$$p $$!"; done; \
 	bad=0; for i in $$p; do wait $$i || bad=1; done; exit $$bad

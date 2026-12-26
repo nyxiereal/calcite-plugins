@@ -1,8 +1,11 @@
 /* aragonite check DIR...  reads every record in a dimension's `storage/aragonite` folder
- * aragonite pack DIR...   packs everything that's still waiting to be; the server must be stopped
+ * aragonite pack DIR...   packs everything that is still waiting to be
+ * The server must be stopped for either: it moves records as they are read.
  * Each region is a process's work, on as many as the machine has processors. */
 #include "files.h"
 #include <dirent.h>
+#include <limits.h>
+#include <sys/file.h>
 #include <sys/wait.h>
 
 typedef struct { uint64_t records, before, after; int bad; } Did;
@@ -24,12 +27,41 @@ static Did one(const char *dir, int x, int z, int pack) {
     return did;
 }
 
+/* Takes the lock of the world `dir` is in, as a server does, until this process ends. A folder outside any
+ * world, such as a copy, has none to take. */
+static int lock_world(const char *dir, int pack) {
+    enum { MOST = 256 };
+    static char held[MOST][PATH_MAX];
+    static int n;
+    char at[PATH_MAX - 16], file[PATH_MAX], *real = realpath(dir, NULL);
+    if (!real) return 1; /* Opening the folder says why. */
+    snprintf(at, sizeof at, "%s", real);
+    free(real);
+    for (char *end; (end = strrchr(at, '/')); *end = 0) {
+        snprintf(file, sizeof file, "%s/session.lock", at);
+        for (int i = 0; i < n; i++) if (!strcmp(held[i], file)) return 1;
+        int f = open(file, O_RDWR | O_CLOEXEC);
+        if (f < 0 && errno == ENOENT) continue;
+        if (f < 0 && !pack) return 1; /* A copy that can only be read. */
+        if (f < 0 || n == MOST) return 0;
+        /* The kernel's two sorts of lock don't see each other, and a server may use either. */
+        struct flock whole = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+        if (fcntl(f, F_SETLK, &whole) || flock(f, LOCK_EX | LOCK_NB)) return 0;
+        strcpy(held[n++], file);
+        return 1;
+    }
+    return 1;
+}
+
 int main(int argc, char **argv) {
     int pack = argc > 2 && !strcmp(argv[1], "pack");
     if (argc < 3 || (!pack && strcmp(argv[1], "check"))) return fprintf(stderr, "usage: aragonite check|pack DIR...\nDIR is a dimension's storage/aragonite folder\n"), 2;
     long most = sysconf(_SC_NPROCESSORS_ONLN), regions = 0;
     int running = 0, bad = 0, out[2];
     if (pipe(out)) return perror("pipe"), 1;
+    for (int d = 2; d < argc; d++) {
+        if (!lock_world(argv[d], pack)) return fprintf(stderr, "%s: its world can't be locked. Stop the server that has it open first\n", argv[d]), 1;
+    }
     for (int d = 2; d < argc; d++) {
         DIR *dir = opendir(argv[d]);
         if (!dir) { perror(argv[d]); bad = 1; continue; }
