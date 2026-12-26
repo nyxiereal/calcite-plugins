@@ -1,0 +1,27 @@
+[package]
+name = "voicechat"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Simple Voice Chat support for Calcite Minecraft servers"
+repository = "https://github.com/nyxiereal/SimpleVoiceChat-Calcite"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+aes-gcm = "0.10"
+hmac = "0.12"
+rand = "0.9"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+socket2 = { version = "0.6", features = ["all"] }
+subtle = "2"
+toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
