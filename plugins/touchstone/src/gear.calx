@@ -1,0 +1,235 @@
+// What a player's saved data says of how they may move and reach: their attributes, effects,
+// enchantments and abilities.
+module gear
+
+import calcite.attrs.{nbt}
+import calcite.kit.{Nbt, compound}
+import motion.{Body}
+import std.nbt.{Tag, parse_snbt}
+
+/// A player's limits, as of when their data was read.
+@nbt
+pub struct Limits {
+    pub speed: f64 = 0.1
+    pub jump: f64 = 0.42
+    pub gravity: f64 = 0.08
+    pub lift: f64 = 0.0
+    pub step: f64 = 0.6
+    pub reach: f64 = 3.0
+    /// Gliding, or able to fly: neither walks by the rules of `motion`.
+    pub flies: bool = false
+    /// Faster in water than on land's terms: Depth Strider or Dolphin's Grace.
+    pub swims: bool = false
+    /// What they hold can throw them this far sideways and up at once: Riptide or Lunge.
+    pub thrust_side: f64 = 0.0
+    pub thrust_up: f64 = 0.0
+    /// Something changes them in a way that isn't worked out here, so they aren't judged.
+    pub odd: bool = false
+}
+
+impl Limits {
+    pub fn body(self) -> Body {
+        return Body { speed: self.speed, jump: self.jump, gravity: self.gravity, lift: self.lift, step: self.step }
+    }
+}
+
+fn get(m: LinkedMap<String, Tag>, key: str) -> LinkedMap<String, Tag> {
+    let tag = m.find(key) else return LinkedMap<String, Tag>()
+    return match compound(tag) {
+        ok(inner) => inner,
+        err(_) => LinkedMap<String, Tag>(),
+    }
+}
+
+fn number(m: LinkedMap<String, Tag>, key: str) -> f64? {
+    let tag = m.find(key) else return none
+    return match tag {
+        Tag.Byte(v) => some(f64(v)),
+        Tag.Short(v) => some(f64(v)),
+        Tag.Int(v) => some(f64(v)),
+        Tag.Long(v) => some(f64.nearest(v)),
+        Tag.Float(v) => some(f64(v)),
+        Tag.Double(v) => some(v),
+        _ => none,
+    }
+}
+
+fn text(m: LinkedMap<String, Tag>, key: str) -> String {
+    let tag = m.find(key) else return String()
+    let Tag.String(s) = tag else return String()
+    return s.copy()
+}
+
+fn rows(m: LinkedMap<String, Tag>, key: str) -> List<LinkedMap<String, Tag>> {
+    var out = List<LinkedMap<String, Tag>>()
+    let tag = m.find(key) else return out
+    let Tag.List(all) = tag else return out
+    for one in all {
+        if let ok(row) = compound(one) { out.push(row) }
+    }
+    return out
+}
+
+// The value of the attribute `name` by vanilla's order of operations, or `plain` where it isn't
+// saved. Sprinting's own modifier is left out: `motion` allows for it always, as the client's
+// word for it can come a move late.
+fn attribute(all: List<LinkedMap<String, Tag>>, name: str, plain: f64) -> f64 {
+    for one in all {
+        if text(one, "id") != name { continue }
+        let base = number(one, "base") ?? plain
+        var added = base
+        var share = 0.0
+        var times = 1.0
+        for m in rows(one, "modifiers") {
+            if text(m, "id") == "minecraft:sprinting" { continue }
+            let amount = number(m, "amount") ?? 0.0
+            let how = text(m, "operation")
+            if how == "add_value" { added += amount }
+            if how == "add_multiplied_base" { share += amount }
+            if how == "add_multiplied_total" { times *= 1.0 + amount }
+        }
+        return added * (1.0 + share) * times
+    }
+    return plain
+}
+
+/// The level of the enchantment `name` on the item stack `item`, 0 for none.
+fn enchanted(item: LinkedMap<String, Tag>, name: str) -> f64 {
+    return number(get(get(item, "components"), "minecraft:enchantments"), name) ?? 0.0
+}
+
+// Whether an item has attributes or a range of its own, as a data pack's or another plugin's may.
+// Vanilla's items don't save theirs, so this is only what was changed.
+fn custom(item: LinkedMap<String, Tag>) -> bool {
+    let c = get(item, "components")
+    return c.contains("minecraft:attribute_modifiers") or c.contains("minecraft:attack_range")
+}
+
+/// The limits of the player whose saved data is `data`.
+pub fn limits_of(data: LinkedMap<String, Tag>) -> Limits {
+    var out = Limits {}
+    let attributes = rows(data, "attributes")
+    out.speed = attribute(attributes, "minecraft:movement_speed", 0.1)
+    out.jump = attribute(attributes, "minecraft:jump_strength", 0.42)
+    out.gravity = attribute(attributes, "minecraft:gravity", 0.08)
+    out.step = attribute(attributes, "minecraft:step_height", 0.6)
+    out.reach = attribute(attributes, "minecraft:entity_interaction_range", 3.0)
+    for (name, plain) in [("minecraft:scale", 1.0), ("minecraft:friction_modifier", 1.0), ("minecraft:air_drag_modifier", 1.0), ("minecraft:bounciness", 0.0)] {
+        if attribute(attributes, name, plain) != plain { out.odd = true }
+    }
+    for effect in rows(data, "active_effects") {
+        let level = (number(effect, "amplifier") ?? 0.0) + 1.0
+        let id = text(effect, "id")
+        if id == "minecraft:jump_boost" { out.jump += 0.1 * level }
+        if id == "minecraft:levitation" { out.lift = 0.05 * level + 0.05 }
+        if id == "minecraft:slow_falling" { out.gravity = out.gravity.min(0.01) }
+        if id == "minecraft:dolphins_grace" { out.swims = true }
+    }
+    let abilities = get(data, "abilities")
+    out.flies = (number(data, "FallFlying") ?? 0.0) != 0.0 or (number(abilities, "mayfly") ?? 0.0) != 0.0
+    let worn = get(data, "equipment")
+    for slot in ["head", "chest", "legs", "feet", "offhand"] {
+        if custom(get(worn, slot)) { out.odd = true }
+    }
+    let boots = get(worn, "feet")
+    let soul = enchanted(boots, "minecraft:soul_speed")
+    if soul > 0.0 { out.speed += 0.0405 + 0.0105 * (soul - 1.0) }
+    if enchanted(boots, "minecraft:depth_strider") > 0.0 { out.swims = true }
+    var hands: List<LinkedMap<String, Tag>> = [get(worn, "offhand")]
+    let selected = number(data, "SelectedItemSlot") ?? 0.0
+    for stack in rows(data, "Inventory") {
+        if number(stack, "Slot") == some(selected) { hands.push(stack.copy()) }
+    }
+    for held in hands {
+        if custom(held) or text(held, "id").ends_with("_spear") { out.reach = 64.0 }
+        let riptide = enchanted(held, "minecraft:riptide")
+        let lunge = enchanted(held, "minecraft:lunge")
+        if riptide > 0.0 {
+            out.thrust_side = out.thrust_side.max(1.0 + riptide)
+            out.thrust_up = out.thrust_up.max(1.0 + riptide)
+        }
+        if lunge > 0.0 { out.thrust_side = out.thrust_side.max(0.5 * lunge) }
+    }
+    return out
+}
+
+/// What the block states near a player do to their movement.
+pub enum Block {
+    /// Nothing there to stand on or that changes a fall.
+    Empty
+    /// Water or lava, with nothing in it to stand on.
+    Fluid
+    /// Climbed, sunk into, bounced off or pushed by.
+    Special
+    /// Stood on, with a top up to half a block above its own cell.
+    Tall
+    Solid
+}
+
+/// The kind of the block state `name`, written with its properties.
+pub fn block_of(name: String) -> Block {
+    if name.ends_with("air") { return Block.Empty }
+    for part in ["ladder", "vine", "scaffolding", "powder_snow", "slime", "honey", "_bed", "cobweb", "piston", "shulker_box", "bubble_column", "berry_bush"] {
+        if name.contains(part) { return Block.Special }
+    }
+    for part in ["minecraft:water[", "minecraft:lava[", "minecraft:kelp", "minecraft:seagrass", "minecraft:tall_seagrass"] {
+        if name.starts_with(part) { return Block.Fluid }
+    }
+    for part in ["fence", "_wall"] {
+        if name.contains(part) { return Block.Tall }
+    }
+    return Block.Solid
+}
+
+/// Whether the block state `name` has water or lava in it.
+pub fn wet(name: String) -> bool {
+    return block_of(name) == Block.Fluid or name.contains("waterlogged=true") or name.contains("bubble_column")
+}
+
+/// Whether a block is worth telling staff about when it's dug to again and again.
+pub fn prized(name: String) -> bool {
+    return name.contains("diamond_ore") or name.starts_with("minecraft:ancient_debris")
+}
+
+/// Whether a block is what miners tunnel through.
+pub fn rock(name: String) -> bool {
+    for part in ["stone", "deepslate", "tuff", "granite", "diorite", "andesite", "netherrack", "basalt", "gravel", "dirt", "_ore", "calcite"] {
+        if name.contains(part) { return true }
+    }
+    return false
+}
+
+fn sample(snbt: str) -> Limits {
+    let Tag.Compound(m) = parse_snbt(String(snbt))! else panic("not a compound")
+    return limits_of(m)
+}
+
+@test
+fn a_plain_player_has_vanillas_limits() {
+    let l = sample("\{attributes:[\{id:\"minecraft:movement_speed\",base:0.1d,modifiers:[\{id:\"minecraft:sprinting\",amount:0.3d,operation:\"add_multiplied_total\"\}]\}],abilities:\{mayfly:0b\},FallFlying:0b\}")
+    assert(l.speed == 0.1 and l.reach == 3.0 and not l.flies and not l.odd)
+}
+
+@test
+fn effects_and_gear_raise_them() {
+    let l = sample("\{attributes:[\{id:\"minecraft:movement_speed\",base:0.1d,modifiers:[\{id:\"minecraft:effect.speed\",amount:0.4d,operation:\"add_multiplied_total\"\}]\}],active_effects:[\{id:\"minecraft:jump_boost\",amplifier:1b\}],equipment:\{feet:\{id:\"minecraft:diamond_boots\",components:\{\"minecraft:enchantments\":\{\"minecraft:depth_strider\":3\}\}\}\},SelectedItemSlot:2,Inventory:[\{Slot:2b,id:\"minecraft:trident\",components:\{\"minecraft:enchantments\":\{\"minecraft:riptide\":3\}\}\}]\}")
+    assert((l.speed - 0.14).abs() < 1.0e-9 and (l.jump - 0.62).abs() < 1.0e-9, "{l.speed} {l.jump}")
+    assert(l.swims and l.thrust_up == 4.0)
+}
+
+@test
+fn an_elytra_flies() {
+    assert(sample("\{FallFlying:1b\}").flies)
+}
+
+@test
+fn blocks_have_their_kinds() {
+    assert(block_of("minecraft:cave_air") == Block.Empty)
+    assert(block_of("minecraft:oak_stairs[facing=east,waterlogged=true]") == Block.Solid)
+    assert(wet("minecraft:oak_stairs[facing=east,waterlogged=true]") and wet("minecraft:water[level=0]"))
+    assert(block_of("minecraft:water_cauldron[level=1]") == Block.Solid)
+    assert(block_of("minecraft:ladder[facing=east,waterlogged=false]") == Block.Special)
+    assert(block_of("minecraft:oak_fence[waterlogged=false]") == Block.Tall)
+    assert(block_of("minecraft:stone") == Block.Solid)
+    assert(prized("minecraft:deepslate_diamond_ore") and not prized("minecraft:diamond_block"))
+}

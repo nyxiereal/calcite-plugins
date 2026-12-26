@@ -1,0 +1,96 @@
+<img src="icon.png" alt="" width="96" height="96">
+
+# Touchstone
+
+Touchstone is an anti-cheat for survival servers that run [Calcite](https://github.com/ellipog/calcite).
+
+Calcite already refuses what vanilla refuses: moves of more than ten blocks, walking through walls, digging too fast and floating for four seconds. Touchstone checks what vanilla lets through. It works out how far vanilla's own client could have moved in each tick and refuses a move that goes further.
+
+**Touchstone is new.** It has been tested with simulated players and with three real 26.4.1 clients on one machine, and never on a public server. Start with `refuse = false`, read the alerts for a few days, and then turn refusing on.
+
+## Checks
+
+| Check | What it catches | What happens |
+| --- | --- | --- |
+| `speed` | Moving sideways faster than vanilla can | Move refused |
+| `fly` | Rising, hovering, stepping up a whole block, walking on air or water | Move refused |
+| `ground` | Falling while claiming to stand, which avoids fall damage | Move refused |
+| `timer` | A client whose clock runs more than 300 ms ahead | Move refused |
+| `reach` | Hits from too far away | Hit refused |
+| `aim` | Hits on something the player isn't looking at | Hit refused |
+| `build` | Placing blocks without looking at them | Block refused |
+| `dig` | Breaking blocks without looking at them | Break refused |
+| `ore` | Digging from vein to vein of diamond or ancient debris through little rock | Staff are told |
+
+Potions, enchantments, attributes, ice, water, slime, ladders, knockback, explosions, tridents, spears and fishing rods are allowed for. When something can't be read, the move is allowed.
+
+It doesn't catch everything. A cheat that stays inside vanilla's limits, such as aim assistance or a few percent of extra speed in the air after a hit, gets through. Vehicles and elytra flight aren't checked. For x-ray, also turn on Calcite's own anti-xray, which hides the ore from the client.
+
+## Install
+
+You need Calcite 1.0.0 or later.
+
+1. Download `touchstone.calcite` from the [releases](https://github.com/nyxiereal/touchstone/releases), put it in `plugins/` and restart.
+2. If `require-trusted-plugins=true` is set in `calcite.properties`, add `touchstone` to `trusted-plugins` and grant this in `plugins/capabilities.toml`:
+
+   ```toml
+   [plugins.touchstone]
+   grant = ["mine_as_player"]
+   ```
+
+Touchstone never mines for a player. Calcite asks for `mine_as_player` to hear which breaks came from another plugin, such as one that fells whole trees. `console` runs the kick command.
+
+## Settings
+
+The settings are in `plugins/touchstone/config.toml`.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `off` | `[]` | Checks to leave out, such as `["timer"]` |
+| `refuse` | `true` | With `false`, staff are told and nothing is refused or kicked |
+| `kick_level` | `40` | The level at which the kick command runs, or `0` for never |
+| `kick_command` | `kick {player} Unfair advantage` | `{player}` is the name and `{uuid}` the UUID |
+| `skip_bedrock` | `true` | Leaves Floodgate players out of every check but `ore` |
+| `ore_veins` | `6` | Veins dug to before the `ore` check speaks up |
+| `ore_rock` | `25` | Blocks of rock for each vein below which it does |
+
+Each violation adds 1 to that check's level, or 2 for `ground`, `reach`, `aim`, `build` and `dig`. A level falls by 1 every five seconds. Staff are told from level 3.
+
+Turn `timer` off while you use `/tick rate`, which changes how often clients move.
+
+## Commands and permissions
+
+| Command | What it does |
+| --- | --- |
+| `/touchstone` | Lists online players who have a level |
+| `/touchstone player <name>` | Shows a player's levels, totals and recent digging |
+| `/touchstone reset <name>` | Clears them |
+| `/touchstone alerts` | Turns alerts off or on for you until you rejoin |
+
+| Permission | Who has it | Meaning |
+| --- | --- | --- |
+| `touchstone.admin` | Operators, level 3 | May use the command |
+| `touchstone.alerts` | Operators, level 2 | Sees alerts in chat |
+| `touchstone.bypass` | Nobody | Is never checked |
+
+Give `touchstone.bypass` to players in VR. Their hands move apart from their view, so `aim` and `reach` may be wrong about them.
+
+## For other plugins
+
+Touchstone fires the event `touchstone:violation` with `player`, `check` and `detail` before it acts. Cancel it to excuse the player, for example after your plugin launches them.
+
+## Speed
+
+A move takes the server 21.1 µs with Touchstone and 20.2 µs without it. That is the WebAssembly build on a 32-thread desktop, measured on 26 December 2026 with `make bench`. The time includes the simulated client's own work.
+
+## Build
+
+You need a checkout of Calcite beside this folder, or `CALCITE=<path>`. `SERVER` is a built server, which packs the bundle.
+
+```sh
+make         # build/touchstone.calcite
+make test    # unit tests, then fair players and cheats against a real server
+make bench LABFLAGS=--release
+```
+
+`make test` runs the plugin both as WebAssembly and natively. `CASE=rough SEED=<n>` plays random jumps over pillars for one seed.

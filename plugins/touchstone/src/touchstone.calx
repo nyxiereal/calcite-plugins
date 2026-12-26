@@ -1,0 +1,936 @@
+// Touchstone: an anti-cheat for survival servers.
+//
+// The server already refuses what vanilla refuses: moves of ten blocks, walking through walls,
+// digging too fast, floating for four seconds. This plugin judges what vanilla lets through. A
+// check adds up how far a player is over what vanilla's client can do, and acts once that can't
+// be rounding or lag: the move, hit or block is refused, staff are told, and a player who keeps at
+// it is kicked.
+//
+// Every move runs `moved`, so its usual path reads only the player's snapshot, this plugin's
+// record of them and, as they jump, the blocks under them. Everything that could excuse a move,
+// such as their effects, the water they're in or the hit they just took, is looked up only once a
+// move is over the plain limits. A lookup that fails excuses the move.
+import calcite.{AbiError, BlockBox, BlockPos, Entity, EntitySnapshot, GAME_MODE_SURVIVAL, GlobalCtx, LOG_LEVEL_WARN, Player, RegionCtx, RegistryEntry, Uuid, Vec3, World}
+import calcite.attrs.{Access, Owner, Priority, command, config, event, message, on, permission, plugin, save, session}
+import calcite.kit.{Argument, Delivery, Event, Source, Text, To, compound, field, from_bytes, now_millis, tell}
+import gear.{Block, Limits, block_of, limits_of, prized, rock, wet}
+import motion.{AIR_DRAG, Body, PLAIN, REST, SLACK, ahead_after, side_limit, slip_of, up_limit}
+import sight.{Hull, Vec, looks_at, reach_to, size_of}
+import std.bytes.{u32_le}
+
+@plugin(id: "touchstone", name: "Touchstone", version: "0.1.0")
+pub struct Touchstone {
+    config: Config
+    admin: Admin
+    alerts: Alerts
+    bypass: Bypass
+    motion: Motion
+    push: Push
+    worn: Worn
+    fight: Fight
+    score: Score
+    quiet: Quiet
+    history: History
+    diggings: Diggings
+    violation: Violation
+    alert: Alert
+    notice: Notice
+    moved: Moved
+    hurt: Hurt
+    blast: Blast
+    hooked: Hooked
+    attacked: Attacked
+    placed: Placed
+    mined: Mined
+    broken: Broken
+    touchstone: Run
+}
+
+@config
+pub struct Config {
+    /// Checks to leave out, any of: speed, fly, ground, timer, reach, aim, build, dig, ore.
+    /// Leave out timer while you use /tick rate, which changes how often clients move.
+    pub off: List<String> = []
+    /// Refuse the move, hit or block that gave a player away. With false, staff are only told and nobody
+    /// is kicked, which is how to try it out.
+    pub refuse: bool = true
+    /// Run kick_command once a check's level reaches this, or 0 for never. Each refusal adds 1,
+    /// or 2 for ground, reach, aim, build and dig. A level falls by 1 every 5 seconds.
+    pub kick_level: i32 = 40
+    /// The console command for that, with the name for {player} or the UUID for {uuid}.
+    pub kick_command: String = "kick \{player\} Unfair advantage"
+    /// Leave players from Bedrock out, whose touch controls and movement aren't Java's. They are
+    /// told by Floodgate's UUIDs. The ore check still counts them.
+    pub skip_bedrock: bool = true
+    /// The ore check tells staff about a player who has dug to at least this many separate veins
+    /// of diamond or ancient debris, not counting those open to a cave,
+    pub ore_veins: i32 = 6
+    /// with fewer blocks of rock dug for each than this. It never refuses or kicks.
+    pub ore_rock: i32 = 25
+}
+
+@permission("touchstone.admin", default: Access.Op, level: 3)
+pub struct Admin {}
+
+@permission("touchstone.alerts", default: Access.Op, level: 2)
+pub struct Alerts {}
+
+@permission("touchstone.bypass", default: Access.Nobody)
+pub struct Bypass {}
+
+/// Fired before anything comes of a violation. Another plugin can cancel it, such as one that
+/// launches players itself.
+@event("violation")
+pub struct Violation {
+    pub player: u64 = 0
+    pub check: String = ""
+    pub detail: String = ""
+}
+
+// --- what's kept of each player ------------------------------------------------------------------
+
+@session(per: Owner.Player)
+pub struct Motion {
+    /// Where their last move ended, and how far it went sideways and up.
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+    pub side: f64 = 0.0
+    pub up: f64 = 0.0
+    pub known: bool = false
+    /// What the last move's tick kept of its sideways speed.
+    pub drag: f64 = 0.91
+    /// How far over the limits they've been of late.
+    pub side_over: f64 = 0.0
+    pub up_over: f64 = 0.0
+    /// How far they've fallen since they last stood, and at what depth that's compared with what
+    /// the server counts next.
+    pub fallen: f64 = 0.0
+    pub compare: f64 = 4.0
+    /// Where their last move began.
+    pub from_x: f64 = 0.0
+    pub from_z: f64 = 0.0
+    /// When they last moved, and how far their clock is ahead, in milliseconds.
+    pub clock: i64 = 0
+    pub ahead: i64 = 0
+    /// The block state they last stood on, so its name is read once.
+    pub floor: u32 = 0
+    pub thrust_at: i64 = 0
+    /// While somebody fights them, where they've been, for judging a hit by what a slow
+    /// connection still showed.
+    pub watched: i64 = 0
+    pub trail: List<f64> = []
+}
+
+/// How much of an excess a blow or a blast excuses, until a tick.
+@session(per: Owner.Player)
+pub struct Push {
+    pub until: i64 = 0
+    pub side: f64 = 0.0
+    pub up: f64 = 0.0
+}
+
+@session(per: Owner.Player)
+pub struct Worn {
+    pub tick: i64 = -1000000
+    pub exempt: bool = false
+    pub limits: Limits = Limits {}
+}
+
+@session(per: Owner.Player)
+pub struct Fight {
+    pub tick: i64 = -1
+    pub reach: f64 = 0.0
+    pub aim: f64 = 0.0
+    pub build: f64 = 0.0
+    pub dig: f64 = 0.0
+}
+
+/// Each check's level, when it was last added to, and when staff were last told.
+@session(per: Owner.Player)
+pub struct Score {
+    pub levels: List<f64> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    pub ticks: List<i64> = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    pub told: List<i64> = [-1000000, -1000000, -1000000, -1000000, -1000000, -1000000, -1000000, -1000000, -1000000]
+}
+
+@session(per: Owner.Player)
+pub struct Quiet {
+    pub on: bool = false
+}
+
+@save(per: Owner.Player)
+pub struct History {
+    pub counts: List<i64> = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    pub kicks: i64 = 0
+}
+
+/// The rock a player has dug and the veins they've dug to, and the last blocks of each.
+@save(per: Owner.Player)
+pub struct Diggings {
+    pub rock: i64 = 0
+    pub veins: i64 = 0
+    pub cells: List<i64> = []
+    pub ores: List<i64> = []
+}
+
+// --- checks --------------------------------------------------------------------------------------
+
+pub enum Check {
+    Speed
+    Fly
+    Ground
+    Timer
+    Reach
+    Aim
+    Build
+    Dig
+    Ore
+}
+
+const NAMES: str = "speed fly ground timer reach aim build dig ore"
+
+fn index(check: Check) -> usize {
+    return match check {
+        Check.Speed => 0,
+        Check.Fly => 1,
+        Check.Ground => 2,
+        Check.Timer => 3,
+        Check.Reach => 4,
+        Check.Aim => 5,
+        Check.Build => 6,
+        Check.Dig => 7,
+        Check.Ore => 8,
+    }
+}
+
+/// The level at which staff are first told, and how often after that, in ticks.
+const TELL_LEVEL: f64 = 3.0
+const TELL_EVERY: i64 = 100
+/// How many ticks take 1 off a level.
+const FADE: f64 = 100.0
+
+@message(global: "tell_staff")
+pub struct Alert {
+    pub who: Uuid
+    pub name: String
+    pub check: String
+    pub detail: String
+    pub level: i32
+    pub kick: bool
+}
+
+/// Counts a violation against a player and says whether what they did is to be refused.
+fn flag(ctx: RegionCtx, player: Player, check: Check, detail: String) -> bool ! AbiError {
+    let cfg = try Config.get(ctx)
+    let at = index(check)
+    let name = NAMES.split(" ")[at].copy()
+    if cfg.off.contains(name) { return false }
+    if (try (Violation { player: player.raw, check: name.copy(), detail: detail.copy() }).fire(ctx)).cancelled { return false }
+    let tick = try ctx.server_tick()
+    var score = try Score.of(ctx, player)
+    let faded = f64.nearest(tick - score.ticks[at]) / FADE
+    score.levels[at] = (score.levels[at] - faded).max(0.0) + (if check == Check.Speed or check == Check.Fly or check == Check.Timer { 1.0 } else { 2.0 })
+    score.ticks[at] = tick
+    let only_told = check == Check.Ore
+    let kick = cfg.refuse and not only_told and cfg.kick_level > 0 and score.levels[at] >= f64(cfg.kick_level)
+    var history = try History.of(ctx, player)
+    history.counts[at] += 1
+    if kick { history.kicks += 1 }
+    try history.put(ctx, player)
+    if kick or ((only_told or score.levels[at] >= TELL_LEVEL) and tick - score.told[at] >= TELL_EVERY) {
+        score.told[at] = tick
+        let alert = Alert { who: try ctx.player_uuid(player), name: try ctx.player_name(player), check: name, detail: detail.copy(), level: i32.saturate(score.levels[at]), kick: kick }
+        try alert.send(ctx, To.Global, Delivery {})
+    }
+    if kick { score.levels[at] = 0.0 }
+    try score.put(ctx, player)
+    return cfg.refuse and not only_told
+}
+
+@message(region: "show_notice")
+pub struct Notice {
+    pub staff: u64
+    pub text: String
+}
+
+fn show_notice(ctx: RegionCtx, m: Notice) ! AbiError {
+    try tell(ctx, Player { raw: m.staff }, Text.plain("Touchstone: {m.text}"))
+}
+
+fn uuid_text(who: Uuid) -> String {
+    let digits = "{who.most:016x}{who.least:016x}"
+    return "{digits[0..8]}-{digits[8..12]}-{digits[12..16]}-{digits[16..20]}-{digits[20..]}"
+}
+
+/// A player's name as a command can take it, or their UUID where the name isn't a plain word.
+fn command_name(name: String, who: Uuid) -> String {
+    for b in name.to_bytes() {
+        let plain = (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) or b == 95 or b == 46 or b == 45
+        if not plain { return uuid_text(who) }
+    }
+    return if name.is_empty() { uuid_text(who) } else { name.copy() }
+}
+
+fn tell_staff(ctx: GlobalCtx, m: Alert) ! AbiError {
+    let what = "{m.name} failed {m.check}, level {m.level}: {m.detail}"
+    try ctx.log(LOG_LEVEL_WARN, what.copy())
+    for info in try ctx.server_players() {
+        let staff = Player { raw: info.player }
+        if not (try Alerts.check(ctx, staff)) or (try Quiet.of(ctx, staff)).on { continue }
+        try (Notice { staff: staff.raw, text: what.copy() }).send(ctx, To.Player(staff), Delivery {})
+    }
+    if m.kick {
+        let line = (try Config.get(ctx)).kick_command.replace("\{player\}", command_name(m.name, m.who)).replace("\{uuid\}", uuid_text(m.who))
+        try ctx.command_run_console(line)
+    }
+}
+
+// --- what excuses a player -----------------------------------------------------------------------
+
+/// How long what a player wears is taken as read, in ticks.
+const WORN_FOR: i64 = 40
+
+/// Whether nothing's held against a player: in another game mode, let off, or on Bedrock.
+fn spared(ctx: RegionCtx, player: Player) -> bool ! AbiError {
+    if (try ctx.player_game_mode(player)) != GAME_MODE_SURVIVAL or (try Bypass.check(ctx, player)) { return true }
+    return (try ctx.player_uuid(player)).most == 0 and (try Config.get(ctx)).skip_bedrock
+}
+
+/// What a player's gear allows, read again where what's kept is older than `age` ticks.
+fn worn(ctx: RegionCtx, player: Player, tick: i64, age: i64) -> Worn ! AbiError {
+    let kept = try Worn.of(ctx, player)
+    if tick - kept.tick <= age { return kept }
+    var now = Worn { tick: tick, exempt: try spared(ctx, player) }
+    if not now.exempt {
+        let ok(data) = compound(try from_bytes(try ctx.entity_nbt_read(try ctx.player_entity(player)))) else {
+            now.exempt = true
+            try now.put(ctx, player)
+            return now
+        }
+        now.limits = limits_of(data)
+    }
+    try now.put(ctx, player)
+    return now
+}
+
+/// Lets a player be thrown up to this far in the next `ticks`.
+fn excuse(ctx: RegionCtx, entity: u64, side: f64, up: f64, ticks: i64) ! AbiError {
+    let ok(seen) = ctx.entity_snapshot(Entity { raw: entity }) else return
+    if seen.flags & 128 == 0 { return }
+    let player = try ctx.player_by_uuid(Uuid { most: seen.uuid_most, least: seen.uuid_least })
+    let push = Push { until: (try ctx.server_tick()) + ticks, side: side, up: up }
+    try push.put(ctx, player)
+}
+
+@on("entity_damage", priority: Priority.Observe)
+pub fn hurt(ctx: RegionCtx, e: Event) ! AbiError {
+    let entity = e.get<u64>("entity") else return
+    let thrown = (e.get<f64>("knockback") ?? 0.0) > 0.0 or e.get<u64>("attacker") != none
+    if thrown { try excuse(ctx, entity, 3.0, 1.5, 40) }
+}
+
+@on("explosion", priority: Priority.Observe)
+pub fn blast(ctx: RegionCtx, e: Event) ! AbiError {
+    for entity in e.get<List<u64>>("entities") ?? List<u64>() { try excuse(ctx, entity, 4.0, 4.0, 40) }
+}
+
+// A fishing bobber pulls whom it hooked whenever its owner reels it in.
+@on("projectile_hit", priority: Priority.Observe)
+pub fn hooked(ctx: RegionCtx, e: Event) ! AbiError {
+    let entity = e.get<u64>("entity") else return
+    let projectile = e.get<u64>("projectile") else return
+    let ok(seen) = ctx.entity_snapshot(Entity { raw: projectile }) else return
+    let bobber = (try ctx.id_name(RegistryEntry { raw: seen.kind })) == "minecraft:fishing_bobber"
+    try excuse(ctx, entity, 3.0, 2.0, if bobber { 600 } else { 40 })
+}
+
+// --- blocks --------------------------------------------------------------------------------------
+
+fn low(v: f64) -> i32 { return i32.saturate(v.floor()) }
+
+// Whether something holds up a player at `at`, and the state it was. True where that can't be read.
+fn supported(ctx: RegionCtx, world: World, at: Vec, floor: u32) -> (bool, u32) ! AbiError {
+    let top = low(at.y - 0.001)
+    let box = BlockBox { min_x: low(at.x - 0.301), min_y: top - 1, min_z: low(at.z - 0.301), max_x: low(at.x + 0.301), max_y: top, max_z: low(at.z + 0.301) }
+    let ok(states) = ctx.blocks_read(world, box) else return (true, floor)
+    // The lower layer comes first. It counts only for what stands higher than its own cell.
+    let half = states.len() / 2
+    var i = half
+    while i < states.len() {
+        if u32_le(states, i) == floor { return (true, floor) }
+        i += 4
+    }
+    var asked = List<u32>()
+    i = 0
+    while i < states.len() {
+        let state = u32_le(states, i)
+        let under = i < half
+        i += 4
+        if not under and asked.contains(state) { continue }
+        let kind = block_of(try ctx.block_state_name(state))
+        if kind == Block.Tall or kind == Block.Special { return (true, if under { floor } else { state }) }
+        if kind == Block.Solid and not under { return (true, state) }
+        if not under { asked.push(state) }
+    }
+    return (try near_entity(ctx, world, at), floor)
+}
+
+/// Whether a client whose move ended at `spot` could have stood there. It looks for ground where the
+/// move began, at `x` and `z`, and only then goes sideways, so it still stands in the tick it leaves
+/// an edge or lands on one.
+fn footing(ctx: RegionCtx, world: World, st: mut Motion, spot: Vec, x: f64, z: f64) -> bool ! AbiError {
+    let (held, floor) = try supported(ctx, world, spot, st.floor)
+    st.floor = floor
+    if held { return true }
+    return (try supported(ctx, world, Vec { x: x, y: spot.y, z: z }, floor)).0
+}
+
+// Whether an entity they could stand on or be pushed by is within a block of `at`.
+fn near_entity(ctx: RegionCtx, world: World, at: Vec) -> bool ! AbiError {
+    let box = BlockBox { min_x: low(at.x - 1.0), min_y: low(at.y - 1.0), min_z: low(at.z - 1.0), max_x: low(at.x + 1.0), max_y: low(at.y + 1.8), max_z: low(at.z + 1.0) }
+    let ok(all) = ctx.entities_in_box(world, box) else return true
+    // The player is one of them.
+    return all.len() > 1
+}
+
+struct Around {
+    /// Couldn't be read, so nothing is held against them.
+    unknown: bool = false
+    /// Their body is in water or lava.
+    wet: bool = false
+    /// Something climbed, sticky, bouncy or pushing is within reach of them.
+    special: bool = false
+    slip: f64 = 0.6
+}
+
+fn around(ctx: RegionCtx, world: World, from: Vec, to: Vec) -> Around ! AbiError {
+    let body = Hull.standing(from, 0.7, 1.8).with(Hull.standing(to, 0.7, 1.8))
+    let box = BlockBox { min_x: low(body.min.x - 0.5), min_y: low(body.min.y - 1.1), min_z: low(body.min.z - 0.5), max_x: low(body.max.x + 0.5), max_y: low(body.max.y), max_z: low(body.max.z + 0.5) }
+    let ok(states) = ctx.blocks_read(world, box) else return Around { unknown: true }
+    var out = Around {}
+    // Whether each state seen so far is special and wet, and its slipperiness.
+    var kinds = Map<u32, (bool, bool, f64)>()
+    var i: usize = 0
+    for y in box.min_y..box.max_y + 1 {
+        for z in box.min_z..box.max_z + 1 {
+            for x in box.min_x..box.max_x + 1 {
+                let state = u32_le(states, i)
+                i += 4
+                if not kinds.contains(state) {
+                    let name = try ctx.block_state_name(state)
+                    kinds.insert(state, (block_of(name) == Block.Special, wet(name), slip_of(name)))
+                }
+                let (special, soaked, slip) = kinds[state]
+                out.special = out.special or special
+                out.slip = out.slip.max(slip)
+                if not soaked { continue }
+                let cell = Hull.cell(x, y, z)
+                let inside = cell.max.y > body.min.y and cell.min.y < body.max.y and cell.max.x > body.min.x and cell.min.x < body.max.x and cell.max.z > body.min.z and cell.min.z < body.max.z
+                if inside { out.wet = true }
+            }
+        }
+    }
+    return out
+}
+
+// --- movement ------------------------------------------------------------------------------------
+
+/// How far over the limits adds up to a violation, in blocks.
+const TOO_FAR: f64 = 0.3
+/// How deep a fall is before it's compared, and how much less the server may count. Vanilla
+/// forgets the slow start of a fall.
+const DEEP: f64 = 4.0
+const UNCOUNTED: f64 = 2.0
+/// How far ahead a client's clock may get, and how much silence is credited to it, in milliseconds.
+const TOO_EARLY: i64 = 300
+const LAG: i64 = 3000
+
+struct Move {
+    from: Vec
+    to: Vec
+    side: f64
+    up: f64
+    ground: bool
+}
+
+/// How far a move is over the limits of `body`, sideways and up.
+fn over(st: Motion, m: Move, body: Body, drag: f64, slip: f64) -> (f64, f64) {
+    // A player shoved out of a block or by a crowd barely moves, and isn't worth judging.
+    let side = if m.side < 0.15 { 0.0 } else { (m.side - side_limit(body, st.side, drag, m.ground, slip, m.up > 0.0) - SLACK).max(0.0) }
+    return (side, (m.up - up_limit(body, st.up, m.ground) - SLACK).max(0.0))
+}
+
+/// What's left of a move's excess once everything that could explain it has. The last value is
+/// whether they're exempt altogether.
+fn unexplained(ctx: RegionCtx, player: Player, st: mut Motion, seen: Move, world: World, tick: i64) -> (f64, f64, bool) ! AbiError {
+    var m = seen
+    let (x, z) = (st.from_x, st.from_z)
+    if not m.ground { m.ground = try footing(ctx, world, mut st, m.from, x, z) }
+    var gear = try worn(ctx, player, tick, WORN_FOR)
+    var near = Around {}
+    var looked = false
+    loop {
+        let l = gear.limits
+        if gear.exempt or l.odd or l.flies { return (0.0, 0.0, true) }
+        var (side, up) = over(st, m, l.body(), st.drag, PLAIN)
+        if side == 0.0 and up == 0.0 { return (0.0, 0.0, false) }
+        // What's kept may be from before they drank or put something on.
+        if gear.tick != tick {
+            gear = try worn(ctx, player, tick, 0)
+            continue
+        }
+        if not looked {
+            near = try around(ctx, world, m.from, m.to)
+            looked = true
+        }
+        if near.unknown { return (0.0, 0.0, false) }
+        if near.slip > PLAIN { side = side.min(over(st, m, l.body(), st.drag.max(near.slip * AIR_DRAG), near.slip).0) }
+        if near.wet {
+            up = 0.0
+            let swim = if l.swims { st.side * 0.96 + l.speed * 1.3 } else { st.side * AIR_DRAG + 0.05 }
+            side = side.min((m.side - swim - SLACK).max(0.0))
+        }
+        if near.special {
+            up = 0.0
+            side = (side - 0.2).max(0.0)
+        }
+        // Onto a stair or slab, which doesn't take a jump, or down onto the ground.
+        if up > 0.0 and m.up <= l.step + SLACK and (try footing(ctx, world, mut st, m.to, m.from.x, m.from.z)) { up = 0.0 }
+        if side > 0.0 and side <= 0.15 and (try near_entity(ctx, world, m.to)) { side = 0.0 }
+        // A trident or spear takes half a second between throws.
+        if (side > 0.0 or up > 0.0) and l.thrust_side > 0.0 and tick - st.thrust_at >= 10 {
+            side = (side - l.thrust_side).max(0.0)
+            up = (up - l.thrust_up).max(0.0)
+            st.thrust_at = tick
+        }
+        if side > 0.0 or up > 0.0 {
+            var push = try Push.of(ctx, player)
+            if push.until >= tick {
+                let (s, u) = (side.min(push.side), up.min(push.up))
+                push.side -= s
+                push.up -= u
+                try push.put(ctx, player)
+                side -= s
+                up -= u
+            }
+        }
+        return (side, up, false)
+    }
+}
+
+@on("player_move", priority: Priority.Late)
+pub fn moved(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let a = e.get<Vec3>("from") else return
+    let b = e.get<Vec3>("to") else return
+    let (dx, dy, dz) = (b.x - a.x, b.y - a.y, b.z - a.z)
+    if dx == 0.0 and dy == 0.0 and dz == 0.0 { return }
+    var st = try Motion.of(ctx, player)
+    let me = try ctx.entity_snapshot(try ctx.player_entity(player))
+    let ms = try now_millis(ctx)
+    // The first moves after joining come all at once where the world took long to load.
+    st.ahead = if st.clock == 0 { -LAG } else { ahead_after(st.ahead, ms - st.clock, LAG) }
+    st.clock = ms
+    // Teleported, dismounted or just joined: the next move is the first to be judged.
+    let known = st.known and (st.x - a.x).abs() + (st.y - a.y).abs() + (st.z - a.z).abs() < 0.0001
+    if not known {
+        st.fallen = 0.0
+        st.compare = DEEP
+    }
+    var m = Move { from: Vec { x: a.x, y: a.y, z: a.z }, to: Vec { x: b.x, y: b.y, z: b.z }, side: (dx * dx + dz * dz).sqrt(), up: dy, ground: me.flags & 1 != 0 }
+    var refused = false
+    if known {
+        // The flag is the server's own finding, unless several moves came in one tick. Then it's
+        // the client's word, which mustn't let it jump off nothing.
+        let (x, z) = (st.from_x, st.from_z)
+        if m.ground and dy > 0.0 { m.ground = try footing(ctx, try world_of(ctx, player), mut st, m.from, x, z) }
+        let (side, up) = over(st, m, Body {}, st.drag, PLAIN)
+        // Whatever slowed a fall ended it, and the server has forgotten it by now. Where two moves
+        // come in one tick, no flag tells. If nothing was there, that's for the flight check.
+        if m.ground or dy >= 0.0 or up > 0.0 {
+            st.fallen = 0.0
+            st.compare = DEEP
+        }
+        if side > 0.0 or up > 0.0 or st.fallen >= st.compare or st.ahead > TOO_EARLY {
+            refused = try judge(ctx, player, mut st, m, side > 0.0 or up > 0.0)
+        } else {
+            calm(mut st)
+        }
+    }
+    if refused {
+        try Event.cancel(ctx, true)
+        // They're put back where they were, at rest, and gravity takes a tick to move them.
+        st.x = a.x
+        st.y = a.y
+        st.z = a.z
+        st.side = 0.0
+        st.up = REST
+        st.drag = AIR_DRAG
+    } else {
+        st.x = b.x
+        st.y = b.y
+        st.z = b.z
+        st.from_x = a.x
+        st.from_z = a.z
+        st.side = m.side
+        st.up = dy
+        // The server finds the ground a moment before a client falling to it does.
+        st.drag = if m.ground and dy >= 0.0 { PLAIN * AIR_DRAG } else { AIR_DRAG }
+        if not m.ground and dy < 0.0 { st.fallen -= dy }
+        st.known = true
+        if st.watched > 0 { try follow(ctx, mut st) }
+    }
+    try st.put(ctx, player)
+}
+
+fn world_of(ctx: RegionCtx, player: Player) -> World ! AbiError {
+    return World { raw: (try ctx.player_location(player)).world }
+}
+
+fn calm(st: mut Motion) {
+    st.side_over = (st.side_over - 0.01).max(0.0)
+    st.up_over = (st.up_over - 0.01).max(0.0)
+}
+
+/// Adds a suspect move up, and says whether it's to be refused.
+fn judge(ctx: RegionCtx, player: Player, st: mut Motion, m: Move, strayed: bool) -> bool ! AbiError {
+    let tick = try ctx.server_tick()
+    let world = try world_of(ctx, player)
+    var side = 0.0
+    var up = 0.0
+    var exempt = false
+    if strayed {
+        let left = try unexplained(ctx, player, mut st, m, world, tick)
+        side = left.0
+        up = left.1
+        exempt = left.2
+    }
+    let gear = try worn(ctx, player, tick, WORN_FOR)
+    if exempt or gear.exempt or gear.limits.flies or gear.limits.odd {
+        st.side_over = 0.0
+        st.up_over = 0.0
+        st.ahead = st.ahead.min(0)
+        st.fallen = 0.0
+        return false
+    }
+    if side == 0.0 and up == 0.0 { calm(mut st) }
+    st.side_over += side
+    st.up_over += up
+    if side > 0.0 and st.side_over >= TOO_FAR {
+        st.side_over = TOO_FAR
+        if try flag(ctx, player, Check.Speed, "moved {m.side:.2} blocks in a tick, {side:.2} over the limit") { return true }
+    }
+    if up > 0.0 and st.up_over >= TOO_FAR {
+        st.up_over = TOO_FAR
+        if try flag(ctx, player, Check.Fly, "went {m.up:.2} blocks up in a tick, {up:.2} over the limit") { return true }
+    }
+    if st.fallen >= st.compare {
+        // Every block after the first few, as reading what the server counts isn't free.
+        st.compare = st.fallen + 1.0
+        if let missing = try uncounted(ctx, player, world, st.fallen, m) {
+            if try flag(ctx, player, Check.Ground, "fell {st.fallen:.1} blocks, {missing:.1} of them while saying they stood") { return true }
+        }
+    }
+    if st.ahead > TOO_EARLY {
+        let ahead = st.ahead
+        st.ahead = TOO_EARLY
+        if try flag(ctx, player, Check.Timer, "sent moves {ahead} ms early") { return true }
+    }
+    return false
+}
+
+/// How much of a fall the server hasn't counted, where nothing explains it. The server counts what
+/// falls between a client's words that it stands, which is how one gets out of fall damage.
+fn uncounted(ctx: RegionCtx, player: Player, world: World, fallen: f64, m: Move) -> f64? ! AbiError {
+    let ok(data) = compound(try from_bytes(try ctx.entity_nbt_read(try ctx.player_entity(player)))) else return none
+    let limits = limits_of(data)
+    let ok(some(counted)) = field<f64>(data, ["fall_distance"]) else return none
+    let missing = fallen - counted
+    if missing < UNCOUNTED or limits.flies or limits.odd or limits.gravity < 0.05 or limits.lift > 0.0 { return none }
+    let near = try around(ctx, world, m.from, m.to)
+    return if near.unknown or near.wet or near.special { none } else { some(missing) }
+}
+
+/// The places a player has been in their last moves, while somebody fights them.
+const TRAIL: usize = 20
+
+fn follow(ctx: RegionCtx, st: mut Motion) ! AbiError {
+    if st.watched < try ctx.server_tick() {
+        st.watched = 0
+        st.trail.clear()
+        return
+    }
+    if st.trail.len() >= TRAIL * 3 { st.trail = st.trail[3..].copy() }
+    let at = [st.x, st.y, st.z]
+    st.trail.extend(at)
+}
+
+// --- fighting ------------------------------------------------------------------------------------
+
+const WATCH: i64 = 200
+
+// Where a player who's hit may have been on the attacker's screen, and how much further than that
+// they may have been.
+fn seen_at(ctx: RegionCtx, target: EntitySnapshot, width: f64, height: f64, tick: i64) -> (List<Hull>, f64) ! AbiError {
+    let now = Hull.standing(Vec { x: target.x, y: target.y, z: target.z }, width, height)
+    if target.flags & 128 == 0 {
+        // A mob isn't followed, so its speed stands in for where it was.
+        let speed = (target.vx * target.vx + target.vz * target.vz).sqrt()
+        return ([now], 1.0 + (speed * 8.0).min(1.0))
+    }
+    let player = try ctx.player_by_uuid(Uuid { most: target.uuid_most, least: target.uuid_least })
+    var st = try Motion.of(ctx, player)
+    let followed = st.watched >= tick
+    if st.watched < tick + WATCH / 2 {
+        if not followed { st.trail = [st.x, st.y, st.z] }
+        st.watched = tick + WATCH
+        try st.put(ctx, player)
+    }
+    if not followed or st.trail.len() < TRAIL * 3 { return ([now], 0.3 + (st.side * 10.0).min(2.0)) }
+    var out: List<Hull> = [now]
+    var last = now
+    var i = st.trail.len()
+    while i >= 3 {
+        i -= 3
+        // The client draws them on the way from one place to the next.
+        let one = Hull.standing(Vec { x: st.trail[i], y: st.trail[i + 1], z: st.trail[i + 2] }, width, height)
+        out.push(one.with(last))
+        last = one
+    }
+    return (out, 0.15)
+}
+
+@on("player_attack_entity", priority: Priority.Late)
+pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let entity = e.get<u64>("entity") else return
+    let ok(target) = ctx.entity_snapshot(Entity { raw: entity }) else return
+    let (width, height) = size_of(try ctx.id_name(RegistryEntry { raw: target.kind })) else return
+    let tick = try ctx.server_tick()
+    var fight = try Fight.of(ctx, player)
+    // A sweep asks for each entity it meets, after the one that was aimed at.
+    let aimed = fight.tick != tick
+    fight.tick = tick
+    let me = try ctx.player_location(player)
+    let feet = Vec { x: me.x, y: me.y, z: me.z }
+    let (hulls, slack) = try seen_at(ctx, target, width, height, tick)
+    var far = 1.0e9
+    var looked = false
+    for hull in hulls {
+        far = far.min(reach_to(feet, hull) - slack)
+        looked = looked or looks_at(feet, f64(me.yaw), f64(me.pitch), hull.grown(0.4 + slack))
+    }
+    let stretched = far > 3.0
+    let blind = aimed and not looked
+    if stretched or blind {
+        let gear = try worn(ctx, player, tick, 0)
+        // A player whose size was changed isn't as big as `size_of` has them.
+        let odd_target = target.flags & 128 != 0 and (try worn(ctx, try ctx.player_by_uuid(Uuid { most: target.uuid_most, least: target.uuid_least }), tick, 0)).limits.odd
+        if gear.exempt or gear.limits.odd or odd_target { return }
+        if far > gear.limits.reach {
+            fight.reach += 1.0
+            if fight.reach >= 2.0 {
+                fight.reach = 2.0
+                if try flag(ctx, player, Check.Reach, "hit from {far:.2} blocks") { try Event.cancel(ctx, true) }
+            }
+        }
+        if blind {
+            fight.aim += 1.0
+            if fight.aim >= 5.0 {
+                fight.aim = 5.0
+                if try flag(ctx, player, Check.Aim, String("hit without looking")) { try Event.cancel(ctx, true) }
+            }
+        }
+    }
+    if not stretched { fight.reach = (fight.reach - 0.25).max(0.0) }
+    if aimed and looked { fight.aim = (fight.aim - 0.5).max(0.0) }
+    try fight.put(ctx, player)
+}
+
+// --- building and digging ------------------------------------------------------------------------
+
+/// Whether a player looks at one of the cells, give or take what turning for one tick changes.
+fn faces(ctx: RegionCtx, player: Player, cells: List<BlockPos>) -> bool ! AbiError {
+    let me = try ctx.player_location(player)
+    for c in cells {
+        if looks_at(Vec { x: me.x, y: me.y, z: me.z }, f64(me.yaw), f64(me.pitch), Hull.cell(c.x, c.y, c.z).grown(0.5)) { return true }
+    }
+    return false
+}
+
+// What a look at or away from a block leaves of the count, and whether that's a violation.
+fn count(so_far: f64, faced: bool) -> (f64, bool) {
+    if faced { return ((so_far - 0.5).max(0.0), false) }
+    return ((so_far + 1.0).min(5.0), so_far + 1.0 >= 5.0)
+}
+
+@on("block_place", priority: Priority.Late)
+pub fn placed(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let at = e.get<BlockPos>("pos") else return
+    let against = e.get<BlockPos>("against") else return
+    let faced = try faces(ctx, player, [at, against])
+    var fight = try Fight.of(ctx, player)
+    if faced and fight.build == 0.0 { return }
+    if not faced and (try spared(ctx, player)) { return }
+    let (left, bad) = count(fight.build, faced)
+    fight.build = left
+    try fight.put(ctx, player)
+    if bad and (try flag(ctx, player, Check.Build, String("placed blocks without looking"))) { try Event.cancel(ctx, true) }
+}
+
+@on("block_break", priority: Priority.Late)
+pub fn broken(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let at = e.get<BlockPos>("pos") else return
+    let faced = try faces(ctx, player, [at])
+    var fight = try Fight.of(ctx, player)
+    if faced and fight.dig == 0.0 { return }
+    if not faced and (try spared(ctx, player)) { return }
+    let (left, bad) = count(fight.dig, faced)
+    fight.dig = left
+    try fight.put(ctx, player)
+    if bad and (try flag(ctx, player, Check.Dig, String("broke blocks without looking"))) { try Event.cancel(ctx, true) }
+}
+
+@on("player_mined", priority: Priority.Observe)
+pub fn mined(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let at = e.get<BlockPos>("pos") else return
+    if e.get<bool>("secondary") ?? false {
+        // A plugin broke it, such as one that fells trees, which only this event says.
+        var fight = try Fight.of(ctx, player)
+        if fight.dig > 0.0 and not (try faces(ctx, player, [at])) {
+            fight.dig = (fight.dig - 1.0).max(0.0)
+            try fight.put(ctx, player)
+        }
+        return
+    }
+    if (try ctx.player_game_mode(player)) != GAME_MODE_SURVIVAL { return }
+    let world = e.get<u64>("world") else return
+    let state = e.get<u32>("state") else return
+    try prospect(ctx, player, World { raw: world }, at, try ctx.block_state_name(state))
+}
+
+// A cell as one number: 26 bits each of X and Z and 12 of Y, as vanilla packs one.
+fn pack(p: BlockPos) -> i64 {
+    return (i64(p.x) & 0x3FFFFFF) << 38 | (i64(p.z) & 0x3FFFFFF) << 12 | (i64(p.y) & 0xFFF)
+}
+
+fn sides(p: BlockPos) -> List<BlockPos> {
+    return [
+        BlockPos { x: p.x + 1, y: p.y, z: p.z }, BlockPos { x: p.x - 1, y: p.y, z: p.z },
+        BlockPos { x: p.x, y: p.y + 1, z: p.z }, BlockPos { x: p.x, y: p.y - 1, z: p.z },
+        BlockPos { x: p.x, y: p.y, z: p.z + 1 }, BlockPos { x: p.x, y: p.y, z: p.z - 1 },
+    ]
+}
+
+/// Counts what a player digs. Someone who sees ore through rock digs straight to it, so they dig
+/// little for each vein. A vein open to a cave is left out, as anyone can see it.
+fn prospect(ctx: RegionCtx, player: Player, world: World, at: BlockPos, name: String) ! AbiError {
+    let ore = prized(name)
+    if not ore and not rock(name) { return }
+    var d = try Diggings.of(ctx, player)
+    if ore {
+        var known = false
+        var open = false
+        for side in sides(at) {
+            if d.ores.contains(pack(side)) { known = true }
+            if d.cells.contains(pack(side)) { continue }
+            let ok(state) = ctx.block_get(world, side) else continue
+            let kind = block_of(try ctx.block_state_name(state))
+            if kind == Block.Empty or kind == Block.Fluid { open = true }
+        }
+        if not known and not open { d.veins += 1 }
+        d.ores.push(pack(at))
+        if d.ores.len() > 16 { _ = d.ores.remove(0) }
+    } else {
+        d.rock += 1
+    }
+    d.cells.push(pack(at))
+    if d.cells.len() > 64 { _ = d.cells.remove(0) }
+    // Older digging counts for less.
+    if d.rock >= 2000 {
+        d.rock = d.rock / 2
+        d.veins = d.veins / 2
+    }
+    if ore {
+        let cfg = try Config.get(ctx)
+        if d.veins >= i64(cfg.ore_veins) and d.rock < d.veins * i64(cfg.ore_rock) {
+            if not (try Bypass.check(ctx, player)) { _ = try flag(ctx, player, Check.Ore, "dug to {d.veins} veins through {d.rock} blocks of rock") }
+            d.rock = 0
+            d.veins = 0
+        }
+    }
+    try d.put(ctx, player)
+}
+
+// --- commands ------------------------------------------------------------------------------------
+
+pub struct Action {
+    word: String
+}
+
+impl Argument for Action {
+    const READS = "word"
+
+    fn parse_arg(raw: String) -> Action ! String {
+        if raw != "player" and raw != "reset" and raw != "alerts" { fail "use player, reset or alerts" }
+        return Action { word: raw.copy() }
+    }
+
+    fn suggest_arg(partial: String) -> List<String> {
+        return ["player", "reset", "alerts"].filter(|w| w.starts_with(partial)).map(|w| String(w))
+    }
+}
+
+// The levels a player has now, once what has faded is taken off.
+fn levels(score: Score, tick: i64) -> List<i32> {
+    var out = List<i32>()
+    for i in 0..score.levels.len() { out.push(i32.saturate((score.levels[i] - f64.nearest(tick - score.ticks[i]) / FADE).max(0.0).ceil())) }
+    return out
+}
+
+fn listed(values: List<i64>) -> String {
+    let names = NAMES.split(" ")
+    var out = List<String>()
+    for i in 0..values.len() {
+        if values[i] > 0 { out.push("{names[i]} {values[i]}") }
+    }
+    return if out.is_empty() { String("nothing") } else { out.join(", ") }
+}
+
+@command("touchstone", requires: "touchstone.admin")
+pub fn run(ctx: GlobalCtx, src: Source, action: Action?, name: String?) -> Text ! Text {
+    let tick = try ctx.server_tick()
+    let word = if let a = action { a.word.copy() } else { String() }
+    if word == "alerts" {
+        let me = src.player() else fail Text.plain("Only players get alerts in chat. The console logs them all.")
+        let quiet = not (try Quiet.of(ctx, me)).on
+        try (Quiet { on: quiet }).put(ctx, me)
+        return Text.plain(if quiet { "You won't see alerts until you rejoin." } else { "You'll see alerts." })
+    }
+    if word == "" {
+        var out = List<String>()
+        for info in try ctx.server_players() {
+            let who = Player { raw: info.player }
+            let now = listed(levels(try Score.of(ctx, who), tick).map(|v| i64(v)))
+            if now != "nothing" { out.push("{try ctx.player_name(who)}: {now}") }
+        }
+        return Text.plain(if out.is_empty() { String("Nobody online has a level.") } else { out.join("\n") })
+    }
+    let asked = name else fail Text.plain("Name a player.")
+    let ok(who) = ctx.player_by_name(asked) else fail Text.plain("{asked} hasn't played here.")
+    if not (try ctx.player_online(who)) { fail Text.plain("{asked} isn't online.") }
+    if word == "reset" {
+        try (Score {}).put(ctx, who)
+        try (History {}).put(ctx, who)
+        try (Diggings {}).put(ctx, who)
+        return Text.plain("Cleared {asked}.")
+    }
+    let history = try History.of(ctx, who)
+    let d = try Diggings.of(ctx, who)
+    let now = listed(levels(try Score.of(ctx, who), tick).map(|v| i64(v)))
+    return Text.plain("{asked}\nLevels now: {now}\nEver: {listed(history.counts)}\nKicks: {history.kicks}\nDug to {d.veins} veins through {d.rock} blocks of rock lately")
+}
