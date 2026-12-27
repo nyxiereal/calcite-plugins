@@ -1,0 +1,101 @@
+# Discord Bridge. `/discord reload` reads this file again.
+
+# The bot's token, from the Bot page of your application in Discord's developer portal.
+# Leave it empty to keep the token in a file named token.txt beside this one instead.
+# Anyone who has the token controls the bot, so share neither file.
+token = ""
+
+# Each channel the bridge links is a [[channels]] table like this one. To get a channel's ID, turn
+# on Developer Mode in Discord's advanced settings, then right-click the channel. A thread's ID
+# works too.
+#
+#   [[channels]]
+#   id = "123456789012345678"
+#   # Show the channel's messages in the game.
+#   from_discord = true
+#   # Send players' chat to the channel.
+#   chat = true
+#   # Send joins, deaths and the rest of [events] to the channel.
+#   events = true
+#   # A webhook to send through. When empty, the bot finds the one it made, or makes one if it has
+#   # the Manage Webhooks permission. With a webhook and no token, the bridge only sends.
+#   webhook_url = ""
+
+# How chat from the game looks in Discord.
+[to_discord]
+# The name a player's messages have. {name} is the player's name.
+username = "{name}"
+# The picture beside a player's messages, which Discord loads from this address. {skin} is the best
+# of the three the server knows: the texture of the player's skin, a Mojang account's UUID, or the
+# name. {texture}, {uuid} and {name} are each of those alone. When empty, players have the webhook's
+# own picture.
+avatar_url = "https://mc-heads.net/avatar/{skin}/128"
+# The name and picture of the server's own messages, such as a player joining.
+server_name = "Minecraft"
+server_avatar_url = ""
+# Let players use Discord's Markdown, such as **bold**. When false it's shown as they typed it.
+markdown = false
+# Send chat that another plugin hid from some players, as a staff chat or a mute may.
+partial_chat = false
+# What players can ping from the game. When all are false, nobody is ever notified.
+ping_everyone = false
+ping_roles = false
+ping_users = false
+
+# How messages from Discord look in the game.
+[to_minecraft]
+# {name} is the sender's display name, {username} their account's name, {role} their highest role,
+# {channel} the channel's name and {message} the message. Colours are written as <gray> or
+# <#5865f2>, and styles as <bold> and <italic>.
+format = "<#5865f2>Discord</#5865f2> <gray>|</gray> {name}<gray>:</gray> {message}"
+# Give {name} the colour of the sender's highest role that has one.
+role_colors = true
+# Show a message again when its sender edits it.
+edits = true
+edit_format = "<#5865f2>Discord</#5865f2> <gray>|</gray> {name} <gray>edited:</gray> {message}"
+# Show messages from other bots and webhooks. The bridge never repeats its own.
+bots = false
+# Longer messages are cut, and end in a link to the whole message.
+max_length = 500
+max_lines = 6
+# How many messages a second reach the game. The rest wait, and past 100 the oldest are dropped.
+max_per_second = 10
+
+# What the server tells Discord besides chat. An empty message turns its event off.
+# {player} is the player. The death and advancement messages are the game's own, in English.
+[events]
+join = "{player} joined the game"
+leave = "{player} left the game"
+death = "{death}"
+# {title} is the advancement's name, and {advancement} the game's whole message.
+advancement = "{advancement}"
+start = "The server has started"
+stop = "The server has stopped"
+# Send these as coloured cards with the player's face, or as plain text.
+cards = true
+
+[bot]
+# The bot's status line. {online} is how many players are on and {max} how many fit. Empty for none.
+presence = "{online}/{max} players"
+# The topic of each channel that has `events`. The bot needs the Manage Channels permission.
+# Discord allows few changes, so it's updated every 10 minutes at most. Empty leaves it alone.
+topic = ""
+# The topic while the server is off.
+topic_offline = ""
+# The slash command that lists who is online. Empty for none.
+players_command = "players"
+# Show the command's answer to everyone, or only to who asked.
+players_public = false
+
+# A slash command, /console, that runs commands on the server. Keep it off unless you need it.
+[console]
+enabled = false
+# The IDs of the roles that may use it. Nobody can while this is empty.
+roles = []
+# The commands they may run, by their first words, such as "whitelist add". "*" allows every
+# command, which hands the server to everyone who has the role.
+commands = ["list", "say"]
+
+[advanced]
+# Where Discord's API is. Change it only for a proxy or a test. The bot's token is sent there.
+api_url = "https://discord.com/api/v10"

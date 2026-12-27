@@ -1,0 +1,26 @@
+[package]
+name = "discord_bridge"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Relays chat between a Calcite Minecraft server and Discord"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+time = { version = "0.3", features = ["formatting", "macros"] }
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
+twilight-mention = "0.18"
+twilight-model = "0.18"
+twilight-validate = "0.18"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
