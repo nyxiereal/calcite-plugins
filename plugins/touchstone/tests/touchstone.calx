@@ -7,7 +7,7 @@ import plugin.capabilities.{Budgets}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.wasm.{WasmConfig}
 import protocol.chat.{ServerboundChatCommand}
-import protocol.play.{ClientboundSystemChat, ClientboundTeleportEntity, ServerboundAttack, ServerboundClientCommand, ServerboundClientTickEnd, ServerboundMovePlayerPosRot, ServerboundMoveVehicle, ServerboundPlayerAction}
+import protocol.play.{ClientboundLightUpdate, ClientboundSystemChat, ClientboundTeleportEntity, LightData, ServerboundAttack, ServerboundClientCommand, ServerboundClientTickEnd, ServerboundMovePlayerPosRot, ServerboundMoveVehicle, ServerboundPlayerAction}
 import protocol.ids.{packet_names}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader}
@@ -725,6 +725,31 @@ fn send_to_cell(rig: mut Rig, c: usize) {
     wait_for_cell(mut rig, c)
 }
 
+fn cell_light(rig: Rig, c: usize) -> LightData? {
+    var last: LightData? = none
+    for bytes in rig.clients[c].light_packets! {
+        var reader = Reader.new(bytes.copy())
+        let update = ClientboundLightUpdate.read(mut reader)!
+        if update.x != 0 or update.z != 0 { continue }
+        let light = update.light
+        assert(reader.left() == 0 and light.sky_mask.is_empty() and light.empty_sky_mask.is_empty())
+        assert(light.block_mask == [0, 0, 128, 1] and light.block.len() == 2, "wrong cell sections")
+        assert(light.block[0].data.len() == 2048 and light.block[1].data.len() == 2048)
+        last = some(light)
+    }
+    return last
+}
+
+fn check_glow(rig: Rig, c: usize, level: i32, y: i32 = 290) {
+    let light = cell_light(rig, c) else panic("no cell light sent to {rig.clients[c].name}")
+    let layer = usize.wrap((y >> 4) - 18)
+    for distance in 0..4 {
+        let index = (y & 15) * 256 + 8 * 16 + 10 + distance
+        let actual = (i32(light.block[layer].data[usize.wrap(index / 2)]) >> (4 * (index & 1))) & 15
+        assert(actual == (level - distance).max(0), "light at {10 + distance} {y} 8 for {rig.clients[c].name}: {actual}")
+    }
+}
+
 fn shadow(wasm: bool) {
     if let saved = variable("SHADOW_RESTART") ?? variable("SHADOW_DISABLED") {
         var rig = start(wasm, String(), prison: some(saved), fresh: false)
@@ -734,8 +759,11 @@ fn shadow(wasm: bool) {
             assert(not answer(mut rig, "touchstone player Alex").contains("Shadow Realm"), "held after disabling")
             assert(rig.clients[prisoner].at.1 == -60.0, "left over the void after disabling: {rig.clients[prisoner].at}")
         } else {
+            rig.clients[prisoner].light_packets = some([])
             wait_for_cell(mut rig, prisoner)
-            let block = answer(mut rig, "execute in touchstone:shadow_realm if block 10 290 8 stone")
+            rig.tick_n(8)
+            check_glow(rig, prisoner, 3)
+            let block = answer(mut rig, "execute in touchstone:shadow_realm if block 10 290 8 glowstone")
             assert(block.contains("passed"), "lost a block across restart: {block}")
         }
         faults(mut rig)
@@ -787,6 +815,24 @@ fn shadow(wasm: bool) {
     let target = rig.clients[other].id
     hit(mut rig, c, target)
     assert(answer(mut rig, "data get entity Alex Health") == before, "PvP in the Shadow Realm")
+    for viewer in [c, other, boss] { rig.clients[viewer].light_packets = some([]) }
+    rig.console("item replace entity Alex weapon.mainhand with glowstone")
+    rig.send(other, packet_on(BlockPos { x: 10, y: 289, z: 8 }))
+    rig.tick_n(6)
+    faults(mut rig)
+    assert(rig.server.light_at_for_test(3, BlockPos { x: 10, y: 290, z: 8 }) == (0, 15))
+    check_glow(rig, c, 3)
+    check_glow(rig, other, 3)
+    assert(cell_light(rig, boss) == none, "dimmed the Overworld")
+    rig.console("execute in touchstone:shadow_realm run setblock 10 290 8 air")
+    rig.console("execute in touchstone:shadow_realm run setblock 10 304 8 sea_lantern")
+    rig.tick_n(7)
+    check_glow(rig, other, 0)
+    check_glow(rig, other, 3, 304)
+    rig.console("execute in touchstone:shadow_realm run setblock 10 290 8 torch")
+    rig.tick_n(7)
+    check_glow(rig, c, 2)
+    rig.console("execute in touchstone:shadow_realm run setblock 10 290 8 air")
     rig.clients[c].listening = true
     rig.clients[boss].listening = true
     rig.tick_n(620)
@@ -817,10 +863,16 @@ fn shadow(wasm: bool) {
     assert(not answer(mut rig, "touchstone player Steve").contains("Shadow Realm"))
     assert(not answer(mut rig, "data get entity Steve active_effects").contains("minecraft:darkness"))
     assert(answer(mut rig, "touchstone player Alex").contains("Shadow Realm"))
-    rig.console("item replace entity Alex weapon.mainhand with stone")
+    rig.clients[back].light_packets = some([])
+    rig.clients[other].light_packets = some([])
+    rig.console("item replace entity Alex weapon.mainhand with glowstone")
     rig.send(other, packet_on(BlockPos { x: 10, y: 289, z: 8 }))
     rig.tick_n(4)
-    assert(answer(mut rig, "execute in touchstone:shadow_realm if block 10 290 8 stone").contains("passed"))
+    assert(answer(mut rig, "execute in touchstone:shadow_realm if block 10 290 8 glowstone").contains("passed"))
+    rig.tick_n(3)
+    check_glow(rig, other, 3)
+    assert(cell_light(rig, back) == none, "dimmed the Overworld after release")
+    faults(mut rig)
     stopped(mut rig)
     if let d = mut rig.server.driver.value { d.host.shutdown() }
     // A native plugin can bind only once per process.

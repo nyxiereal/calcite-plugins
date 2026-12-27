@@ -2,7 +2,8 @@ id = "touchstone"
 name = "Touchstone"
 version = "0.1.1"
 api_version = "1.20"
-capabilities = ["events", "commands", "persistence", "messaging", "console", "mine_as_player", "world_write", "dynamic_worlds"]
+protocol = [779]
+capabilities = ["events", "commands", "persistence", "messaging", "console", "mine_as_player", "world_write", "dynamic_worlds", "raw_packets"]
 
 [directory]
 summary = "Anti-cheat for survival servers: flight, speed, reach, aim and x-ray"

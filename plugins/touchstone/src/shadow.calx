@@ -1,13 +1,16 @@
 /// The Shadow Realm has one shared cell and a saved return point for each prisoner.
 module shadow
 
-import calcite.{AbiError, BlockPos, GlobalCtx, HEIGHTMAP_MOTION_BLOCKING, LOG_LEVEL_WARN, Location, Player, REGISTRY_MOB_EFFECT, RegionCtx, SOUND_CATEGORY_AMBIENT, STATUS_DENIED, STATUS_STALE_HANDLE, Vec3, WORLD_OPEN_STATE_FAILED, WORLD_OPEN_STATE_PENDING, World}
-import calcite.attrs.{Owner, Priority, message, on, save, session}
-import calcite.kit.{Delivery, Event, Place, To, to_bytes}
+import calcite.{AbiError, BlockBox, BlockPos, CAP_RAW_PACKETS, FEATURE_RAW_PACKETS, GlobalCtx, HEIGHTMAP_MOTION_BLOCKING, LOG_LEVEL_WARN, Location, PROTOCOL_STATE_PLAY, Player, REGISTRY_MOB_EFFECT, RegionCtx, SOUND_CATEGORY_AMBIENT, STATUS_DENIED, STATUS_STALE_HANDLE, Vec3, WORLD_OPEN_STATE_FAILED, WORLD_OPEN_STATE_PENDING, World}
+import calcite.attrs.{Owner, Priority, message, on, save, session, task}
+import calcite.kit.{Delivery, Event, Place, TaskOn, To, to_bytes}
 import calcite.world_tools.{ACT_ARRIVE, ACT_BREAK, ACT_BUILD, ACT_ENTER, ACT_LEAVE, ACT_WARP, CAUSE_FALLING, CAUSE_PISTON, EDIT_DONE, EDIT_STOPPED, Edit, Guard, all_explosions, all_fluids, end_edit, mask_of, read_edit, set_guards}
-import std.nbt.{Tag}
+import std.bytes.{put_u32_le}
+import std.nbt.{Tag, decode_named}
+import std.zlib.{crc32}
 
 const NAME: str = "touchstone:shadow_realm"
+const LIGHT_UPDATE: u32 = 50 // Clientbound light_update in protocol 779.
 const FLOOR: i32 = 289
 const ROOF: i32 = FLOOR + 16
 const LANDING: Vec3 = Vec3 { x: 8.5, y: f64(FLOOR + 1), z: 8.5 }
@@ -18,6 +21,7 @@ pub struct Realm {
     pub edit: i64 = 0
     pub ready: bool = false
     pub failed: bool = false
+    pub dim: bool = false
     pub next_sound: i64 = 0
 }
 
@@ -111,6 +115,8 @@ fn prepare(ctx: GlobalCtx, realm: mut Realm) ! AbiError {
         return
     }
     try (Cell { built: true }).put(ctx, world)
+    realm.dim = (try ctx.has_feature(FEATURE_RAW_PACKETS)) and (try ctx.has_capability(CAP_RAW_PACKETS))
+    if not realm.dim { try ctx.log(LOG_LEVEL_WARN, "The Shadow Realm needs raw_packets to dim light sources.") }
     realm.ready = true
 }
 
@@ -197,8 +203,10 @@ fn visit(ctx: RegionCtx, m: Visit) ! AbiError {
     let here = Vec3 { x: at.x, y: at.y, z: at.z }
     if at.world != realm.world or not inside(here) {
         try move(ctx, player, Location { world: realm.world, x: LANDING.x, y: LANDING.y, z: LANDING.z })
+        if realm.dim { _ = try Relight.after(ctx, TaskOn.Player(player), 2, 0, [1]) }
         return
     }
+    if realm.dim { try relight(ctx, []) }
     let dark = try ctx.id_resolve(REGISTRY_MOB_EFFECT, "minecraft:darkness")
     try ctx.entity_add_effect(try ctx.player_entity(player), dark, 60, 0, 0)
     if m.sound { try ctx.player_sound(player, "minecraft:ambient.cave", SOUND_CATEGORY_AMBIENT, here, 1.0f32, 1.0f32) }
@@ -243,4 +251,89 @@ pub fn respawn(ctx: RegionCtx, e: Event) ! AbiError {
     var edit = e.copy()
     try edit.set(ctx, "world", realm.world)
     try edit.set(ctx, "at", LANDING)
+    if realm.dim { _ = try Relight.after(ctx, TaskOn.Player(player), 2, 0, [1]) }
+}
+
+@session(per: Owner.Chunk)
+pub struct Lighting {
+    pub next: i64 = 0
+    pub blocks: u32 = 0
+    pub refresh: i64 = 0
+}
+
+// Clients relight nearby blocks themselves, so the cell needs a fresh light map after edits.
+@task
+pub fn relight(ctx: RegionCtx, captures: List<u8>) ! AbiError {
+    let realm = try Realm.of(ctx)
+    if not realm.dim { return }
+    let world = World { raw: realm.world }
+    let ok(chunk) = ctx.chunk_at(world, 0, 0) else return
+    let tick = try ctx.server_tick()
+    var lighting = try Lighting.of(ctx, chunk)
+    let entering = not captures.is_empty()
+    if lighting.next > tick and not entering { return }
+    let cell = BlockBox { min_y: FLOOR, max_x: 15, max_y: ROOF - 1, max_z: 15 }
+    let blocks = crc32(try ctx.blocks_read(world, cell))
+    if entering or blocks != lighting.blocks or tick >= lighting.refresh {
+        var players = List<Player>()
+        for info in try ctx.server_players() {
+            if info.world != realm.world { continue }
+            let player = Player { raw: info.player }
+            if (try Sentence.of(ctx, player)).active() { players.push(player) }
+        }
+        if players.is_empty() { return }
+        let buffer = try ctx.chunk_nbt_read(chunk)
+        let bytes = try ctx.scratch_read(buffer, 0, 0xffffffff)
+        try ctx.scratch_free(buffer)
+        if let packet = dim_light(bytes) {
+            for player in players {
+                let ok(connection) = ctx.player_connection(player) else continue
+                try ctx.packet_send(connection, PROTOCOL_STATE_PLAY, LIGHT_UPDATE, packet)
+            }
+            // The light engine can be a tick behind a block change.
+            lighting.refresh = tick + (if blocks != lighting.blocks or entering { 2 } else { 20 })
+            lighting.blocks = blocks
+        }
+    }
+    if lighting.next <= tick {
+        _ = try Relight.after(ctx, TaskOn.Chunk(chunk), 2, 0, [])
+        lighting.next = tick + 2
+    }
+    try lighting.put(ctx, chunk)
+}
+
+// Block light has one four-bit level per block. Leave sky light and the server's simulation alone.
+fn dim_light(bytes: List<u8>) -> List<u8>? {
+    var at: usize = 0
+    let ok((_, Tag.Compound(root))) = decode_named(bytes, mut at) else return none
+    let Tag.List(sections) = root.find("sections") else return none
+    let Tag.Int(base) = root.find("yPos") else return none
+    let Tag.Byte(1) = root.find("isLightOn") else return none
+    // Light masks start one section below the world's lowest section.
+    let first = FLOOR >> 4
+    let bit = first - base + 1
+    if bit < 0 or bit > 30 { return none }
+    var packet: List<u8> = [0, 0, 0, 4] // Chunk (0, 0), no sky mask, four bytes of block mask.
+    put_u32_le(mut packet, 3u32 << u32.wrap(bit))
+    packet.extend([0, 0, 0, 2]) // No empty masks or sky layers, two block layers.
+    for y in first..first + 2 {
+        packet.extend([128, 16]) // VarInt for 2048 bytes.
+        let start = packet.len()
+        for section in sections {
+            let Tag.Compound(fields) = section else continue
+            let Tag.Byte(height) = fields.find("Y") else continue
+            if i32(height) != y { continue }
+            let Tag.ByteArray(light) = fields.find("BlockLight") else break
+            if light.len() != 2048 { return none }
+            // A torch falls to level 2 and glowstone to 3, with the usual falloff.
+            for b in light {
+                let lo = i32(b) & 15
+                let hi = (i32(b) >> 4) & 15
+                packet.push(u8.wrap((lo.max(12) - 12) | ((hi.max(12) - 12) << 4)))
+            }
+            break
+        }
+        if packet.len() == start { for _ in 0..2048 { packet.push(0) } }
+    }
+    return some(packet)
 }

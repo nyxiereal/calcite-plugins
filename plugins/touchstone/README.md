@@ -33,7 +33,7 @@ This check runs on the vehicle even when the driver uses Bedrock. Neither rider 
 
 ## Install
 
-You need Calcite 1.0.0 or later.
+You need Calcite 1.0.0 or later with Minecraft protocol 779.
 
 1. Run `/plugin install touchstone` in the console, once the [store](https://calcitemc.com/plugins/touchstone) lists it. Or download the newest `touchstone` bundle from the [releases](https://github.com/nyxiereal/calcite-plugins/releases) and put it in `plugins/`, still packed. Then restart.
 2. If `require-trusted-plugins=true` is set in `calcite.properties`, add `touchstone` to `trusted-plugins` and grant this in `plugins/capabilities.toml`:
@@ -68,6 +68,10 @@ Turn `timer` off while you use `/tick rate`, which changes how often clients mov
 ### Shadow Realm
 
 Set `shadow_realm = true` to open `touchstone:shadow_realm`. Players who reach `kick_level` share a 16 by 16 block cell. The bedrock shell keeps out daylight. Prisoners have Darkness and hear a cave sound every 10 to 30 seconds. PvP is off in this dimension. Players can mine the blackstone floor and build anywhere inside except on the landing spot.
+
+Prisoners see torches at light level 2 and glowstone at level 3. Light fades by one level per block. Sources at level 12 or below cast no light. A newly placed light can flash at full brightness for a few ticks. Crop growth and other server mechanics still use normal light levels.
+
+Touchstone needs `raw_packets` to send these light updates. If the server denies that capability, Touchstone logs a warning and leaves block light unchanged.
 
 Prisoners return to the cell after death, logout or a server restart. Use `/touchstone reset <name>` while the player is online to return them to their previous location. The `ore` and `boat` checks never send anyone there. Turning off `shadow_realm` or `refuse`, or turning on `player_alerts_only`, ends confinement.
 

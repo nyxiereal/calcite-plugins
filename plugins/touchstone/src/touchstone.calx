@@ -15,7 +15,7 @@ import calcite.attrs.{Access, Owner, Priority, command, config, event, every, me
 import calcite.kit.{Argument, Delivery, Event, Nbt, Source, TaskOn, Text, To, compound, field, from_bytes, now_millis, str_required, tell, to_bytes}
 import gear.{Block, Limits, block_of, limits_of, prized, rock, wet}
 import motion.{AIR_DRAG, Body, PLAIN, REST, SLACK, ahead_after, side_limit, slip_of, up_limit}
-import shadow.{Cell, Gate, Portal, Realm, Respawn, Sentence, Visit, imprison, rejoin, watch}
+import shadow.{Cell, Gate, Lighting, Portal, Realm, Relight, Respawn, Sentence, Visit, imprison, rejoin, watch}
 import sight.{Hull, Vec, looks_at, reach_to, size_of}
 import std.bytes.{u32_le}
 
@@ -46,6 +46,8 @@ pub struct Touchstone {
     placed: Placed
     mined: Mined
     broken: Broken
+    lighting: Lighting
+    relight: Relight
     realm: Realm
     cell: Cell
     sentence: Sentence
