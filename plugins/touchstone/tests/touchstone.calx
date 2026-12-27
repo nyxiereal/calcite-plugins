@@ -7,8 +7,9 @@ import plugin.capabilities.{Budgets}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.wasm.{WasmConfig}
 import protocol.chat.{ServerboundChatCommand}
-import protocol.play.{ClientboundSystemChat, ServerboundAttack, ServerboundClientTickEnd, ServerboundMovePlayerPosRot, ServerboundPlayerAction}
-import protocol.state.{State}
+import protocol.play.{ClientboundSystemChat, ServerboundAttack, ServerboundClientTickEnd, ServerboundMovePlayerPosRot, ServerboundMoveVehicle, ServerboundPlayerAction}
+import protocol.ids.{packet_names}
+import protocol.state.{Bound, State}
 import protocol.wire.{Reader}
 import server.link.{Link}
 import std.env.{variable}
@@ -532,6 +533,55 @@ fn mines(rig: mut Rig, boss: usize, c: usize) {
     rig.console("effect clear Steve")
 }
 
+// A single legitimate jump, two real charges, and one charge with stale upward velocity.
+fn boats(rig: mut Rig, c: usize) {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    for (charges, speed, water, stop) in [(1, 1.22, false, false), (2, 2.0, false, false), (1, 2.6, false, true), (1, 2.6, true, true)] {
+        _ = put(mut rig, c, 8.5, -60.0, 8.5)
+        if water { rig.console("setblock 8 -60 8 water") }
+        var y = if water { -59.6 } else { -60.0 }
+        rig.console("summon oak_boat 8.5 {y} 8.5")
+        rig.console("ride Steve mount @e[type=oak_boat,limit=1,sort=nearest]")
+        rig.tick_n(3)
+        rig.accept_pending(c)
+        rig.clients[c].play_bytes = some([])
+        for _ in 0..charges {
+            rig.console("summon wind_charge 9.5 -59.5 8.5 \{Motion:[0.0d,-1.0d,0.0d]\}")
+            rig.tick_n(2)
+        }
+        var vy = speed
+        for _ in 0..30 {
+            vy -= 0.04
+            y += vy
+            rig.send(c, packet(ServerboundMoveVehicle { x: 8.5, y: y, z: 8.5, y_rot: 0.0f32, x_rot: 0.0f32, on_ground: false }, State.Play))
+            rig.send(c, packet(ServerboundClientTickEnd {}, State.Play))
+            advance(mut rig, 1)
+        }
+        faults(mut rig)
+        var boat = -1
+        var pushes = 0
+        var stopped_boat = false
+        for (id, payload) in rig.clients[c].play_bytes.take()! {
+            let name = names[usize.wrap(id)].copy()
+            if name != "add_entity_motion" and name != "set_entity_motion" { continue }
+            var r = Reader.new(payload.copy())
+            let entity = r.varint()!
+            if name == "add_entity_motion" {
+                boat = entity
+                pushes += 1
+            } else if boat == entity and r.rest() == [0u8] {
+                stopped_boat = true
+            }
+        }
+        assert(pushes == charges and stopped_boat == stop, "{charges} charges, {speed} launch: {pushes} pushes, stopped {stopped_boat}")
+        rig.console("ride Steve dismount")
+        rig.console("kill @e[type=oak_boat]")
+        if water { rig.console("setblock 8 -60 8 air") }
+        rig.tick_n(2)
+        rig.accept_pending(c)
+    }
+}
+
 /// What a move costs the server with the plugin and without it.
 fn bench(wasm: bool) {
     var cost = [0.0, 0.0]
@@ -620,6 +670,7 @@ pub fn main() {
         println("ok")
         return
     }
+    boats(mut rig, c)
     fair(mut rig, boss, c)
     cheats(mut rig, boss, c)
     let target = rig.join("Target")

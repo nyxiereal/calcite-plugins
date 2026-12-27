@@ -20,11 +20,16 @@ Calcite already refuses what vanilla refuses: moves of more than ten blocks, wal
 | `aim` | Hits on something the player isn't looking at | Hit refused |
 | `build` | Placing blocks without looking at them | Block refused |
 | `dig` | Breaking blocks without looking at them | Break refused |
+| `boat` | A boat or raft rising too high after one wind charge | Log the launch and stop the boat |
 | `ore` | Digging from vein to vein of diamond or ancient debris through little rock | Staff are told |
 
 Potions, enchantments, attributes, ice, water, slime, ladders, knockback, explosions, tridents, spears and fishing rods are allowed for. When something can't be read, the move is allowed.
 
-It doesn't catch everything. A cheat that stays inside vanilla's limits, such as aim assistance or a few percent of extra speed in the air after a hit, gets through. Vehicles and elytra flight aren't checked. For x-ray, also turn on Calcite's own anti-xray, which hides the ore from the client.
+It doesn't catch everything. A cheat that stays inside vanilla's limits, such as aim assistance or a few percent of extra speed in the air after a hit, gets through. Other vehicle movement and elytra flight go unchecked. For x-ray, also turn on Calcite's own anti-xray, which hides the ore from the client.
+
+The boat check follows a boat or raft for 32 ticks after a wind charge launches it over land or water. One charge can lift a stationary boat about 18 blocks. Touchstone checks every four ticks and stops its motion if it has risen more than 21 blocks. Another blast can add a real boost, so it ends the check. With `refuse = false`, Touchstone only logs the coordinates and rise.
+
+This check runs on the vehicle even when the driver uses Bedrock. Neither rider gets a violation or kick. Servers with custom launch mechanics can set `off = ["boat"]`.
 
 ## Install
 
@@ -38,7 +43,7 @@ You need Calcite 1.0.0 or later.
    grant = ["mine_as_player"]
    ```
 
-Touchstone never mines for a player. Calcite asks for `mine_as_player` to hear which breaks came from another plugin, such as one that fells whole trees. `console` runs the kick command.
+Touchstone never mines for a player. Calcite asks for `mine_as_player` to hear which breaks came from another plugin, such as one that fells whole trees. `console` runs the kick command. `world_write` lets Touchstone stop a boat.
 
 ## Settings
 
@@ -50,7 +55,7 @@ The settings are in `plugins/touchstone/config.toml`.
 | `refuse` | `true` | With `false`, staff are told and nothing is refused or kicked |
 | `kick_level` | `40` | The level at which the kick command runs, or `0` for never |
 | `kick_command` | `kick {player} Unfair advantage` | `{player}` is the name and `{uuid}` the UUID |
-| `skip_bedrock` | `true` | Leaves Floodgate players out of every check but `ore` |
+| `skip_bedrock` | `true` | Skips player checks for Floodgate players except `ore`. The boat check still runs. |
 | `ore_veins` | `6` | Veins dug to before the `ore` check speaks up |
 | `ore_rock` | `25` | Blocks of rock for each vein below which it does |
 
