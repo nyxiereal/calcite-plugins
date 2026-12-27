@@ -1,4 +1,4 @@
-<img src="icon.png" alt="" width="96" height="96">
+<img src="art/banner.png" alt="Touchstone" width="640">
 
 # Touchstone
 
@@ -30,7 +30,7 @@ It doesn't catch everything. A cheat that stays inside vanilla's limits, such as
 
 You need Calcite 1.0.0 or later.
 
-1. Download `touchstone.calcite` from the [releases](https://github.com/nyxiereal/touchstone/releases), put it in `plugins/` and restart.
+1. Run `/plugin install touchstone` in the console, once the [store](https://calcitemc.com/plugins/touchstone) lists it. Or download the newest `touchstone` bundle from the [releases](https://github.com/nyxiereal/calcite-plugins/releases) and put it in `plugins/`, still packed. Then restart.
 2. If `require-trusted-plugins=true` is set in `calcite.properties`, add `touchstone` to `trusted-plugins` and grant this in `plugins/capabilities.toml`:
 
    ```toml
@@ -85,10 +85,10 @@ A move takes the server 21.1 µs with Touchstone and 20.2 µs without it. That i
 
 ## Build
 
-You need a checkout of Calcite beside this folder, or `CALCITE=<path>`. `SERVER` is a built server, which packs the bundle.
+Run `make setup` in the repository's root folder once. It downloads the Calcite and Calx that [versions.env](../../versions.env) names.
 
 ```sh
-make         # build/touchstone.calcite
+make         # build/touchstone-<version>.calcite
 make test    # unit tests, then fair players and cheats against a real server
 make bench LABFLAGS=--release
 ```

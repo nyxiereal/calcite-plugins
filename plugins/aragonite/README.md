@@ -1,4 +1,4 @@
-<img src="icon.png" alt="" width="96" height="96">
+<img src="art/banner.png" alt="Aragonite" width="640">
 
 # Aragonite
 
@@ -32,7 +32,7 @@ One client that joins with a view distance of 32 has all its chunks in 3.6 s, an
 
 You need a Calcite with plugin ABI 1.27, on Linux (x86-64 or arm64) or Windows (x86-64).
 
-1. Put `aragonite.calcite` in `plugins/`.
+1. Download the newest `aragonite` bundle from the [releases](https://github.com/nyxiereal/calcite-plugins/releases) and put it in `plugins/`.
 2. Trust the plugin in `calcite.properties`, as it's native code:
 
    ```properties
@@ -71,12 +71,13 @@ While Aragonite keeps the world, vanilla and tools that read region files can't 
 
 ## Build
 
-You need clang, `aarch64-linux-gnu-gcc`, `x86_64-w64-mingw32-gcc`, zstd and a checkout of Calcite.
+Run `make setup` in the repository's root folder once. It downloads the Calcite and Calx that [versions.env](../../versions.env) names.
+You also need clang and zstd, and `aarch64-linux-gnu-gcc` and `x86_64-w64-mingw32-gcc` for `make all`.
 
 ```sh
-make SDK=<calcite>/plugins/sdk                                   # this machine's library
-make pack SDK=<calcite>/plugins/sdk CALCITE=<calcite>/build/calcite   # build/aragonite.calcite, for every platform
-make test SDK=<calcite>/plugins/sdk
+make            # packs it for this machine
+make all        # packs it for every platform
+make -j8 test
 ```
 
 The tests cut the power, kill the server and fail calls at random points, flip bits in stored files, and compare what the codec writes on this machine with a fixed hash.

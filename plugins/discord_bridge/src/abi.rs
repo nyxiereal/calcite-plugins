@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
-use crate::nbt::Tag;
+use calcite_nbt::Tag;
 
 pub const EVENT_PLAYER_JOIN: u64 = 3;
 pub const EVENT_PLAYER_QUIT: u64 = 4;

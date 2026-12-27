@@ -1,0 +1,6 @@
+/.toolchain/
+/target/
+build/
+__pycache__/
+/plugins/touchstone/src/*.h
+/plugins/ridgeline/logs/

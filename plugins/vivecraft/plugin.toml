@@ -1,5 +1,23 @@
 id = "vivecraft"
-name = "Vivecraft"
-version = "0.1.0"
+name = "Doublespar for Vivecraft"
+version = "0.1.1"
 api_version = "1.22"
 capabilities = ["live", "modded_clients", "events", "commands", "persistence", "world_write"]
+
+[directory]
+summary = "Play in VR with Vivecraft: real hands, bows, teleporting and crawling, seen by everyone who has the mod"
+category = "gameplay"
+tags = ["vivecraft", "vr", "virtual-reality", "mod"]
+homepage = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/vivecraft"
+source = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/vivecraft"
+issues = "https://github.com/nyxiereal/calcite-plugins/issues"
+license = "LGPL-3.0-only"
+notes = "New name: Vivecraft for Calcite is now Doublespar. Its ID, settings and data stay the same."
+description_file = "assets/description.md"
+commands = ["/vivecraft"]
+
+[[directory.compatibility]]
+mc_version = "26.4.1"
+protocol = 779
+calcite_version = "1.0.0"
+players = "no_client_install"

@@ -1,5 +1,22 @@
 id = "aragonite"
 name = "Aragonite"
-version = "0.1.0"
+version = "0.1.1"
 api_version = "1.27"
 capabilities = ["providers", "dynamic_worlds"]
+
+[directory]
+summary = "Experimental storage that keeps worlds in about a sixth of the space of region files"
+category = "world"
+tags = ["storage", "worlds", "compression", "zstd", "disk"]
+homepage = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/aragonite"
+source = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/aragonite"
+issues = "https://github.com/nyxiereal/calcite-plugins/issues"
+license = "MIT"
+notes = "The plugin moved to the calcite-plugins repository. Nothing in it changed."
+description_file = "assets/description.md"
+
+[[directory.compatibility]]
+mc_version = "26.4.1"
+protocol = 779
+calcite_version = "1.0.0"
+players = "no_client_install"

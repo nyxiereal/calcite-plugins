@@ -8,11 +8,12 @@ use std::{
     time::Instant,
 };
 
+use calcite_nbt::Tag;
+
 use crate::{
     abi::{self, Ctx, EVERYONE, INFO, OPERATORS, WARN},
     config::{self, Config},
     hub::{Hub, Notice, Place, Tested},
-    nbt::Tag,
     voice::{Voice, lock},
     wire,
 };

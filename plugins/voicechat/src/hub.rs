@@ -13,9 +13,10 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 
+use calcite_nbt::Tag;
+
 use crate::{
     config::Config,
-    nbt::Tag,
     wire::{self, Cipher, GroupKind, Heard, Protocol, Request, Said, State},
 };
 

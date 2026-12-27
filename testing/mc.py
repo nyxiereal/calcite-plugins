@@ -102,13 +102,13 @@ def parts(part):
 
 
 class Bot:
-    def __init__(self, port, name, on_payload=None):
+    def __init__(self, port, name, on_payload=None, on_message=None):
         self.name = name
         self.uuid = None
         self.system, self.bar, self.suggestions = [], [], {}
         self.kicked = None
         self.chats = 0
-        self.on_payload = on_payload
+        self.on_payload, self.on_message = on_payload, on_message
         self.ready = threading.Event()
         self.lock = threading.Lock()
         self.sock = socket.create_connection(("127.0.0.1", port), timeout=10)
@@ -166,6 +166,8 @@ class Bot:
                 elif packet == 125:
                     message = nbt(body)
                     (self.bar if body.read(1) == b"\1" else self.system).append(message)
+                    if self.on_message:
+                        self.on_message(plain(message))
                 elif packet == 25:
                     channel = bytes_of(body).decode()
                     if self.on_payload:
@@ -224,7 +226,7 @@ class Server:
     """A Calcite process in a folder of its own. Leaving the `with` block stops it."""
 
     def __init__(self, folder, port, properties=(), fresh=True):
-        self.binary = Path(os.environ["CALCITE"]).resolve()
+        self.binary = Path(os.environ["SERVER"]).resolve()
         self.folder, self.port, self.lines, self.process = Path(folder), port, [], None
         if fresh:
             shutil.rmtree(self.folder, ignore_errors=True)

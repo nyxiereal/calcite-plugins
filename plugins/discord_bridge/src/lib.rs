@@ -15,7 +15,6 @@ pub mod gateway;
 pub mod incoming;
 pub mod markdown;
 pub mod names;
-pub mod nbt;
 pub mod outbox;
 pub mod rest;
 pub mod template;
@@ -31,7 +30,7 @@ use abi::{
     EVENT_PLAYER_QUIT, EVENT_SERVER_STARTED, EVENT_SERVER_STOPPING, EVENT_TICK_START, WARN,
 };
 use bridge::{Bridge, ON_ADVANCEMENTS, ON_HTTP, ON_SOCKET};
-use nbt::Tag;
+use calcite_nbt::Tag;
 
 /// Major version 1, minor version 20: the oldest the bridge needs.
 const ABI: u32 = 1 << 16 | 20;

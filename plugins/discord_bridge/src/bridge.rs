@@ -19,6 +19,8 @@ use twilight_model::{
     id::{Id, marker::{ApplicationMarker, ChannelMarker, GuildMarker}},
 };
 
+use calcite_nbt::Tag;
+
 use crate::{
     abi::{self, Ctx, INFO, Player, WARN},
     config::{Channel, Config, Webhook},
@@ -26,7 +28,6 @@ use crate::{
     gateway::{Gateway, Pace, State, Step},
     incoming::{self, Guild, Limits, Role},
     names,
-    nbt::Tag,
     outbox::{Format, Line, Outbox, Sender, mentions},
     rest::{Answer, Outcome, Request, Rest},
     template::{fill, fill_text},
@@ -46,7 +47,7 @@ const QUEUES: &str = "queues";
 /// The record of how often new gateway sessions were started, which a crash doesn't clear, and of who the
 /// bot is, so that its webhooks can be found before the next session starts.
 const PACE: &str = "pace";
-const USER_AGENT: &str = concat!("DiscordBot (https://github.com/nyxiereal/calcite-discord, ", env!("CARGO_PKG_VERSION"), ")");
+const USER_AGENT: &str = concat!("DiscordBot (https://github.com/nyxiereal/calcite-plugins, ", env!("CARGO_PKG_VERSION"), ")");
 
 const SECOND: i64 = 1000;
 const MINUTE: i64 = 60 * SECOND;

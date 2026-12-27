@@ -1,4 +1,4 @@
-<img src="icon.png" alt="Ridgeline mountain" width="128">
+<img src="art/banner.png" alt="Ridgeline" width="640">
 
 # Ridgeline
 
@@ -23,13 +23,12 @@ With that setting, Ridgeline extends the first non-air block in each column down
 
 ## Build and install
 
-Use Clang with the wasm32 target, wasm-ld and Make. The default SDK location is `../calcite/plugins/sdk`. To use another checkout, run
+Run `/plugin install ridgeline` in the console, once the [store](https://calcitemc.com/plugins/ridgeline) lists it. Or download the newest `ridgeline` bundle from the [releases](https://github.com/nyxiereal/calcite-plugins/releases) and put it in `plugins/`, still packed. If you ran a loose `ridgeline.wasm` before, remove it and `ridgeline.toml` first and keep the `ridgeline` folder.
 
-```sh
-make SDK=/path/to/calcite/plugins/sdk
-```
+To build it, you need Clang with the wasm32 target, wasm-ld and Make. Run `make setup` in the repository's root folder once. It downloads the Calcite and Calx that [versions.env](../../versions.env) names.
+Then `make` packs `build/ridgeline-<version>.calcite`.
 
-Copy `build/ridgeline.wasm` and `build/ridgeline.toml` into the server's `plugins/` directory. Add this grant to `plugins/capabilities.toml` and restart Calcite with its matching Wasmtime library installed.
+Servers with `require-trusted-plugins=true` need this grant in `plugins/capabilities.toml`:
 
 ```toml
 [plugins.ridgeline]
@@ -128,7 +127,7 @@ Calcite lets plugins hold 16 terrain tickets for 100 ticks by default, which lim
 
 Calcite can generate the area around a player in parallel. For a 256-chunk radius, round the player's block coordinates to multiples of 64 and set the center with `/pregen center X Z`. Run `/pregen shape square`, `/pregen radius 4096` and `/pregen start`. Wait for completion. This covers 262,144 chunks, including the corners of the request area.
 
-Build the cache from a saved copy of that Overworld. The helper needs zlib, libzstd and a native Clang toolchain. Set `REGION` to the copy's `dimensions/minecraft/overworld/region` directory and `SERVER` to the Calcite server directory. Use a fresh destination for each build. For a world kept by the Aragonite storage plugin, set `REGION` to the copy's `dimensions/minecraft/overworld/storage/aragonite`, build with `make build/bake ARAGONITE=<its source folder>` and look for `r.*.arag` below. The native helper compresses each of the eight DH arrays as an independent Zstandard frame. A 256-chunk test area took about 1.4 GiB. Actual size depends on the terrain. Files for Voxy hold the 16 chunk columns of a section and come on top.
+Build the cache from a saved copy of that Overworld. The helper needs zlib, libzstd and a native Clang toolchain. Set `REGION` to the copy's `dimensions/minecraft/overworld/region` directory and `SERVER` to the Calcite server directory. Use a fresh destination for each build. For a world kept by the Aragonite storage plugin, set `REGION` to the copy's `dimensions/minecraft/overworld/storage/aragonite`, and look for `r.*.arag` below. The native helper compresses each of the eight DH arrays as an independent Zstandard frame. A 256-chunk test area took about 1.4 GiB. Actual size depends on the terrain. Files for Voxy hold the 16 chunk columns of a section and come on top.
 
 ```sh
 set -eu

@@ -10,8 +10,8 @@ from mc import Server
 
 ROOT = Path(__file__).resolve().parent.parent
 LAB = Path(os.environ.get("LAB", ROOT / "build" / "lab"))
-WASM = ROOT / "target/wasm32-unknown-unknown/release/discord_bridge.wasm"
-BUNDLE = ROOT / "build/discord_bridge.calcite"
+WASM = Path(os.environ["WASM"])
+BUNDLE = Path(os.environ["BUNDLE"])
 CHANNELS = f'[[channels]]\nid = "{CHANNEL}"\nevents = false\n[[channels]]\nid = "{EVENTS}"\nchat = false\n'
 
 

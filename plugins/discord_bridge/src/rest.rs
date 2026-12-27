@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use crate::nbt::Tag;
+use calcite_nbt::Tag;
 
 /// The most requests that wait besides chat, which waits in its channel's own queue.
 const MAX_WAITING: usize = 200;

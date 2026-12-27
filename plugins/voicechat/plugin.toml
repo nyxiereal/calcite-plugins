@@ -1,17 +1,18 @@
 id = "voicechat"
-name = "Simple Voice Chat"
-version = "0.1.0"
+name = "Phonolite Voice Chat"
+version = "0.1.1"
 api_version = "1.22"
 capabilities = ["live", "modded_clients", "commands", "persistence"]
 
 [directory]
 summary = "Proximity voice chat and groups for players with the Simple Voice Chat mod"
 category = "chat"
-tags = ["voice", "chat", "proximity", "mod"]
-homepage = "https://github.com/nyxiereal/SimpleVoiceChat-Calcite"
-source = "https://github.com/nyxiereal/SimpleVoiceChat-Calcite"
-issues = "https://github.com/nyxiereal/SimpleVoiceChat-Calcite/issues"
+tags = ["voice-chat", "voice", "proximity", "simple-voice-chat"]
+homepage = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/voicechat"
+source = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/voicechat"
+issues = "https://github.com/nyxiereal/calcite-plugins/issues"
 license = "MIT"
+notes = "New name: Simple Voice Chat for Calcite is now Phonolite. Its ID, settings and data stay the same."
 description_file = "assets/description.md"
 commands = ["/voicechat help", "/voicechat test <player>", "/voicechat invite <player>", "/voicechat join <group> [<password>]", "/voicechat leave"]
 

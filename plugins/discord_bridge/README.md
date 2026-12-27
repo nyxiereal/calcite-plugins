@@ -1,4 +1,6 @@
-# Discord Bridge
+<img src="art/banner.png" alt="Causeway Discord Bridge" width="640">
+
+# Causeway Discord Bridge
 
 A Calcite plugin that links chat on a Minecraft server with channels on Discord, through a bot of your own.
 
@@ -13,7 +15,7 @@ This is an early version. Most of its tests run real servers against a stand-in 
 
 ## Install
 
-Download `discord_bridge.calcite` from the [releases](https://github.com/nyxiereal/calcite-discord/releases), then follow these steps.
+Run `/plugin install discord_bridge` in the console, once the [store](https://calcitemc.com/plugins/discord_bridge) lists it. Or download the newest `discord_bridge` bundle from the [releases](https://github.com/nyxiereal/calcite-plugins/releases) and put it in `plugins/`, still packed. Then follow these steps. The plugin was called Discord Bridge before, and its ID is still `discord_bridge`.
 
 ### 1. Make the bot
 
@@ -178,20 +180,20 @@ So Calcite's own HTTP and WebSocket calls carry the traffic, on the server's net
 
 ## Build and test
 
-You need Rust with the `wasm32-unknown-unknown` target, a Calcite binary, and Python 3 with `websockets` for the tests.
+You need [Rust](https://rustup.rs), and Python 3 with `websockets` for the tests. Run `make setup` in the repository's root folder once. It downloads the Calcite and Calx that [versions.env](../../versions.env) names.
 
 ```sh
-make CALCITE=/path/to/calcite         # writes build/discord_bridge.calcite
-make test CALCITE=/path/to/calcite    # unit tests, then real servers with real clients
-make ticks CALCITE=/path/to/calcite   # tick times under a flood of chat
-make soak CALCITE=/path/to/calcite    # 11 minutes with 80 players and a Discord that keeps failing
+make         # packs build/discord_bridge-<version>.calcite
+make test    # unit tests, then real servers with real clients
+make ticks   # tick times under a flood of chat
+make soak    # 11 minutes with 80 players and a Discord that keeps failing
 ```
 
 The tests run against `tests/fake_discord.py`, a stand-in for Discord's gateway and API on localhost. They use a made-up token, ports 25800 to 25999, and never contact Discord.
 
 The same `.calcite` file is for every system Calcite runs on. It was tested on Linux x86-64 only.
 
-After you change dependencies, run `python3 tools/third_party.py` to write `THIRD_PARTY.md` again.
+After you change dependencies, run `python3 tools/third_party.py` in the root folder to write `THIRD_PARTY.md` again.
 
 ## Licence
 

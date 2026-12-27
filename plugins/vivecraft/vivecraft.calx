@@ -10,7 +10,7 @@ import std.nbt.{Tag}
 import wire
 
 const CHANNEL: str = "vivecraft:data"
-const NAME: str = "Vivecraft for Calcite 0.1.0"
+const NAME: str = "Doublespar for Calcite 0.1.1"
 
 // The flags of a `LivePlayer`.
 const DEAD: u32 = 512
@@ -33,7 +33,7 @@ const CRAWL_EYES: f64 = 0.4
 const ARROWS: [str; 2] = ["arrow", "spectral_arrow"]
 const THROWN: [str; 10] = ["trident", "snowball", "egg", "ender_pearl", "splash_potion", "lingering_potion", "experience_bottle", "wind_charge", "firework_rocket", "fishing_bobber"]
 
-@plugin(id: "vivecraft", name: "Vivecraft", version: "0.1.0", api: "1.22")
+@plugin(id: "vivecraft", name: "Doublespar for Vivecraft", version: "0.1.1", api: "1.22")
 pub struct Vivecraft {
     config: Config
     bridge: Bridge

@@ -16,7 +16,7 @@ from svc import ALIVE, AUTHENTICATE, GROUP, MIC, PLACE, PLAYER, Voice, hears
 
 ROOT = Path(__file__).resolve().parent.parent
 LAB = Path(os.environ.get("LAB", ROOT / "build" / "lab"))
-BUNDLE = max((ROOT / "build").glob("voicechat-*.calcite"), key=lambda file: file.stat().st_mtime)
+BUNDLE = Path(os.environ["BUNDLE"])
 PING = uuid.UUID("58bc9ae9-c7a8-45e4-a11c-efbb67199425")
 
 

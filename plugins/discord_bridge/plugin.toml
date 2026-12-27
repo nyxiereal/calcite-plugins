@@ -1,6 +1,6 @@
 id = "discord_bridge"
-name = "Discord Bridge"
-version = "0.1.0"
+name = "Causeway Discord Bridge"
+version = "0.1.1"
 api_version = "1.20"
 capabilities = ["events", "commands", "persistence", "net_http", "sockets", "data_folder", "console"]
 data_folder = "discord_bridge"
@@ -9,10 +9,11 @@ data_folder = "discord_bridge"
 summary = "Relays chat between Minecraft and Discord, with players' names and faces"
 category = "chat"
 tags = ["discord", "chat", "bridge", "webhook"]
-homepage = "https://github.com/nyxiereal/calcite-discord"
-source = "https://github.com/nyxiereal/calcite-discord"
-issues = "https://github.com/nyxiereal/calcite-discord/issues"
+homepage = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/discord_bridge"
+source = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/discord_bridge"
+issues = "https://github.com/nyxiereal/calcite-plugins/issues"
 license = "MIT"
+notes = "New name: Discord Bridge is now Causeway. Its ID, settings and data stay the same."
 description_file = "assets/description.md"
 commands = ["/discord status", "/discord reload"]
 

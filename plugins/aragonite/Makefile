@@ -1,6 +1,5 @@
-# `make` builds the plugin for this machine, `make all` for every platform there's a compiler for,
-# `make pack` makes the .calcite file, and `make test` runs the tests.
-SDK ?= ../calcite/plugins/sdk
+include ../../common.mk
+
 CC = clang
 CFLAGS = -O3 -Wall -Wextra -Werror -Wno-psabi
 # gcc doesn't see that `dict_find` sets its last argument whenever it finds nothing.
@@ -14,9 +13,14 @@ SRC = src/plugin.c src/store.c src/codec.c $(SDK)/native/calcite_v1_native.c
 DEPS = $(SRC) src/codec.h src/store.h src/dictionary.h src/exports.map vendor/zstd.c $(SDK)/include/calcite_v1.h Makefile
 SHARED = -std=gnu11 -shared -fvisibility=hidden -I$(SDK)/include
 
-.PHONY: native all pack tool test clean
-native: build/linux-x64.so
-all: build/linux-x64.so build/linux-arm64.so build/windows-x64.dll
+X64 := build/linux-x64.so
+ARM64 := build/linux-arm64.so
+WINDOWS := build/windows-x64.dll
+ZSTD_LICENCE := vendor/zstd-LICENSE:assets/zstd-LICENSE.txt
+pack: build/linux-$(ARCH).so $(PACKED)
+	$(call pack,$<:native/$(notdir $<) $(ZSTD_LICENCE))
+all: $(X64) $(ARM64) $(WINDOWS) $(PACKED)
+	$(call pack,$(foreach f,$(X64) $(ARM64) $(WINDOWS),$(f):native/$(notdir $(f))) $(ZSTD_LICENCE))
 
 build/linux-x64.so: $(DEPS)
 	@mkdir -p build
@@ -33,41 +37,45 @@ build/windows-x64.dll: $(DEPS)
 	x86_64-w64-mingw32-gcc $(CFLAGS) $(GCC) $(SHARED) $(SRC) build/zstd-win.o -static -lpthread -o $@
 
 # The tool that checks and packs a stopped server's worlds.
+.PHONY: tool
 tool: build/aragonite
 build/aragonite: tools/aragonite.c tools/files.h src/store.c src/codec.c src/store.h src/codec.h src/dictionary.h vendor/zstd.c
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(ZSTD) -c vendor/zstd.c -o build/zstd-tool.o
 	$(CC) $(CFLAGS) -D_GNU_SOURCE tools/aragonite.c src/store.c src/codec.c build/zstd-tool.o -o $@
 
-CALCITE ?= ../calcite/build/calcite
-pack: all
-	mkdir -p build/package/native build/package/assets
-	cp plugin.toml build/package/
-	cp LICENSE build/package/assets/LICENSE.txt
-	cp vendor/zstd-LICENSE build/package/assets/zstd-LICENSE.txt
-	cp icon.png build/package/assets/
-	cp build/linux-x64.so build/linux-arm64.so build/windows-x64.dll build/package/native/
-	$(CALCITE) --pack-plugin build/package
-	mv build/package.calcite build/aragonite.calcite
-
 SAN = -std=gnu11 -O1 -g -Wall -Wextra -Wno-psabi -fsanitize=address,undefined -fno-sanitize-recover=undefined
 SEEDS = 1 2 3 4
 # What the sample's packs hash to on every platform. If it changes, worlds packed before can't be read.
 DIGEST = 11 packs 9ddf12f07d521ee6
-test: $(DEPS) tests/store.c tests/fuzz.c tests/twin.c tests/digest.c tests/sample.bin.zst
-	@mkdir -p build/test
-	zstd -qdf tests/sample.bin.zst -o build/test/sample.bin
-	$(CC) -O2 $(ZSTD) -c vendor/zstd.c -o build/test/zstd.o
-	$(CC) $(SAN) src/store.c src/codec.c tests/store.c build/test/zstd.o -o build/test/store
-	$(CC) $(SAN) src/store.c src/codec.c tests/fuzz.c build/test/zstd.o -o build/test/fuzz
-	$(CC) $(CFLAGS) $(NEWER) -c src/codec.c -o build/test/newer.o
-	$(CC) $(CFLAGS) src/codec.c build/test/newer.o tests/twin.c -o build/test/twin
-	build/test/twin build/test/sample.bin
-	$(CC) $(CFLAGS) src/codec.c tests/digest.c -o build/test/digest
-	test "$$(build/test/digest build/test/sample.bin)" = "$(DIGEST)"
-	@for s in $(SEEDS); do ASAN_OPTIONS=detect_leaks=0 build/test/store 40 $$s & p="$$p $$!"; done; \
-	for s in 0 3 6; do build/test/fuzz build/test/sample.bin $$s 900 & p="$$p $$!"; done; \
-	bad=0; for i in $$p; do wait $$i || bad=1; done; exit $$bad
+T := build/test
+CODEC := src/codec.c src/codec.h src/dictionary.h
+$(T)/sample.bin: tests/sample.bin.zst
+	@mkdir -p $(T)
+	zstd -qdf $< -o $@
+$(T)/zstd.o: vendor/zstd.c
+	@mkdir -p $(T)
+	$(CC) -O2 $(ZSTD) -c $< -o $@
+$(T)/store $(T)/fuzz: $(T)/%: tests/%.c tests/disk.h src/store.c src/store.h $(CODEC) $(T)/zstd.o
+	$(CC) $(SAN) src/store.c src/codec.c $< $(T)/zstd.o -o $@
+$(T)/newer.o: $(CODEC)
+	@mkdir -p $(T)
+	$(CC) $(CFLAGS) $(NEWER) -c src/codec.c -o $@
+$(T)/twin: tests/twin.c $(CODEC) $(T)/newer.o
+	$(CC) $(CFLAGS) src/codec.c $(T)/newer.o $< -o $@
+$(T)/digest: tests/digest.c $(CODEC)
+	@mkdir -p $(T)
+	$(CC) $(CFLAGS) src/codec.c $< -o $@
 
-clean:
-	rm -rf build
+unit: $(T)/twin $(T)/digest $(T)/sample.bin
+	$(T)/twin $(T)/sample.bin
+	test "$$($(T)/digest $(T)/sample.bin)" = "$(DIGEST)"
+
+STORE_RUNS := $(addprefix store-,$(SEEDS))
+FUZZ_RUNS := fuzz-0 fuzz-3 fuzz-6
+.PHONY: $(STORE_RUNS) $(FUZZ_RUNS)
+$(STORE_RUNS): store-%: $(T)/store
+	ASAN_OPTIONS=detect_leaks=0 $< 40 $*
+$(FUZZ_RUNS): fuzz-%: $(T)/fuzz $(T)/sample.bin
+	$< $(T)/sample.bin $* 900
+test: unit $(STORE_RUNS) $(FUZZ_RUNS)

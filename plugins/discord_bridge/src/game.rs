@@ -1,6 +1,6 @@
 //! What happens in the game, in words: deaths, advancements and chat a filter touched.
 
-use crate::nbt::Tag;
+use calcite_nbt::Tag;
 
 /// The advancements the game announces: `t`ask, `g`oal or `c`hallenge, the ID, and the name's key
 /// where it isn't the ID's.

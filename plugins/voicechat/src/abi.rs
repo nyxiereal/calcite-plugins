@@ -6,7 +6,7 @@ use std::{
     sync::atomic::{AtomicPtr, Ordering::Relaxed},
 };
 
-use crate::nbt::Tag;
+use calcite_nbt::Tag;
 
 pub const CALL_COMMAND: u32 = 1;
 pub const CALL_LIVE: u32 = 15;

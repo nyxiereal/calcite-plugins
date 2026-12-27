@@ -705,8 +705,8 @@ DEALINGS IN THE SOFTWARE.
 ```
 
 - [serde_spanned 1.1.3](https://github.com/toml-rs/toml), MIT OR Apache-2.0
-- [toml 0.9.12+spec-1.1.0](https://github.com/toml-rs/toml), MIT OR Apache-2.0
-- [toml_datetime 0.7.5+spec-1.1.0](https://github.com/toml-rs/toml), MIT OR Apache-2.0
+- [toml 1.2.3+spec-1.1.0](https://github.com/toml-rs/toml), MIT OR Apache-2.0
+- [toml_datetime 1.1.3+spec-1.1.0](https://github.com/toml-rs/toml), MIT OR Apache-2.0
 - [toml_parser 1.1.7+spec-1.1.0](https://github.com/toml-rs/toml), MIT OR Apache-2.0
 
 ```text
@@ -853,7 +853,6 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-- [winnow 0.7.15](https://github.com/winnow-rs/winnow), MIT
 - [winnow 1.0.5](https://github.com/winnow-rs/winnow), MIT
 
 ```text

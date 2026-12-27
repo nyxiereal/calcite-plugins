@@ -1,6 +1,6 @@
 id = "touchstone"
 name = "Touchstone"
-version = "0.1.0"
+version = "0.1.1"
 api_version = "1.20"
 capabilities = ["events", "commands", "persistence", "messaging", "console", "mine_as_player"]
 
@@ -8,12 +8,16 @@ capabilities = ["events", "commands", "persistence", "messaging", "console", "mi
 summary = "Anti-cheat for survival servers: flight, speed, reach, aim and x-ray"
 category = "admin"
 tags = ["anticheat", "moderation", "security", "survival"]
+homepage = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/touchstone"
+source = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/touchstone"
+issues = "https://github.com/nyxiereal/calcite-plugins/issues"
 license = "MIT"
+notes = "First version in the store. It has never run on a public server, so start with refuse = false and read the alerts first."
 description_file = "assets/description.md"
 commands = ["/touchstone", "/touchstone player <name>", "/touchstone reset <name>", "/touchstone alerts"]
 
 [[directory.compatibility]]
 mc_version = "26.4.1"
 protocol = 779
-calcite_version = "0.1.0"
+calcite_version = "1.0.0"
 players = "no_client_install"

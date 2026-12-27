@@ -1,6 +1,10 @@
-# Vivecraft for Calcite
+<img src="art/banner.png" alt="Doublespar for Vivecraft" width="640">
 
-Lets [Vivecraft](https://www.vivecraft.org/) players play in VR on a [Calcite](https://github.com/ellipog/calcite) server, together with everybody else. It does on Calcite what [Vivecraft's Spigot plugin](https://github.com/Vivecraft/Vivecraft-Spigot-Extension) does on Paper.
+# Doublespar for Vivecraft
+
+Lets [Vivecraft](https://www.vivecraft.org/) players play in VR on a [Calcite](https://github.com/ellipog/calcite) server, together with everybody else. Its name is an old one for Iceland spar, a clear calcite that shows everything twice, as a headset does. It was called Vivecraft for Calcite before, and its ID is still `vivecraft`.
+
+It does on Calcite what [Vivecraft's Spigot plugin](https://github.com/Vivecraft/Vivecraft-Spigot-Extension) does on Paper.
 
 ![A VR player as somebody else with Vivecraft sees them, with the hands down and then raised](docs/hands.png)
 
@@ -30,9 +34,9 @@ Players without Vivecraft can join as before. They see a VR player as an ordinar
 
 ## Install
 
-You need Calcite with plugin API 1.22 on 64-bit Linux with an x86 processor. For other systems, [build it](#build-and-test).
+You need Calcite with plugin API 1.22 on 64-bit Linux, x86 or ARM. For other systems, [build it](#build-and-test).
 
-1. Download [Vivecraft-0.1.0.calcite](https://github.com/nyxiereal/Vivecraft-Calcite/releases/download/v0.1.0/Vivecraft-0.1.0.calcite) and save it as `plugins/vivecraft.calcite`. Keep it packed.
+1. Run `/plugin install vivecraft` in the console, once the [store](https://calcitemc.com/plugins/vivecraft) lists it. Or download the newest `vivecraft` bundle from the [releases](https://github.com/nyxiereal/calcite-plugins/releases) and put it in `plugins/`, still packed.
 2. This is a native plugin, so it can do anything the server can. If `calcite.properties` has `require-trusted-plugins=true`, add `vivecraft` to `trusted-plugins`.
 3. Restart the server.
 
@@ -64,12 +68,12 @@ With the defaults, a VR player in survival can cross 64 blocks in one hop. Set `
 
 ## Build and test
 
-You need [Calx](https://github.com/ellipog/calx) and a Calcite checkout in a sibling directory named `calcite`. Set `CALCITE` if it's somewhere else.
+Run `make setup` in the repository's root folder once. It downloads the Calcite and Calx that [versions.env](../../versions.env) names.
 
-- `make` packs `build/Vivecraft-0.1.0.calcite` for the machine you build on.
+- `make` packs `build/vivecraft-<version>.calcite` for the machine you build on.
 - `make test` runs the unit tests, then a server with three clients: one in VR, one with the mod on a screen and one without it.
 
-Built with Calcite commit `52a69278a` and Calx nightly 202612250711. Version 0.1.0 was also tried with the real Vivecraft 1.3.19 client on Minecraft 26.3, through Velocity and Refract. That was with Vivecraft's mode for running without a headset. Nobody has tried it with a headset yet.
+Version 0.1.0 was also tried with the real Vivecraft 1.3.19 client on Minecraft 26.3, through Velocity and Refract. That was with Vivecraft's mode for running without a headset. Nobody has tried it with a headset yet.
 
 ## License
 

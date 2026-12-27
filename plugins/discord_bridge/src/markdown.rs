@@ -3,8 +3,9 @@
 use time::{OffsetDateTime, macros::format_description};
 use twilight_mention::{ParseMention, parse::MentionType, timestamp::TimestampStyle};
 
+use calcite_nbt::Tag;
+
 use crate::{
-    nbt::Tag,
     text::{link_len, printable, printable_lines},
 };
 

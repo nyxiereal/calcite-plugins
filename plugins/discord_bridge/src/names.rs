@@ -3,7 +3,9 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::Value;
 
-use crate::{nbt::Tag, text::printable};
+use calcite_nbt::Tag;
+
+use crate::text::printable;
 
 /// The longest name a webhook's message can have.
 const MAX_NAME: usize = 80;

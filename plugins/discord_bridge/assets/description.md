@@ -1,4 +1,4 @@
-Discord Bridge links chat on your server with channels on Discord, through a bot of your own.
+Causeway links chat on your server with channels on Discord, through a bot of your own.
 
 - Players' messages appear in Discord under their own names, with the faces of their skins.
 - Messages from Discord appear in the game with display names, role colours, clickable links, replies, attachments and stickers.

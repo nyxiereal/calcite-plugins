@@ -1,4 +1,4 @@
-Players who have the [Simple Voice Chat](https://modrinth.com/plugin/simple-voice-chat) mod can talk to each other on your server. Players without it can join and play as before.
+With Phonolite, players who have the [Simple Voice Chat](https://modrinth.com/plugin/simple-voice-chat) mod can talk to each other on your server. Players without it can join and play as before.
 
 - Players hear each other by distance, and whispers carry less far.
 - Players can make groups, with a password if they like, and talk to each other from anywhere.

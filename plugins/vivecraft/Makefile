@@ -1,42 +1,34 @@
-# Needs Calx, and a Calcite checkout beside this one or at CALCITE. `make` packs the plugin for this
-# machine and `make test` runs it on a server.
-CALCITE ?= $(abspath ../calcite)
-SERVER ?= $(firstword $(wildcard $(CALCITE)/build/calcite $(CALCITE)/build/server/calcite))
-VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' plugin.toml)
-BUNDLE := build/Vivecraft-$(VERSION).calcite
+include ../../common.mk
 
-UNAME_S := $(shell uname -s)
-UNAME_M := $(shell uname -m)
-ARCH := $(if $(filter arm64 aarch64,$(UNAME_M)),arm64,x64)
-OS := $(if $(filter Darwin,$(UNAME_S)),macos,linux)
-EXT := $(if $(filter Darwin,$(UNAME_S)),dylib,so)
-# Runs on processors without AVX2 too.
-CPU := $(if $(filter x64,$(ARCH)),--cpu x86-64-v2)
-LIBRARY := build/$(OS)-$(ARCH).$(EXT)
+# It's native, as WebAssembly plugins can't change a player's height, and Calx builds only for the
+# system it runs on. `make all` packs what's in build/native, where CI puts each system's build.
+SOURCES := vivecraft.calx wire.calx space.calx calx.toml $(wildcard $(SDK)/*.calx)
+LIBRARY := build/native/$(OS)-$(ARCH).$(EXT)
+LICENCES := LICENSE:assets/LICENSE COPYING:assets/COPYING
 
-$(BUNDLE): $(LIBRARY) plugin.toml LICENSE COPYING
-	rm -rf build/Vivecraft-$(VERSION)
-	mkdir -p build/Vivecraft-$(VERSION)/native build/Vivecraft-$(VERSION)/assets
-	cp plugin.toml build/Vivecraft-$(VERSION)/
-	cp LICENSE COPYING build/Vivecraft-$(VERSION)/assets/
-	cp $(LIBRARY) build/Vivecraft-$(VERSION)/native/
-	$(SERVER) --pack-plugin build/Vivecraft-$(VERSION)
+pack: $(LIBRARY) $(PACKED) COPYING
+	$(call pack,$<:native/$(notdir $<) $(LICENCES))
+all: $(LIBRARY) $(PACKED) COPYING
+	$(call pack,$(foreach f,$(sort $(LIBRARY) $(wildcard build/native/*.so build/native/*.dll build/native/*.dylib)),$(f):native/$(notdir $(f))) $(LICENCES))
 
-$(LIBRARY): vivecraft.calx wire.calx space.calx calx.toml $(wildcard $(CALCITE)/plugins/sdk/*.calx)
-	mkdir -p build
-	calx build --plugin --plugin-interrupt --release $(CPU) vivecraft.calx -o $@
+.PHONY: library
+library: $(LIBRARY)
+# x86-64-v2 also runs on processors without AVX2.
+$(LIBRARY): $(SOURCES)
+	@mkdir -p build/native
+	calx build --plugin --plugin-interrupt --release $(if $(filter x64,$(ARCH)),--cpu x86-64-v2) vivecraft.calx -o $@
 
 build/integration: integration.calx
-	mkdir -p build/rig
+	rm -rf build/rig && mkdir -p build/rig
 	cp -R $(CALCITE)/src $(CALCITE)/calx.toml build/rig/
 	ln -sfn $(CALCITE)/bench build/rig/bench
 	cp $< build/rig/src/test/vivecraft_local.calx
 	cd build/rig && calx build --release src/test/vivecraft_local.calx -o ../integration
 
-.PHONY: test
-test: $(BUNDLE) build/integration
+unit:
 	calx test space.calx
 	calx test wire.calx
+test: unit pack build/integration
 	@set -eu; tmp=$$(mktemp -d "$(CURDIR)/build/test.XXXXXX"); \
 	trap 'rm -rf "$$tmp"' EXIT; \
 	mkdir -p "$$tmp/plugins"; \

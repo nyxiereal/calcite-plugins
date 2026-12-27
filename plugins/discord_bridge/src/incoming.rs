@@ -12,9 +12,10 @@ use twilight_model::{
     id::{Id, marker::{RoleMarker, UserMarker}},
 };
 
+use calcite_nbt::Tag;
+
 use crate::{
     markdown::{Names, Span, Style, render},
-    nbt::Tag,
     text::{cut, is_visible, printable},
 };
 

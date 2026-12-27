@@ -18,7 +18,7 @@ import motion.{AIR_DRAG, Body, PLAIN, REST, SLACK, ahead_after, side_limit, slip
 import sight.{Hull, Vec, looks_at, reach_to, size_of}
 import std.bytes.{u32_le}
 
-@plugin(id: "touchstone", name: "Touchstone", version: "0.1.0")
+@plugin(id: "touchstone", name: "Touchstone", version: "0.1.1")
 pub struct Touchstone {
     config: Config
     admin: Admin

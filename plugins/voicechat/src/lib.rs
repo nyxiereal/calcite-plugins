@@ -9,7 +9,6 @@ pub mod calx;
 pub mod config;
 pub mod game;
 pub mod hub;
-pub mod nbt;
 pub mod voice;
 pub mod wire;
 

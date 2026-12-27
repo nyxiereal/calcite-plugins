@@ -3,3 +3,20 @@ name = "Ridgeline"
 version = "0.4.0"
 api_version = "1.20"
 capabilities = ["modded_clients", "world_write", "events", "files", "persistence", "action_audit", "whole_world"]
+
+[directory]
+summary = "See terrain beyond the server view distance with Distant Horizons or Voxy. Players without the mods can join as usual."
+category = "world"
+tags = ["distant-horizons", "voxy", "terrain", "lod", "view-distance"]
+homepage = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/ridgeline"
+source = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/ridgeline"
+issues = "https://github.com/nyxiereal/calcite-plugins/issues"
+license = "MIT"
+notes = "Serves Voxy clients through LSS as well as Distant Horizons, keeps sessions when the plugin is replaced after a fault, and serves terrain when players are far apart."
+description_file = "assets/description.md"
+
+[[directory.compatibility]]
+mc_version = "26.4.1"
+protocol = 779
+calcite_version = "1.0.0"
+players = "no_client_install"

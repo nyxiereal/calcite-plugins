@@ -1,6 +1,10 @@
-# Simple Voice Chat for Calcite
+<img src="art/banner.png" alt="Phonolite Voice Chat" width="640">
 
-Lets players who have the [Simple Voice Chat](https://modrinth.com/plugin/simple-voice-chat) mod talk to each other on a [Calcite](https://github.com/ellipog/calcite) server. It does on Calcite what the mod's own Bukkit plugin does on Paper. Players without the mod join and play as before.
+# Phonolite Voice Chat
+
+Lets players who have the [Simple Voice Chat](https://modrinth.com/plugin/simple-voice-chat) mod talk to each other on a [Calcite](https://github.com/ellipog/calcite) server. Phonolite is a rock that rings when it's struck. The plugin was called Simple Voice Chat for Calcite before, and its ID is still `voicechat`.
+
+It does on Calcite what the mod's own Bukkit plugin does on Paper. Players without the mod join and play as before.
 
 ![Two players seen in the game, each with a speaker icon beside their name](docs/speaking.png)
 
@@ -29,7 +33,7 @@ Lets players who have the [Simple Voice Chat](https://modrinth.com/plugin/simple
 
 You need Calcite with plugin API 1.22 on 64-bit Linux (x86 or ARM) or Windows.
 
-1. Download [voicechat-0.1.0.calcite](https://github.com/nyxiereal/SimpleVoiceChat-Calcite/releases/download/v0.1.0/voicechat-0.1.0.calcite) and save it as `plugins/voicechat.calcite`. Keep it packed.
+1. Run `/plugin install voicechat` in the console, once the [store](https://calcitemc.com/plugins/voicechat) lists it. Or download the newest `voicechat` bundle from the [releases](https://github.com/nyxiereal/calcite-plugins/releases) and put it in `plugins/`, still packed.
 2. This is a native plugin, so it can do anything the server can. If `calcite.properties` has `require-trusted-plugins=true`, add `voicechat` to `trusted-plugins`.
 3. Open UDP port 24454 in your firewall, and forward it if your server is behind a router.
 4. Restart the server. The log says `Voice chat listens on UDP port 24454`.
@@ -81,9 +85,9 @@ A permissions plugin can change who has them.
 
 ## Build and test
 
-You need [Rust](https://rustup.rs) and a Calcite binary, which packs the plugin and runs the tests. Set `CALCITE` to its path if it isn't on your `PATH`.
+You need [Rust](https://rustup.rs). Run `make setup` in the repository's root folder once. It downloads the Calcite and Calx that [versions.env](../../versions.env) names.
 
-- `make` builds `build/voicechat-0.1.0.calcite` for the machine you build on.
+- `make` packs `build/voicechat-<version>.calcite` for the machine you build on.
 - `make all` builds it for all three platforms. It needs `aarch64-linux-gnu-gcc`, `x86_64-w64-mingw32-gcc` and Rust's targets for both.
 - `make test` runs the unit tests, then real servers with clients made for the tests. It needs Python and OpenSSL.
 - `make load` measures how much voice the voice thread carries.

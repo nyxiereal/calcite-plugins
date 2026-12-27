@@ -1,6 +1,6 @@
 //! Lines of chat made from a template the operator writes, such as `<gray>{name}:</gray> {message}`.
 
-use crate::nbt::Tag;
+use calcite_nbt::Tag;
 
 /// `tag`, a component made from a template, with each `{name}` in its text replaced by components.
 /// Values are put in after the markup was read, so nothing in them can be markup.
