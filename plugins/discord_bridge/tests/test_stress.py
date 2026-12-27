@@ -164,7 +164,7 @@ def thread_webhook():
 
 
 def reload_in_flight():
-    """/discord reload and /plugin reload while Discord takes 3 seconds over a message."""
+    """/discord reload and /plugin reload while Discord hasn't answered a message yet."""
     for number, command in enumerate(("discord reload", "plugin reload discord_bridge")):
         with Loose(f"in_flight_{number}", PORT + 21 + 3 * number) as lab:
             maple = bot(lab.port)
@@ -172,17 +172,14 @@ def reload_in_flight():
             maple.chat("warm")
             lab.discord.find("warm")
             time.sleep(2.5)
-            original = lab.discord.execute
-            slow = threading.Event()
-            def execute(*args):
-                return original(*args)
+            slow, reloaded = threading.Event(), threading.Event()
             answer = lab.discord.answer
             def wait_first(request):
                 if "/webhooks/" in request.path and request.command == "POST" and not slow.is_set():
                     slow.set()
                     # Left unread, it would be taken for the connection's next request.
                     request.rfile.read(int(request.headers["Content-Length"]))
-                    time.sleep(3)
+                    reloaded.wait(20)
                     request.send_response(503)
                     request.send_header("Content-Length", "0")
                     return request.end_headers()
@@ -193,6 +190,7 @@ def reload_in_flight():
             maple.chat("behind it")
             time.sleep(0.2)
             lab.server.run(command, "(?i)again|reloaded")
+            reloaded.set()
             lab.discord.find("behind it", 20)
             time.sleep(3)
             text = "\n".join(map(shown, lab.discord.messages))
