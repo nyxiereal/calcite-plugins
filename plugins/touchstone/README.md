@@ -27,7 +27,7 @@ Potions, enchantments, attributes, ice, water, slime, ladders, knockback, explos
 
 It doesn't catch everything. A cheat that stays inside vanilla's limits, such as aim assistance or a few percent of extra speed in the air after a hit, gets through. Other vehicle movement and elytra flight go unchecked. For x-ray, also turn on Calcite's own anti-xray, which hides the ore from the client.
 
-The boat check follows a boat or raft for 32 ticks after a wind charge launches it over land or water. One charge can lift a stationary boat about 18 blocks. Touchstone checks every four ticks and stops its motion if it has risen more than 21 blocks. Another blast can add a real boost, so it ends the check. With `refuse = false`, Touchstone only logs the coordinates and rise.
+The boat check follows a boat or raft for 32 ticks after a wind charge launches it over land or water. One charge can lift a stationary boat about 18 blocks. Touchstone checks every four ticks and stops its motion if it has risen more than 21 blocks. If the boat rises more than half a block in the next four ticks, Touchstone returns it and its riders to the last position it saw within the limit. Another blast can add a real boost, so it ends the check. With `refuse = false`, Touchstone only logs the coordinates and rise.
 
 This check runs on the vehicle even when the driver uses Bedrock. Neither rider gets a violation or kick. Servers with custom launch mechanics can set `off = ["boat"]`.
 

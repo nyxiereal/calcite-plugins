@@ -10,7 +10,7 @@
 // record of them and, as they jump, the blocks under them. Everything that could excuse a move,
 // such as their effects, the water they're in or the hit they just took, is looked up only once a
 // move is over the plain limits. A lookup that fails excuses the move.
-import calcite.{AbiError, BlockBox, BlockPos, Entity, EntitySnapshot, GAME_MODE_SURVIVAL, GlobalCtx, LOG_LEVEL_WARN, Player, RegionCtx, RegistryEntry, Uuid, Vec3, World}
+import calcite.{AbiError, BlockBox, BlockPos, Entity, EntitySnapshot, GAME_MODE_SURVIVAL, GlobalCtx, LOG_LEVEL_WARN, Location, Player, RegionCtx, RegistryEntry, Uuid, Vec3, World}
 import calcite.attrs.{Access, Owner, Priority, command, config, event, message, on, permission, plugin, save, session, task}
 import calcite.kit.{Argument, Delivery, Event, Nbt, Source, TaskOn, Text, To, compound, field, from_bytes, now_millis, str_required, tell, to_bytes}
 import gear.{Block, Limits, block_of, limits_of, prized, rock, wet}
@@ -358,25 +358,32 @@ pub struct Launch {
     pub tick: i64 = -100
     pub y: f64 = 0.0
     pub active: bool = false
+    pub world: u64 = 0
+    pub safe_x: f64 = 0.0
+    pub safe_y: f64 = 0.0
+    pub safe_z: f64 = 0.0
+    pub stopped_at: f64 = 0.0
 }
 
 fn watch_boat(ctx: RegionCtx, e: Event, boat: Entity, seen: EntitySnapshot) ! AbiError {
     if (try Config.get(ctx)).off.contains("boat") { return }
     let now = try ctx.server_tick()
     let last = try Launch.of(ctx, boat)
-    var launch = Launch { tick: now, y: seen.y }
+    var launch = Launch { tick: now, y: seen.y, safe_x: seen.x, safe_y: seen.y, safe_z: seen.z }
     // A second blast can add a real boost. Only start a check over ground or fluid.
     let wind = if let ok(source) = str_required(e.fields, ["source"]) { source == "minecraft:wind_charge" } else { false }
     if wind and e.get<f32>("power") == some(1.2f32) and now - last.tick > 5 and seen.vy <= 0.0 {
         let raw = e.get<u64>("world") else return
         let world = World { raw: raw }
+        launch.world = raw
         let pos = BlockPos { x: low(seen.x), y: low(seen.y - 0.01), z: low(seen.z) }
         if let ok(state) = ctx.block_get(world, pos) {
             let block = block_of(try ctx.block_state_name(state))
             launch.active = block == Block.Fluid or block == Block.Solid
         }
     }
-    if launch.active and not last.active {
+    // A hot reload keeps the record but drops the task. Recheck an expired launch.
+    if launch.active and (not last.active or now - last.tick > 36) {
         _ = try CheckBoat.after(ctx, TaskOn.Entity(boat), 4, 0, to_bytes(boat.raw.to_nbt()))
     }
     try launch.put(ctx, boat)
@@ -386,25 +393,46 @@ fn watch_boat(ctx: RegionCtx, e: Event, boat: Entity, seen: EntitySnapshot) ! Ab
 pub fn check_boat(ctx: RegionCtx, captures: List<u8>) ! AbiError {
     let ok(raw) = u64.from_nbt(try from_bytes(captures)) else return
     let boat = Entity { raw: raw }
-    let launch = try Launch.of(ctx, boat)
+    var launch = try Launch.of(ctx, boat)
     if not launch.active { return }
     let ok(seen) = ctx.entity_snapshot(boat) else {
         try Launch.clear(ctx, boat)
         return
     }
-    // A single charge gives at most 1.22 blocks per tick. With 0.04 gravity it rises 18 blocks.
-    let rise = seen.y - launch.y
-    if rise > 21.0 {
-        let cfg = try Config.get(ctx)
-        if not cfg.off.contains("boat") {
-            try ctx.log(LOG_LEVEL_WARN, "Boat at {seen.x:.1} {seen.y:.1} {seen.z:.1} rose {rise:.1} blocks after one wind charge")
-            if cfg.refuse { try ctx.entity_set_velocity(boat, Vec3 {}) }
-        }
-    } else if (try ctx.server_tick()) - launch.tick < 32 {
-        _ = try CheckBoat.after(ctx, TaskOn.Entity(boat), 4, 0, captures)
+    let cfg = try Config.get(ctx)
+    if cfg.off.contains("boat") or (try ctx.entity_world(boat)).raw != launch.world {
+        try Launch.clear(ctx, boat)
         return
     }
-    try Launch.clear(ctx, boat)
+    let rise = seen.y - launch.y
+    if launch.stopped_at > 0.0 {
+        // After the stop, correct the position only if the driver keeps climbing.
+        if cfg.refuse and rise > launch.stopped_at + 0.5 {
+            let at = Location { world: launch.world, x: launch.safe_x, y: launch.safe_y, z: launch.safe_z, yaw: seen.yaw, pitch: seen.pitch }
+            try ctx.entity_teleport(boat, at)
+        }
+        try Launch.clear(ctx, boat)
+        return
+    }
+    // A single charge gives at most 1.22 blocks per tick. With 0.04 gravity it rises 18 blocks.
+    if rise > 21.0 {
+        try ctx.log(LOG_LEVEL_WARN, "Boat at {seen.x:.1} {seen.y:.1} {seen.z:.1} rose {rise:.1} blocks after one wind charge")
+        if not cfg.refuse {
+            try Launch.clear(ctx, boat)
+            return
+        }
+        try ctx.entity_set_velocity(boat, Vec3 {})
+        launch.stopped_at = rise
+    } else if (try ctx.server_tick()) - launch.tick < 32 {
+        launch.safe_x = seen.x
+        launch.safe_y = seen.y
+        launch.safe_z = seen.z
+    } else {
+        try Launch.clear(ctx, boat)
+        return
+    }
+    try launch.put(ctx, boat)
+    _ = try CheckBoat.after(ctx, TaskOn.Entity(boat), 4, 0, captures)
 }
 
 // A fishing bobber pulls whom it hooked whenever its owner reels it in.
