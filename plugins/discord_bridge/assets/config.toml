@@ -87,6 +87,12 @@ players_command = "players"
 # Show the command's answer to everyone, or only to who asked.
 players_public = false
 
+# A slash command, /whitelist, that puts a Java Edition player on the server's whitelist. Everyone in
+# the Discord server who may kick, ban or time out members can use it. The plugin needs the console
+# capability for it.
+[whitelist]
+enabled = false
+
 # A slash command, /console, that runs commands on the server. Keep it off unless you need it.
 [console]
 enabled = false
@@ -99,3 +105,5 @@ commands = ["list", "say"]
 [advanced]
 # Where Discord's API is. Change it only for a proxy or a test. The bot's token is sent there.
 api_url = "https://discord.com/api/v10"
+# Where /whitelist looks players' names up.
+profiles_url = "https://api.mojang.com/users/profiles/minecraft"

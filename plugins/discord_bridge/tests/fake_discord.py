@@ -112,6 +112,10 @@ class FakeDiscord:
         self.webhooks = {}
         self.messages, self.replies, self.requests, self.problems = [], [], [], []
         self.commands = {}
+        # The accounts Mojang has, by their names in lowercase, and the status it fails with.
+        self.accounts, self.accounts_fail = {}, None
+        # Answers to slash commands that are still to come, by the interaction's token.
+        self.pending = {}
         self.answers = Counter()
         self.manage_webhooks = self.manage_channels = self.send = True
         self.token_ok = self.intents_ok = True
@@ -286,7 +290,7 @@ class FakeDiscord:
         self.dispatch(kind, message)
         return message["id"]
 
-    def interact(self, command, options=None, roles=(), guild=GUILD):
+    def interact(self, command, options=None, roles=(), guild=GUILD, permissions=0):
         """Someone uses a slash command. Gives the answer's text and whether only they see it."""
         id_, before = self.new_id(), len(self.replies)
         self.dispatch("INTERACTION_CREATE", {
@@ -294,7 +298,7 @@ class FakeDiscord:
             "channel": {"id": Id(CHANNEL), "type": 0}, "locale": "en-US", "guild_locale": "en-US", "app_permissions": "0", "entitlements": [],
             "authorizing_integration_owners": {}, "context": 0, "attachment_size_limit": 10485760,
             "data": {"id": Id(1000), "name": command, "type": 1, "guild_id": Id(guild), "options": [{"name": k, "type": 3, "value": v} for k, v in (options or {}).items()]},
-            "member": {"user": {"id": Id(ANN), "username": "ann_1", "global_name": "Ann", "discriminator": "0", "avatar": None, "public_flags": 0}, "roles": [Id(role) for role in roles], "nick": None, "joined_at": "2024-01-01T00:00:00.000000+00:00", "deaf": False, "mute": False, "flags": 0, "permissions": "0", "premium_since": None, "pending": False, "avatar": None, "communication_disabled_until": None},
+            "member": {"user": {"id": Id(ANN), "username": "ann_1", "global_name": "Ann", "discriminator": "0", "avatar": None, "public_flags": 0}, "roles": [Id(role) for role in roles], "nick": None, "joined_at": "2024-01-01T00:00:00.000000+00:00", "deaf": False, "mute": False, "flags": 0, "permissions": str(permissions), "premium_since": None, "pending": False, "avatar": None, "communication_disabled_until": None},
         })
         reply = wait(lambda: self.replies[before:], 5, "no answer to the interaction")[0]
         return reply["data"]["content"], reply["data"].get("flags") == 64
@@ -325,7 +329,7 @@ class FakeDiscord:
         agent = headers.get("User-Agent", "")
         if not re.match(r"DiscordBot \(https?://\S+, [\d.]+\)", agent):
             self.problems.append(f"the User-Agent is {agent!r}")
-        public = path.startswith(("/webhooks/", "/interactions/"))
+        public = path.startswith(("/webhooks/", "/interactions/", "/profiles/"))
         auth = headers.get("Authorization")
         if public and auth:
             self.problems.append(f"the token went to {path}")
@@ -346,6 +350,20 @@ class FakeDiscord:
                     return 400, {"message": "Invalid Form Body"}, {}
                 self.commands[body["name"]] = body
                 return 200, body, {}
+            case "GET", ["profiles", name]:
+                if self.accounts_fail:
+                    return self.accounts_fail, None, {}
+                found = self.accounts.get(name.lower())
+                return (200, {"id": "0" * 32, "name": found}, {}) if found else (404, {"errorMessage": f"Couldn't find any profile with name {name}"}, {})
+            case "POST", ["interactions", _, token, "callback"] if body["type"] == 5:
+                self.pending[token] = body["data"]
+                return 204, None, {}
+            case "PATCH", ["webhooks", app, token, "messages", "@original"]:
+                if app != str(APP) or token not in self.pending:
+                    return 404, {"message": "Unknown Webhook", "code": 10015}, {}
+                self.check_message(body)
+                self.replies.append({"type": 4, "data": body | self.pending.pop(token)})
+                return 200, {}, {}
             case "POST", ["interactions", _, _, "callback"]:
                 self.check_message(body["data"])
                 self.replies.append(body)

@@ -46,7 +46,7 @@ With `require-trusted-plugins=true` in `calcite.properties`, grant the plugin it
 grant = ["net_http", "sockets", "data_folder"]
 ```
 
-Add `"console"` only if you turn on `[console]`.
+Add `"console"` only if you turn on `[whitelist]` or `[console]`.
 
 ### 3. Link a channel
 
@@ -76,6 +76,7 @@ If your server records its inputs for replays, turn that off or delete the recor
 | `/discord status` | Game, console | `discord_bridge.status`, operators of level 2 | Shows the connection, each channel, what waits and what was dropped. It never shows the token or a webhook's address. |
 | `/discord reload` | Game, console | `discord_bridge.reload`, operators of level 3 | Reads `config.toml` again. If it has a mistake, the old settings stay and the reply says which line is wrong. |
 | `/players` | Discord | Everyone | Lists who is online. |
+| `/whitelist <player>` | Discord | Moderators with kick, ban or timeout permissions, and administrators | Puts a Java Edition player on the whitelist. Off by default. |
 | `/console <command>` | Discord | The roles you list | Runs a command on the server. Off by default. |
 
 ## Settings
@@ -134,6 +135,16 @@ If your server records its inputs for replays, turn that off or delete the recor
 | `players_command` | `players` | The name of the slash command. Empty for none. |
 | `players_public` | `false` | Shows its answer to everyone in the channel. |
 
+`[whitelist]`:
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `enabled` | `false` | Registers `/whitelist` in Discord. |
+
+Grant the plugin the `console` capability. You can leave the separate `/console` command off. Discord initially shows `/whitelist` to members with Kick Members. To change visibility, use Integrations in the server settings. The bridge always checks for Kick Members, Ban Members, Moderate Members or Administrator.
+
+The bridge asks Mojang for the Java account name, then sends `whitelist add` to Calcite. Only the moderator sees the reply. The server logs who asked. The reply confirms that Calcite accepted the command. Use `whitelist list` in the server console to check the result.
+
 `[console]`:
 
 | Setting | Default | What it does |
@@ -144,12 +155,13 @@ If your server records its inputs for replays, turn that off or delete the recor
 
 `/console` also starts hidden from everyone but the Discord server's administrators, until you allow a role under Integrations in the server's settings. The server's log names who ran each command. The reply in Discord doesn't include the command's output.
 
-`[advanced]` has `api_url`, for a proxy or a test. The token is sent there, so it has to be an `https://` address or this machine.
+`[advanced]` has `api_url` and `profiles_url`, for a proxy or a test. The token is sent to `api_url`, and `profiles_url` is where `/whitelist` looks names up. Both have to be `https://` addresses or this machine.
 
 ## What leaves your server
 
 - Discord gets the chat and events of the channels you link, players' names, and the address of each player's face. That address holds the player's texture hash, UUID or name.
 - The server never contacts the face service. Discord does, when it loads a picture. The default service, [mc-heads.net](https://mc-heads.net), sees the texture hash, UUID or name. To use another, change `avatar_url`. To use none, empty it.
+- With `[whitelist]` on, Mojang gets each name that a moderator gives to `/whitelist`.
 - The plugin contacts nothing else, and it collects no statistics.
 - From Discord, the bot gets every message in the channels it can see. It drops those from channels you didn't link. The rest go to the game's chat, which the server's log records.
 
@@ -171,6 +183,7 @@ Tell your players that their chat goes to Discord.
 - After a short disconnect, Discord sends the messages the bridge missed. When Discord ends the session, it doesn't, so messages written before the new session starts never reach the game.
 - Discord allows a bot 1,000 new sessions a day. When sessions keep ending soon after they start, the bridge waits longer before each new one, up to 10 minutes.
 - `/players` also lists players that a vanish plugin hides.
+- `/whitelist` can't add Bedrock players who come through Geyser, as Calcite's `whitelist add` doesn't know their accounts.
 
 ## Why these libraries
 

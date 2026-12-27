@@ -109,7 +109,7 @@ fn load(ctx: Ctx) -> abi::Result<()> {
     if ctx.write_default_config(config::DEFAULT).is_err() {
         ctx.log(WARN, &format!("config.toml couldn't be written: {}", ctx.last_error()));
     }
-    for (capability, use_) in [(CAP_NET_HTTP, "net_http, so it can't send anything"), (CAP_SOCKETS, "sockets, so it can't hear Discord"), (CAP_CONSOLE, "console, so /console does nothing")] {
+    for (capability, use_) in [(CAP_NET_HTTP, "net_http, so it can't send anything"), (CAP_SOCKETS, "sockets, so it can't hear Discord"), (CAP_CONSOLE, "console, so /console and /whitelist do nothing")] {
         if !ctx.has_capability(capability) {
             ctx.log(WARN, &format!("The plugin wasn't granted {use_}"));
         }

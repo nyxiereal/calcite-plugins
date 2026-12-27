@@ -33,7 +33,7 @@ class Lab:
     def configure(self, config="", channels=None, token=None):
         channels = self.channels if channels is None else channels
         token = self.token if token is None else token
-        self.config_file.write_text(f'token = "{token}"\n{channels}\n{config}\n[advanced]\napi_url = "{self.discord.api}"\n')
+        self.config_file.write_text(f'token = "{token}"\n{channels}\n{config}\n[advanced]\napi_url = "{self.discord.api}"\nprofiles_url = "{self.discord.api}/profiles"\n')
 
     def reload_config(self, answer="Read config.toml again"):
         return self.server.run("discord reload", answer)

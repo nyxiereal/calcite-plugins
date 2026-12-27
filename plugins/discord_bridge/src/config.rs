@@ -18,6 +18,7 @@ pub struct Config {
     pub to_minecraft: ToMinecraft,
     pub events: Events,
     pub bot: Bot,
+    pub whitelist: Whitelist,
     pub console: Console,
     pub advanced: Advanced,
 }
@@ -81,6 +82,12 @@ pub struct Bot {
     pub players_public: bool,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Whitelist {
+    pub enabled: bool,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Console {
@@ -93,6 +100,7 @@ pub struct Console {
 #[serde(default)]
 pub struct Advanced {
     pub api_url: String,
+    pub profiles_url: String,
 }
 
 impl Default for Channel {
@@ -166,7 +174,7 @@ impl Default for Console {
 
 impl Default for Advanced {
     fn default() -> Self {
-        Advanced { api_url: "https://discord.com/api/v10".into() }
+        Advanced { api_url: "https://discord.com/api/v10".into(), profiles_url: "https://api.mojang.com/users/profiles/minecraft".into() }
     }
 }
 
@@ -219,7 +227,9 @@ impl Config {
         }
         let token = config.token.trim();
         config.token = token.strip_prefix("Bot ").unwrap_or(token).trim().into();
-        config.advanced.api_url.truncate(config.advanced.api_url.trim_end_matches('/').len());
+        for url in [&mut config.advanced.api_url, &mut config.advanced.profiles_url] {
+            url.truncate(url.trim_end_matches('/').len());
+        }
         config.check().map(|()| config)
     }
 
@@ -229,6 +239,10 @@ impl Config {
         }
         if !trusted(&self.advanced.api_url) {
             return Err("advanced.api_url must start with https://".into());
+        }
+        // Whoever answers here decides which names may be added.
+        if !trusted(&self.advanced.profiles_url) {
+            return Err("advanced.profiles_url must start with https://".into());
         }
         for (at, channel) in self.channels.iter().enumerate() {
             let place = format!("channel {} in config.toml", at + 1);
@@ -242,8 +256,8 @@ impl Config {
         }
         for name in [&self.bot.players_command].into_iter().filter(|name| !name.is_empty()) {
             twilight_validate::command::chat_input_name(name).map_err(|_| "bot.players_command must be 1 to 32 lowercase letters, digits, - or _")?;
-            if name == "console" {
-                return Err("bot.players_command can't be `console`".into());
+            if name == "console" || (self.whitelist.enabled && name == "whitelist") {
+                return Err(format!("bot.players_command can't be `{name}`"));
             }
         }
         Ok(())
@@ -276,6 +290,11 @@ mod tests {
     }
 
     #[test]
+    fn existing_player_list_commands_still_work_when_whitelisting_is_off() {
+        assert!(Config::read("[bot]\nplayers_command = \"whitelist\"", None).is_ok());
+    }
+
+    #[test]
     fn mistakes_are_explained_without_quoting_the_file() {
         for (text, want) in [
             ("token = \"hunter2secret", "line 1"),
@@ -285,7 +304,9 @@ mod tests {
             ("[[channels]]\nid = \"1\"\n[[channels]]\nid = \"1\"", "same `id`"),
             ("[[channels]]\nid = \"1\"\nwebhook_url = \"https://example.org/hunter2secret\"", "webhook's address"),
             ("[advanced]\napi_url = \"http://example.org\"", "https://"),
+            ("[advanced]\nprofiles_url = \"http://example.org\"", "https://"),
             ("[bot]\nplayers_command = \"Who Is On\"", "players_command"),
+            ("[bot]\nplayers_command = \"whitelist\"\n[whitelist]\nenabled = true", "can't be `whitelist`"),
             ("token = \"hunter2 secret\"", "space"),
             ("[to_minecraft]\nmax_length = \"hunter2secret\"", "line 2"),
         ] {

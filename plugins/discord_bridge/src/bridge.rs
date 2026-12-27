@@ -16,6 +16,7 @@ use twilight_model::{
         payload::outgoing::update_presence::UpdatePresencePayload,
         presence::{Activity, ActivityType, MinimalActivity, Status as Presence},
     },
+    guild::Permissions,
     id::{Id, marker::{ApplicationMarker, ChannelMarker, GuildMarker}},
 };
 
@@ -101,7 +102,28 @@ pub enum Kind {
     Named(u64, u64),
     Command,
     Reply,
+    /// The answer to `/whitelist` that says a name is being looked up.
+    Pending(Listing),
+    /// Mojang profile lookup for the requested name.
+    Lookup(Listing),
     Topic,
+}
+
+/// A name that someone on Discord wants on the whitelist.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Listing {
+    name: String,
+    /// Who asked, for the log.
+    who: String,
+    interaction: u64,
+    /// The interaction's token, which edits its answer.
+    token: String,
+}
+
+impl Listing {
+    fn route(&self) -> String {
+        format!("lookup {}", self.interaction)
+    }
 }
 
 /// How messages get to a channel.
@@ -461,9 +483,13 @@ impl Bridge {
             headers.push(("Content-Type", "application/json".into()));
         }
         let headers = headers.into_iter().map(|(name, value)| Tag::map([("name", Tag::str(name)), ("value", Tag::Str(value))])).collect();
+        let base = match request.kind {
+            Kind::Lookup(_) => &self.config.advanced.profiles_url,
+            _ => &self.config.advanced.api_url,
+        };
         let mut entries = vec![
             ("method".to_owned(), Tag::str(request.method)),
-            ("url".into(), Tag::Str(format!("{}{}", self.config.advanced.api_url, request.path))),
+            ("url".into(), Tag::Str(format!("{base}{}", request.path))),
             ("headers".into(), Tag::List(headers)),
             // The token must not follow a redirect to somewhere else.
             ("redirects".into(), Tag::Int(0)),
@@ -487,6 +513,10 @@ impl Bridge {
             match started {
                 Ok(op) => self.rest.sent(op, request),
                 Err(_) => {
+                    if let Kind::Lookup(listing) = &request.kind {
+                        self.finish(now, listing, "Minecraft's accounts can't be looked up now. Try again in a minute.");
+                        continue;
+                    }
                     self.rest.unsent(request, now);
                     break;
                 }
@@ -496,12 +526,21 @@ impl Bridge {
 
     pub fn on_http(&mut self, ctx: Ctx, op: u64) {
         let now = ctx.now();
+        let listing = match self.rest.kind(op) {
+            Some(Kind::Lookup(listing)) => Some(listing.clone()),
+            _ => None,
+        };
         let Some(outcome) = self.rest.answered(op, now, Answer::read(ctx.result(op))) else { return };
-        match outcome {
-            Outcome::Done(request, answer) => self.done(ctx, now, request.kind, answer),
-            Outcome::Failed(request, answer) => self.failed(ctx, now, request, answer),
-            Outcome::Again(Some(problem)) => self.say(ctx, WARN, &format!("Discord can't be reached, so messages wait: {problem}")),
-            Outcome::Again(None) => {}
+        match (outcome, listing) {
+            (Outcome::Done(request, answer), _) => self.done(ctx, now, request.kind, answer),
+            (Outcome::Failed(request, answer), _) => self.failed(ctx, now, request, answer),
+            (Outcome::Again(_), Some(listing)) => {
+                // A moderator is waiting for this answer. Let them decide when to retry.
+                self.rest.abandon(&listing.route());
+                self.finish(now, &listing, "Minecraft's accounts can't be looked up now. Try again in a minute.");
+            }
+            (Outcome::Again(Some(problem)), None) => self.say(ctx, WARN, &format!("Discord can't be reached, so messages wait: {problem}")),
+            (Outcome::Again(None), None) => {}
         }
         // The host doesn't stop this call when ticks run late, as it does with a tick's own.
         self.pump(ctx, now);
@@ -582,6 +621,18 @@ impl Bridge {
                     self.guilds.entry(guild).or_default().channels.insert(id, json["name"].as_str().map(printable));
                 }
             }
+            Kind::Pending(listing) => {
+                let (path, route) = (format!("/{}", listing.name), listing.route());
+                self.rest.push(Request { kind: Kind::Lookup(listing), method: "GET", path, body: None, route, bot: false, expires: now + MINUTE });
+            }
+            Kind::Lookup(listing) => {
+                let text = match answer.json()["name"].as_str() {
+                    Some(name) if listing.name.eq_ignore_ascii_case(name) => self.add_to_whitelist(ctx, &listing, name),
+                    _ if answer.status == 204 => no_player(&listing.name),
+                    _ => "The profile service didn't confirm that player name. Try again later.".into(),
+                };
+                self.finish(now, &listing, &text);
+            }
             Kind::Command | Kind::Reply | Kind::Topic => {}
         }
     }
@@ -650,10 +701,14 @@ impl Bridge {
             Kind::Hook(id) => self.link(id).into_iter().for_each(|link| link.placed = true),
             Kind::Named(..) => {}
             Kind::Message(id, simple) => self.message_failed(ctx, now, id, simple, request.body.as_deref(), &answer),
-            Kind::Roles(_) | Kind::Command | Kind::Reply | Kind::Topic => {
+            Kind::Lookup(listing) => {
+                let text = if answer.status == 404 { no_player(&listing.name) } else { format!("Minecraft's accounts can't be looked up now ({}).", answer.status) };
+                self.finish(now, &listing, &text);
+            }
+            Kind::Roles(_) | Kind::Command | Kind::Reply | Kind::Pending(_) | Kind::Topic => {
                 let what = match request.kind {
                     Kind::Command => "Discord refused a slash command",
-                    Kind::Reply => "Discord refused an answer to a slash command",
+                    Kind::Reply | Kind::Pending(_) => "Discord refused an answer to a slash command",
                     Kind::Topic => "Discord refused a new channel topic. The bot needs the Manage Channels permission",
                     _ => "Discord didn't give the names of the server's roles",
                 };
@@ -1005,6 +1060,13 @@ impl Bridge {
                 let body = json!({"name": name, "description": "Show who is on the Minecraft server", "type": 1});
                 self.ask(Kind::Command, "POST", path.clone(), Some(body));
             }
+            if self.config.whitelist.enabled {
+                let option = json!({"name": "player", "description": "Their Java Edition name", "type": 3, "required": true, "min_length": 1, "max_length": 16});
+                // Discord shows it to who has every permission given here, so this names only one.
+                let shown = Permissions::KICK_MEMBERS.bits().to_string();
+                let body = json!({"name": "whitelist", "description": "Let a player join the Minecraft server", "type": 1, "default_member_permissions": shown, "options": [option]});
+                self.ask(Kind::Command, "POST", path.clone(), Some(body));
+            }
             if self.config.console.enabled {
                 let option = json!({"name": "command", "description": "The command, without a slash", "type": 3, "required": true, "max_length": 256});
                 // Hidden from everyone but administrators, until the server's settings say otherwise.
@@ -1017,30 +1079,86 @@ impl Bridge {
     fn on_interaction(&mut self, ctx: Ctx, data: Value) {
         let Ok(interaction) = serde_json::from_value::<Interaction>(data) else { return };
         let (InteractionType::ApplicationCommand, Some(InteractionData::ApplicationCommand(command))) = (interaction.kind, &interaction.data) else { return };
+        let given = |name: &str| {
+            command.options.iter().find_map(|option| match &option.value {
+                CommandOptionValue::String(text) if option.name == name => Some(text.as_str()),
+                _ => None,
+            })
+        };
         let ours = interaction.guild_id.is_some() && self.links.iter().any(|link| link.guild == interaction.guild_id);
         let (text, public) = if !ours {
             ("This Discord server isn't linked with the Minecraft server.".into(), false)
         } else if command.name == self.config.bot.players_command {
             (self.player_list(), self.config.bot.players_public)
         } else if command.name == "console" {
-            let line = command.options.iter().find_map(|option| match &option.value {
-                CommandOptionValue::String(line) if option.name == "command" => Some(line.as_str()),
-                _ => None,
-            });
-            (self.run_console(ctx, &interaction, line.unwrap_or_default()), false)
+            (self.run_console(ctx, &interaction, given("command").unwrap_or_default()), false)
+        } else if command.name == "whitelist" && self.config.whitelist.enabled {
+            match self.listing(ctx, &interaction, given("player").unwrap_or_default()) {
+                Ok(listing) => {
+                    // 5 says the answer comes later, as Discord waits only 3 seconds for this one.
+                    self.respond(ctx.now(), &interaction, Kind::Pending(listing), &json!({"type": 5, "data": {"flags": 64}}));
+                    return;
+                }
+                Err(text) => (text, false),
+            }
         } else {
             ("The Minecraft server doesn't use this command any more.".into(), false)
         };
         // 64 shows an answer only to who asked.
         let body = json!({"type": 4, "data": {"content": text, "flags": if public { 0 } else { 64 }, "allowed_mentions": {"parse": []}}});
+        self.respond(ctx.now(), &interaction, Kind::Reply, &body);
+    }
+
+    fn respond(&mut self, now: i64, interaction: &Interaction, kind: Kind, body: &Value) {
         self.rest.push(Request {
-            kind: Kind::Reply,
+            kind,
             method: "POST",
             path: format!("/interactions/{}/{}/callback", interaction.id, interaction.token),
             body: Some(body.to_string()),
             route: format!("reply {}", interaction.id),
             bot: false,
-            expires: ctx.now() + ANSWER_MS,
+            expires: now + ANSWER_MS,
+        });
+    }
+
+    /// Checks who used `/whitelist` and the name they gave, or says what to tell them.
+    fn listing(&self, ctx: Ctx, interaction: &Interaction, name: &str) -> Result<Listing, String> {
+        let who = asker(interaction);
+        // Discord hides the command from others, but a server's settings can show it to anyone.
+        if !interaction.member.as_ref().and_then(|member| member.permissions).is_some_and(moderates) {
+            self.say(ctx, WARN, &format!("Discord user {who} isn't allowed to use /whitelist"));
+            return Err("Only those who may kick, ban or time out members can add players.".into());
+        }
+        let name = name.trim();
+        if !is_player_name(name) {
+            return Err("That isn't a Java Edition name. They have up to 16 letters, digits and underscores.".into());
+        }
+        Ok(Listing { name: name.into(), who, interaction: interaction.id.get(), token: interaction.token.clone() })
+    }
+
+    /// Adds a player by the name their account has, and gives the answer.
+    fn add_to_whitelist(&self, ctx: Ctx, listing: &Listing, name: &str) -> String {
+        match ctx.run_console(&format!("whitelist add {name}")) {
+            Ok(()) => {
+                self.say(ctx, INFO, &format!("Discord user {} requested whitelist add {name}", listing.who));
+                format!("Sent the server a request to add **{}** to the whitelist.", escape(name, Allowed::default()))
+            }
+            Err(_) => "The server didn't take the command. An operator may have denied the plugin the console capability.".into(),
+        }
+    }
+
+    /// Replaces the answer that said to wait.
+    fn finish(&mut self, now: i64, listing: &Listing, text: &str) {
+        let Some(app) = self.app else { return };
+        self.rest.push(Request {
+            kind: Kind::Reply,
+            method: "PATCH",
+            path: format!("/webhooks/{app}/{}/messages/@original", listing.token),
+            body: Some(json!({"content": text, "allowed_mentions": {"parse": []}}).to_string()),
+            route: format!("reply {}", listing.interaction),
+            bot: false,
+            // The token works for 15 minutes.
+            expires: now + 14 * MINUTE,
         });
     }
 
@@ -1056,7 +1174,7 @@ impl Bridge {
         let member = interaction.member.as_ref();
         let line = line.trim().trim_start_matches('/').trim();
         let allowed_role = member.is_some_and(|member| member.roles.iter().any(|role| settings.roles.contains(role)));
-        let who = interaction.author().map(|user| format!("{} ({})", printable(&user.name), user.id)).unwrap_or_default();
+        let who = asker(interaction);
         if !settings.enabled || !allowed_role {
             self.say(ctx, WARN, &format!("Discord user {who} isn't allowed to use /console"));
             return "You aren't allowed to run commands on the Minecraft server.".into();
@@ -1465,6 +1583,25 @@ impl Bridge {
 }
 
 /// An ID, which ETF may carry as a number.
+/// Who used a slash command, for the log.
+fn asker(interaction: &Interaction) -> String {
+    interaction.author().map(|user| format!("{} ({})", printable(&user.name), user.id)).unwrap_or_default()
+}
+
+/// Whether someone may remove members, in any of Discord's ways.
+fn moderates(permissions: Permissions) -> bool {
+    permissions.intersects(Permissions::ADMINISTRATOR | Permissions::KICK_MEMBERS | Permissions::BAN_MEMBERS | Permissions::MODERATE_MEMBERS)
+}
+
+/// Whether a Java Edition account can have the name. Such a name is also safe in a command.
+fn is_player_name(name: &str) -> bool {
+    (1..=16).contains(&name.len()) && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn no_player(name: &str) -> String {
+    format!("There is no Java Edition player named {}.", escape(name, Allowed::default()))
+}
+
 fn number(value: &Value) -> Option<u64> {
     value.as_u64().or_else(|| value.as_str()?.parse().ok())
 }
@@ -1501,4 +1638,28 @@ fn allows(allowed: &str, line: &str) -> bool {
     let mut wanted = allowed.split_whitespace().map(|word| word.trim_start_matches('/')).peekable();
     // Every way to write a command runs it, so `minecraft:op` is no way round a list without `op`.
     wanted.peek().is_some() && (allowed.trim() == "*" || wanted.all(|word| words.next() == Some(word)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_moderators_may_add_players() {
+        for permission in [Permissions::KICK_MEMBERS, Permissions::BAN_MEMBERS, Permissions::MODERATE_MEMBERS, Permissions::ADMINISTRATOR] {
+            assert!(moderates(permission | Permissions::SEND_MESSAGES), "{permission:?}");
+        }
+        assert!(!moderates(Permissions::empty()));
+        assert!(!moderates(Permissions::MANAGE_MESSAGES | Permissions::MANAGE_NICKNAMES | Permissions::MANAGE_GUILD));
+    }
+
+    #[test]
+    fn a_name_can_hold_no_more_than_a_name() {
+        for name in ["a", "Maple_x_", "0123456789abcdef"] {
+            assert!(is_player_name(name), "{name}");
+        }
+        for name in ["", "0123456789abcdefg", "@a", ".Bedrock", "a b", "a\nop a", "Zo\u{eb}", "../x", "a?b"] {
+            assert!(!is_player_name(name), "{name:?}");
+        }
+    }
 }

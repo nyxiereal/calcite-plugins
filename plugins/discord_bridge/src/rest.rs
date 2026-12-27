@@ -175,6 +175,17 @@ impl<K> Rest<K> {
         self.sent.insert(op, request);
     }
 
+    /// What the request of an operation is for.
+    pub fn kind(&self, op: u64) -> Option<&K> {
+        self.sent.get(&op).map(|request| &request.kind)
+    }
+
+    /// Forgets a route with what waits on it, instead of trying again.
+    pub fn abandon(&mut self, route: &str) {
+        self.waiting.retain(|request| request.route != route);
+        self.routes.remove(route);
+    }
+
     /// The operations of what's under way.
     pub fn under_way(&self) -> Vec<u64> {
         self.sent.keys().copied().collect()
@@ -290,6 +301,21 @@ impl<K> Rest<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_abandoned_route_leaves_nothing_behind() {
+        let mut rest = Rest::default();
+        rest.push(request(1, "a"));
+        rest.push(request(2, "b"));
+        let sent = rest.next(0).unwrap();
+        rest.sent(7, sent);
+        assert_eq!((rest.kind(7), rest.kind(8)), (Some(&1), None));
+        assert!(matches!(rest.answered(7, 0, answer(500, &[])), Some(Outcome::Again(_))));
+        rest.abandon("a");
+        assert!(rest.idle("a") && !rest.failing("a"));
+        assert_eq!(rest.next(i64::MAX - 1).map(|request| request.kind), Some(2));
+        assert!(rest.next(i64::MAX - 1).is_none());
+    }
 
     fn request(kind: u32, route: &str) -> Request<u32> {
         Request { kind, method: "POST", path: format!("/channels/{route}/messages"), body: None, route: route.into(), bot: true, expires: i64::MAX }

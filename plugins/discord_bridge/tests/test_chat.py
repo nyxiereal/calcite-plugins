@@ -162,6 +162,57 @@ commands = ["list", "/time set"]
     assert discord.channels[EVENTS]["topic"] == "Offline"
 
 
+def whitelist():
+    """Moderators put players on the whitelist from Discord."""
+    kick, ban, timeout, administrator, messages = 1 << 1, 1 << 2, 1 << 40, 1 << 3, 1 << 13
+    with Lab("whitelist", PORT + 190, "[whitelist]\nenabled = true") as lab:
+        discord, server = lab.discord, lab.server
+        wait(lambda: len(discord.commands) == 2, 10, "the slash commands weren't registered")
+        assert discord.commands["whitelist"]["default_member_permissions"] == str(kick)
+        listed = lambda: [entry["name"] for entry in json.loads((server.folder / "whitelist.json").read_text())]
+        # The server knows a player who has joined, so it asks nobody else for the account.
+        maple = Bot(PORT + 190, "Maple_x_")
+        assert maple.ready.wait(20)
+        discord.accounts["maple_x_"] = "Maple_x_"
+        def add(name, permissions=ban):
+            text, hidden = discord.interact("whitelist", {"player": name}, permissions=permissions)
+            assert hidden
+            return text
+
+        step("only those who may remove members can add players")
+        looked_up = lambda: sum(path.startswith("/profiles/") for _, _, path, _ in discord.requests)
+        assert "Only those who may kick" in add("Maple_x_", 0) and "Only those who may kick" in add("Maple_x_", messages)
+        server.wait_log(rf"Discord user ann_1 \({ANN}\) isn't allowed to use /whitelist")
+
+        step("only a real player's name reaches the server")
+        for name in ("@a", "a b", "x\nop Maple_x_", ".Bedrock", "../maple_x_", "", "a" * 17):
+            assert "isn't a Java Edition name" in add(name), name
+        assert looked_up() == 0
+        assert add("Nobody_1") == r"There is no Java Edition player named Nobody\_1."
+        for status in (500, 429, 403):
+            discord.accounts_fail = status
+            assert "can't be looked up now" in add("Maple_x_"), status
+        discord.accounts_fail = None
+        discord.accounts["someone"] = "Maple_x_"
+        assert "didn't confirm" in add("Someone")
+        assert listed() == []
+
+        step("the player is added under the name their account has, however it was typed")
+        assert add("maple_X_") == r"Sent the server a request to add **Maple\_x\_** to the whitelist."
+        wait(lambda: listed() == ["Maple_x_"], 5, lambda: str(listed()))
+        server.wait_log(rf"Discord user ann_1 \({ANN}\) requested whitelist add Maple_x_")
+        for permissions in (kick, timeout, administrator):
+            assert "Sent the server" in add("Maple_x_", permissions)
+        assert listed() == ["Maple_x_"] and "Made Maple_x_" not in server.log()
+        assert looked_up() == 9, looked_up()
+
+        step("turned off, it does nothing")
+        lab.configure("")
+        lab.reload_config()
+        wait(lambda: "doesn't use this command" in discord.interact("whitelist", {"player": "Maple_x_"}, permissions=ban)[0], 10)
+        maple.close()
+
+
 def bundle():
     """The packed plugin on a new server: it writes its config, and works once that's filled in."""
     lab = Lab("bundle", PORT + 45, online=False)
@@ -186,4 +237,4 @@ def bundle():
 
 
 if __name__ == "__main__":
-    run(chat, commands, bundle)
+    run(chat, commands, whitelist, bundle)
