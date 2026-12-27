@@ -7,7 +7,7 @@ import plugin.capabilities.{Budgets}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.wasm.{WasmConfig}
 import protocol.chat.{ServerboundChatCommand}
-import protocol.play.{ClientboundLightUpdate, ClientboundSystemChat, ClientboundTeleportEntity, LightData, ServerboundAttack, ServerboundClientCommand, ServerboundClientTickEnd, ServerboundMovePlayerPosRot, ServerboundMoveVehicle, ServerboundPlayerAction}
+import protocol.play.{ClientboundLightUpdate, ClientboundSystemChat, ClientboundTeleportEntity, LightData, ServerboundAttack, ServerboundClientCommand, ServerboundClientTickEnd, ServerboundMovePlayerPosRot, ServerboundMoveVehicle, ServerboundPlayerAction, ServerboundSetCarriedItem}
 import protocol.ids.{packet_names}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader}
@@ -24,6 +24,7 @@ import storage.players.{PlayerFiles}
 import test.support.hostile.{Rig, answer, load_vanilla_data, open_server_on, packet, stopped, use_item, use_on}
 import test.support.live_probe.{plugin_server}
 import test.support.plugin_fixture.{run_child}
+import world.digging.{STAB}
 import world.pos.{BlockPos}
 
 struct Solid { x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64 }
@@ -399,6 +400,30 @@ fn fair(rig: mut Rig, boss: usize, c: usize) {
     rig.console("gamemode survival Steve")
     // The plugin keeps what a player's allowed for two seconds.
     rig.tick_n(45)
+}
+
+fn spears(rig: mut Rig, boss: usize, c: usize) {
+    rig.console("item replace entity Steve weapon.mainhand with diamond_spear[enchantments=\{lunge:3\}]")
+    var w = put(mut rig, c, 0.5, -60.0, 0.5)
+    for swap in [false, true] {
+        var back = run(mut rig, c, mut w, 25, true, false)
+        rig.send(c, packet(ServerboundPlayerAction { action: STAB, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+        advance(mut rig, 1)
+        if swap { rig.send(c, packet(ServerboundSetCarriedItem { slot: 1i16 }, State.Play)) }
+        w.vz += 3.0 * 0.458
+        back += run(mut rig, c, mut w, 2, true, false)
+        clean(mut rig, boss, if swap { "switching slots during Lunge III" } else { "Lunge III" }, back)
+    }
+    w.vz += 3.0 * 0.458
+    _ = run(mut rig, c, mut w, 1, true, false)
+    caught(mut rig, boss, "a second boost from the same Lunge", "speed")
+
+    rig.send(c, packet(ServerboundSetCarriedItem { slot: 0i16 }, State.Play))
+    _ = run(mut rig, c, mut w, 12, true, false)
+    w.vz += 3.0 * 0.458
+    _ = run(mut rig, c, mut w, 1, true, false)
+    caught(mut rig, boss, "holding a spear without lunging", "speed")
+    rig.console("item replace entity Steve weapon.mainhand with air")
 }
 
 fn cheats(rig: mut Rig, boss: usize, c: usize) {
@@ -967,6 +992,7 @@ pub fn main() {
         return
     }
     fair(mut rig, boss, c)
+    spears(mut rig, boss, c)
     cheats(mut rig, boss, c)
     let target = rig.join("Target")
     rig.console("gamemode survival Target")

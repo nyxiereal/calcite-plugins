@@ -20,9 +20,9 @@ pub struct Limits {
     pub flies: bool = false
     /// Faster in water than on land's terms: Depth Strider or Dolphin's Grace.
     pub swims: bool = false
-    /// What they hold can throw them this far sideways and up at once: Riptide or Lunge.
-    pub thrust_side: f64 = 0.0
-    pub thrust_up: f64 = 0.0
+    pub riptide: f64 = 0.0
+    pub lunge: f64 = 0.0
+    pub impulse_ticks: i64 = 0
     /// Something changes them in a way that isn't worked out here, so they aren't judged.
     pub odd: bool = false
 }
@@ -105,6 +105,11 @@ fn custom(item: LinkedMap<String, Tag>) -> bool {
     return c.contains("minecraft:attribute_modifiers") or c.contains("minecraft:attack_range")
 }
 
+pub fn lunge_of(stack: LinkedMap<String, Tag>) -> f64 {
+    if not text(stack, "id").ends_with("_spear") { return 0.0 }
+    return 0.458 * enchanted(stack, "minecraft:lunge")
+}
+
 /// The limits of the player whose saved data is `data`.
 pub fn limits_of(data: LinkedMap<String, Tag>) -> Limits {
     var out = Limits {}
@@ -137,18 +142,18 @@ pub fn limits_of(data: LinkedMap<String, Tag>) -> Limits {
     if enchanted(boots, "minecraft:depth_strider") > 0.0 { out.swims = true }
     var hands: List<LinkedMap<String, Tag>> = [get(worn, "offhand")]
     let selected = number(data, "SelectedItemSlot") ?? 0.0
+    out.impulse_ticks = i64.saturate(number(data, "current_impulse_context_reset_grace_time") ?? 0.0)
     for stack in rows(data, "Inventory") {
-        if number(stack, "Slot") == some(selected) { hands.push(stack.copy()) }
+        if number(stack, "Slot") == some(selected) {
+            hands.push(stack.copy())
+            if out.impulse_ticks > 0 { out.lunge = lunge_of(stack) }
+            break
+        }
     }
     for held in hands {
         if custom(held) or text(held, "id").ends_with("_spear") { out.reach = 64.0 }
         let riptide = enchanted(held, "minecraft:riptide")
-        let lunge = enchanted(held, "minecraft:lunge")
-        if riptide > 0.0 {
-            out.thrust_side = out.thrust_side.max(1.0 + riptide)
-            out.thrust_up = out.thrust_up.max(1.0 + riptide)
-        }
-        if lunge > 0.0 { out.thrust_side = out.thrust_side.max(0.5 * lunge) }
+        if riptide > 0.0 { out.riptide = out.riptide.max(1.0 + riptide) }
     }
     return out
 }
@@ -214,7 +219,7 @@ fn a_plain_player_has_vanillas_limits() {
 fn effects_and_gear_raise_them() {
     let l = sample("\{attributes:[\{id:\"minecraft:movement_speed\",base:0.1d,modifiers:[\{id:\"minecraft:effect.speed\",amount:0.4d,operation:\"add_multiplied_total\"\}]\}],active_effects:[\{id:\"minecraft:jump_boost\",amplifier:1b\}],equipment:\{feet:\{id:\"minecraft:diamond_boots\",components:\{\"minecraft:enchantments\":\{\"minecraft:depth_strider\":3\}\}\}\},SelectedItemSlot:2,Inventory:[\{Slot:2b,id:\"minecraft:trident\",components:\{\"minecraft:enchantments\":\{\"minecraft:riptide\":3\}\}\}]\}")
     assert((l.speed - 0.14).abs() < 1.0e-9 and (l.jump - 0.62).abs() < 1.0e-9, "{l.speed} {l.jump}")
-    assert(l.swims and l.thrust_up == 4.0)
+    assert(l.swims and l.riptide == 4.0)
 }
 
 @test

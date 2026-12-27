@@ -13,7 +13,7 @@
 import calcite.{AbiError, BlockBox, BlockPos, Entity, EntitySnapshot, GAME_MODE_SURVIVAL, GlobalCtx, LOG_LEVEL_WARN, Location, Player, RegionCtx, RegistryEntry, Uuid, Vec3, World}
 import calcite.attrs.{Access, Owner, Priority, command, config, event, every, message, on, permission, plugin, save, session, task}
 import calcite.kit.{Argument, Delivery, Event, Greedy, Nbt, Source, Stored, TaskOn, Text, To, compound, decode_record, encode_record, field, from_bytes, now_millis, str_required, tell, to_bytes}
-import gear.{Block, Limits, block_of, limits_of, prized, rock, wet}
+import gear.{Block, Limits, block_of, limits_of, lunge_of, prized, rock, wet}
 import motion.{AIR_DRAG, Body, PLAIN, REST, SLACK, ahead_after, side_limit, slip_of, up_limit}
 import shadow.{Cell, Gate, Lighting, Portal, Realm, Relight, Respawn, Sentence, Visit, imprison, rejoin, watch}
 import sight.{Hull, Vec, looks_at, reach_to, size_of}
@@ -36,6 +36,7 @@ pub struct Touchstone {
     violation: Violation
     alert: Alert
     notice: Notice
+    switched: Switched
     moved: Moved
     hurt: Hurt
     blast: Blast
@@ -137,6 +138,10 @@ pub struct Motion {
     /// The block state they last stood on, so its name is read once.
     pub floor: u32 = 0
     pub thrust_at: i64 = 0
+    pub spear_tick: i64 = -10
+    pub spear_boost: f64 = 0.0
+    pub lunge_until: i64 = 0
+    pub lunge_left: f64 = 0.0
     /// While somebody fights them, where they've been, for judging a hit by what a slow
     /// connection still showed.
     pub watched: i64 = 0
@@ -349,6 +354,22 @@ fn worn(ctx: RegionCtx, player: Player, tick: i64, age: i64) -> Worn ! AbiError 
     }
     try now.put(ctx, player)
     return now
+}
+
+// A client can switch slots before the server's Lunge impulse reaches it.
+@on("player_slot_change", priority: Priority.Observe)
+pub fn switched(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let old = e.get<i32>("old_slot") else return
+    let item = try ctx.inventory_get(try ctx.player_inventory(player), u32.wrap(old))
+    if item.is_empty() { return }
+    let ok(stack) = compound(try from_bytes(item)) else return
+    let boost = lunge_of(stack)
+    if boost <= 0.0 { return }
+    var st = try Motion.of(ctx, player)
+    st.spear_tick = try ctx.server_tick()
+    st.spear_boost = boost
+    try st.put(ctx, player)
 }
 
 /// Lets a player be thrown up to this far in the next `ticks`.
@@ -633,10 +654,21 @@ fn unexplained(ctx: RegionCtx, player: Player, st: mut Motion, seen: Move, world
         // Onto a stair or slab, which doesn't take a jump, or down onto the ground.
         if up > 0.0 and m.up <= l.step + SLACK and (try footing(ctx, world, mut st, m.to, m.from.x, m.from.z)) { up = 0.0 }
         if side > 0.0 and side <= 0.15 and (try near_entity(ctx, world, m.to)) { side = 0.0 }
-        // A trident or spear takes half a second between throws.
-        if (side > 0.0 or up > 0.0) and l.thrust_side > 0.0 and tick - st.thrust_at >= 10 {
-            side = (side - l.thrust_side).max(0.0)
-            up = (up - l.thrust_up).max(0.0)
+        // Lunge sets ten ticks of grace. Its expiry identifies the same impulse across moves.
+        if side > 0.0 and l.impulse_ticks > 0 and l.impulse_ticks <= 10 {
+            let until = tick + l.impulse_ticks
+            if until > st.lunge_until {
+                st.lunge_until = until
+                st.lunge_left = l.lunge
+                if st.spear_tick >= until - 10 { st.lunge_left = st.lunge_left.max(st.spear_boost) }
+            }
+            let used = side.min(st.lunge_left)
+            side -= used
+            st.lunge_left -= used
+        }
+        if (side > 0.0 or up > 0.0) and l.riptide > 0.0 and tick - st.thrust_at >= 10 {
+            side = (side - l.riptide).max(0.0)
+            up = (up - l.riptide).max(0.0)
             st.thrust_at = tick
         }
         if side > 0.0 or up > 0.0 {
