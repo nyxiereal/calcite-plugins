@@ -1044,11 +1044,12 @@ static void content(AgCodec *c, int dec) {
 }
 
 INLINE void record(AgCodec *c, int dec, int slot, u8 *p, u32 len) {
+    /* An empty record may have no address at all, and C allows no sums with a null pointer. */
+    if (len < 3) FAIL(c);
     c->cx = slot & 3;
     c->cz = slot >> 2;
     c->rec = p;
     c->rec_end = p + len;
-    need(c, p, 3);
     /* The root's type and its name, which is empty in a save. */
     if (!dec && (p[0] != 10 || p[1] || p[2])) FAIL(c);
     if (dec) p[0] = 10, p[1] = p[2] = 0;
