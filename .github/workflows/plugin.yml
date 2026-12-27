@@ -61,6 +61,11 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -qy --no-install-recommends clang lld gcc-aarch64-linux-gnu libc6-dev-arm64-cross gcc-mingw-w64-x86-64 zlib1g-dev libzstd-dev zstd
+      - name: Set up the WebAssembly linker
+        if: contains(fromJSON('["timber", "touchstone"]'), inputs.plugin)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends lld
       - name: Set up the Discord stand-in
         if: inputs.plugin == 'discord_bridge'
         run: python3 -m pip install --quiet --break-system-packages websockets==17.2
