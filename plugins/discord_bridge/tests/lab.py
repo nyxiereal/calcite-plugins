@@ -18,9 +18,9 @@ CHANNELS = f'[[channels]]\nid = "{CHANNEL}"\nevents = false\n[[channels]]\nid = 
 class Lab:
     """Uses `port` for the server, the next for Discord's API and the one after for its gateway."""
 
-    def __init__(self, name, port, config="", channels=CHANNELS, token=TOKEN, online=True, properties=()):
+    def __init__(self, name, port, config="", channels=CHANNELS, token=TOKEN, online=True, properties=(), calcite=()):
         self.discord = FakeDiscord(port + 1)
-        self.server = Server(LAB / name, port, properties)
+        self.server = Server(LAB / name, port, properties, calcite=calcite)
         self.port, self.channels, self.token = port, channels, token
         plugins = self.server.folder / "plugins"
         shutil.copy(WASM, plugins / "discord_bridge.wasm")

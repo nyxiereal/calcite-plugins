@@ -225,7 +225,7 @@ PROPERTIES = {
 class Server:
     """A Calcite process in a folder of its own. Leaving the `with` block stops it."""
 
-    def __init__(self, folder, port, properties=(), fresh=True):
+    def __init__(self, folder, port, properties=(), fresh=True, calcite=()):
         self.binary = Path(os.environ["SERVER"]).resolve()
         self.folder, self.port, self.lines, self.process = Path(folder), port, [], None
         if fresh:
@@ -233,7 +233,7 @@ class Server:
         (self.folder / "plugins").mkdir(parents=True, exist_ok=True)
         (self.folder / "eula.txt").write_text("eula=true\n")
         # No anonymous heartbeat and no update check: the tests send nothing out.
-        (self.folder / "calcite.properties").write_text("heartbeat=false\nauto-update=off\nprofile-upload=false\n")
+        (self.folder / "calcite.properties").write_text("".join(f"{k}={v}\n" for k, v in {"heartbeat": "false", "auto-update": "off", "profile-upload": "false", **dict(calcite)}.items()))
         values = PROPERTIES | {"server-port": str(port)} | dict(properties)
         (self.folder / "server.properties").write_text("".join(f"{k}={v}\n" for k, v in values.items()))
 

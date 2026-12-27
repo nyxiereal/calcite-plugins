@@ -135,7 +135,9 @@ def lag():
 
 def stop():
     """A server that stops with messages waiting sends them with its goodbye."""
-    lab = Lab("stop", PORT + 5)
+    # Calcite gives a plugin little time in a tick for what one player sends, and past it the plugin
+    # isn't told of their chat. All of these lines come at once, so they get longer.
+    lab = Lab("stop", PORT + 5, calcite={"plugin-tick-budget-ms": 1000})
     with lab:
         discord = lab.discord
         maple = Bot(PORT + 5, "Maple")
