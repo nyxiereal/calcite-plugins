@@ -58,7 +58,8 @@ jobs:
   release:
     name: Release ${{ matrix.plugin }}
     needs: [plan, test]
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.plan.outputs.release != '[]'
+    # Each plugin goes by its own tests: only one that passed them has a bundle to release here.
+    if: "!cancelled() && needs.plan.result == 'success' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.plan.outputs.release != '[]'"
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: store
