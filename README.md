@@ -20,7 +20,6 @@ Each plugin name above opens its installation guide, settings and tests. The gui
 
 - [Build and test](docs/development.md) lists dependencies, individual test commands and fixes for common problems.
 - [Release a plugin](docs/releases.md) covers version bumps, store listings, images and failed submissions.
-- [Unreleased changes](docs/drafts.md) records work from separate development builds of Timberline, Ridgeline and Causeway.
 
 ## Build one plugin
 

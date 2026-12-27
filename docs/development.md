@@ -29,6 +29,7 @@ The Rust plugins use [rust-toolchain.toml](../rust-toolchain.toml), share [NBT c
 ## Run a focused check
 
 ```sh
+make -C plugins/discord_bridge chat.whitelist
 make -C plugins/discord_bridge reload.stop
 make -C plugins/discord_bridge stress.many_players
 make -C plugins/voicechat pack
@@ -62,4 +63,4 @@ For a native Rust plugin with the `live` capability, keep [the Calx runtime hook
 
 After a world reset or an offline edit, [clear or rebuild the terrain cache](../plugins/ridgeline/README.md#prepare-and-reuse-local-terrain). Files use coordinates and can serve terrain from the previous world.
 
-See [release instructions](releases.md) for packaging and [unreleased changes](drafts.md) for settings found only in separate development builds.
+See [release instructions](releases.md) for packaging and publishing.
