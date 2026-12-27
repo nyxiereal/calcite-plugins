@@ -14,16 +14,14 @@ pub mod game;
 pub mod gateway;
 pub mod incoming;
 pub mod markdown;
+pub mod memory;
 pub mod names;
 pub mod outbox;
 pub mod rest;
 pub mod template;
 pub mod text;
 
-use std::{
-    cell::UnsafeCell,
-    sync::atomic::{AtomicBool, Ordering::Relaxed},
-};
+use std::cell::UnsafeCell;
 
 use abi::{
     CALL_ASYNC, CALL_COMMAND, CALL_EVENT, CALL_TASK, CAP_CONSOLE, CAP_NET_HTTP, CAP_SOCKETS, Ctx, EVENT_ENTITY_DAMAGE, EVENT_PLAYER_CHAT, EVENT_PLAYER_DEATH, EVENT_PLAYER_JOIN,
@@ -51,35 +49,14 @@ struct Slot(UnsafeCell<Option<Bridge>>);
 unsafe impl Sync for Slot {}
 
 static BRIDGE: Slot = Slot(UnsafeCell::new(None));
-/// Whether a call is at work. When a new one finds it set, the host stopped the last one.
-static AT_WORK: AtomicBool = AtomicBool::new(false);
 
-/// Runs one of the host's calls, on a bridge that's fit for it.
-///
-/// The host stops a call that's at work when its tick runs late, without a word, and keeps the
-/// plugin's memory as it was at that moment.
-fn at_work(ctx: Ctx, run: impl FnOnce(&mut Option<Bridge>)) {
-    let stopped = AT_WORK.load(Relaxed);
-    if stopped && !abi::stopped_at_host() {
-        // It may have been in the middle of moving memory around. This ends the call as a crash
-        // does, after which the host starts the plugin over.
-        #[cfg(target_arch = "wasm32")]
-        core::arch::wasm32::unreachable();
-    }
-    // In a tick that's already late the host stops the call here, before it has touched anything.
-    ctx.now();
-    AT_WORK.store(true, Relaxed);
-    let slot = unsafe { &mut *BRIDGE.0.get() };
-    if stopped && let Some(bridge) = slot {
-        bridge.recover(ctx);
-    }
-    run(slot);
-    AT_WORK.store(false, Relaxed);
+fn slot() -> &'static mut Option<Bridge> {
+    unsafe { &mut *BRIDGE.0.get() }
 }
 
-/// As `at_work`, with the bridge made if there's none yet.
+/// Runs `run` on the bridge, which is made if there's none yet.
 fn with(ctx: Ctx, run: impl FnOnce(&mut Bridge)) {
-    at_work(ctx, |slot| run(slot.get_or_insert_with(|| Bridge::start(ctx))));
+    run(slot().get_or_insert_with(|| Bridge::start(ctx)));
 }
 
 /// Has a panic say where it was before it ends the call. Its message may quote what it was working
@@ -98,6 +75,13 @@ pub extern "C" fn calcite_v1_plugin_abi() -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn calcite_v1_on_load(ctx: u64) -> i32 {
+    memory::reset_stack();
+    on_load(ctx)
+}
+
+#[inline(never)]
+fn on_load(ctx: u64) -> i32 {
+    memory::undo();
     report_panics(ctx);
     match load(Ctx(ctx)) {
         Ok(()) => 0,
@@ -131,19 +115,43 @@ fn load(ctx: Ctx) -> abi::Result<()> {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn calcite_v1_on_unload(ctx: u64) -> i32 {
-    // A bridge that never started has nothing to save, and mustn't connect now.
-    let ctx = Ctx(ctx);
-    at_work(ctx, |slot| {
-        if let Some(bridge) = slot {
-            bridge.save(ctx);
-        }
-    });
+    memory::reset_stack();
+    on_unload(ctx);
     0
+}
+
+#[inline(never)]
+fn on_unload(ctx: u64) {
+    memory::undo();
+    // A bridge that never started has nothing to save, and mustn't connect now.
+    if let Some(bridge) = slot() {
+        bridge.save(Ctx(ctx));
+    }
 }
 
 /// Every other call. A failure is logged where it happens, and never counts against the plugin.
 #[unsafe(no_mangle)]
 pub extern "C" fn calcite_v1_on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+    memory::reset_stack();
+    on_call(ctx, kind, target, input_len);
+    0
+}
+
+#[inline(never)]
+fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) {
+    memory::undo();
+    // An answer from the network is brought however late the tick is.
+    if kind != CALL_ASYNC {
+        // In a tick that's already late the host stops the call here, before the work of a copy.
+        Ctx(ctx).now();
+        memory::save();
+    }
+    work(ctx, kind, target, input_len);
+    memory::keep();
+}
+
+#[inline(never)]
+fn work(ctx: u64, kind: u32, target: u64, input_len: u32) {
     report_panics(ctx);
     let ctx = Ctx(ctx);
     let input = || ctx.input(input_len as usize);
@@ -166,7 +174,6 @@ pub extern "C" fn calcite_v1_on_call(ctx: u64, kind: u32, target: u64, input_len
         }
         _ => {}
     }
-    0
 }
 
 fn handle(input: &[u8]) -> Option<u64> {

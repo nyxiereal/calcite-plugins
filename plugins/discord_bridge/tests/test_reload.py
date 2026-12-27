@@ -133,6 +133,33 @@ def lag():
         maple.close()
 
 
+def late(rate=1500, port=PORT + 15):
+    """Calls the host stops in the middle of their work, not only where they call it. At this tick rate
+    hardly any time is left in a tick, so that happens many times a second."""
+    with Lab(f"late_{rate}", port) as lab:
+        discord, server = lab.discord, lab.server
+        maple = Bot(port, "Maple")
+        assert maple.ready.wait(20)
+        server.run(f"tick rate {rate}", "(?i)rate")
+        end, count = time.monotonic() + 20, 0
+        while time.monotonic() < end:
+            maple.chat(f"hurried {count}")
+            discord.say(f"hurried **too** {count} <https://example.com>")
+            count += 1
+            time.sleep(0.01)
+        server.run("tick rate 20", "(?i)rate")
+        maple.chat("steady 1")
+        discord.find("steady 1", 30)
+        discord.say("steady 2")
+        wait(lambda: any("steady 2" in text for text in maple.texts()), 30, "Discord's chat no longer comes")
+        got = numbers(discord, "hurried")
+        step(f"of {count} lines said, {len(set(got))} came, {len(got) - len(set(got))} of them twice, over {len(discord.identifies)} sessions")
+        log = server.log()
+        assert not re.search(r"\(fault \d+ of", log), "a stopped call was made a fault"
+        assert len(discord.identifies) == 1, "the bridge started over"
+        maple.close()
+
+
 def stop():
     """A server that stops with messages waiting sends them with its goodbye."""
     # Calcite gives a plugin little time in a tick for what one player sends, and past it the plugin
@@ -166,4 +193,4 @@ def stop():
 
 
 if __name__ == "__main__":
-    run(reload, lag, stop)
+    run(reload, lag, late, stop)

@@ -186,19 +186,6 @@ impl<K> Rest<K> {
         self.routes.remove(route);
     }
 
-    /// The operations of what's under way.
-    pub fn under_way(&self) -> Vec<u64> {
-        self.sent.keys().copied().collect()
-    }
-
-    /// The host dropped the operation before it began, so its request goes first in line.
-    pub fn dropped(&mut self, op: u64) {
-        if let Some(request) = self.sent.remove(&op) {
-            self.routes.entry(request.route.clone()).or_default().busy = false;
-            self.waiting.push_front(request);
-        }
-    }
-
     /// The host didn't take the request, so it waits a while.
     pub fn unsent(&mut self, request: Request<K>, now: i64) {
         self.routes.entry(request.route.clone()).or_default().ready_at = now + 1000;

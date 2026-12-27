@@ -23,7 +23,7 @@ use twilight_model::{
 use calcite_nbt::Tag;
 
 use crate::{
-    abi::{self, Ctx, INFO, Player, WARN},
+    abi::{Ctx, INFO, Player, WARN},
     config::{Channel, Config, Webhook},
     game::{self, Advancement, Cause},
     gateway::{Gateway, Pace, State, Step},
@@ -198,10 +198,6 @@ pub struct Bridge {
     read: (i64, usize),
     pace: Pace,
     rest: Rest<Kind>,
-    /// The request that's being handed to the host.
-    sending: Option<Request<Kind>>,
-    /// Whether new settings are being put into use.
-    applying: bool,
     links: Vec<Link>,
     guilds: HashMap<u64, Guild>,
     /// When a minute of asking for channels' names began, and how many were asked for.
@@ -268,8 +264,6 @@ impl Bridge {
             read: (0, 0),
             pace: read_pace(ctx),
             rest: Rest::default(),
-            sending: None,
-            applying: false,
             links: Vec::new(),
             guilds: HashMap::new(),
             lookups: (0, 0),
@@ -318,7 +312,6 @@ impl Bridge {
 
     /// Puts settings into use. What waits for a channel that's still linked goes on waiting.
     fn apply(&mut self, ctx: Ctx, config: Config, problem: Option<String>) {
-        self.applying = true;
         if let Some(problem) = &problem {
             ctx.log(WARN, &format!("Not connected: {problem}. Fix it, then run /discord reload"));
         }
@@ -375,42 +368,6 @@ impl Bridge {
         for at in 0..self.links.len() {
             self.look_up(at);
         }
-        self.applying = false;
-    }
-
-    /// Goes on after a call the host stopped in the middle, as it does with any call that's still at
-    /// work when a tick runs late. The host drops what that call did, and here it's half done.
-    pub fn recover(&mut self, ctx: Ctx) {
-        if self.applying {
-            *self = Bridge::start(ctx);
-            return;
-        }
-        for op in self.rest.under_way() {
-            if ctx.is_gone(op) {
-                self.rest.dropped(op);
-            }
-        }
-        let now = ctx.now();
-        if let Some(request) = self.sending.take() {
-            match abi::last_op() {
-                op if ctx.is_gone(op) => self.rest.unsent(request, now),
-                op => self.rest.sent(op, request),
-            }
-        }
-        self.socket = self.socket.filter(|&socket| !ctx.is_gone(socket));
-        self.old_socket = self.old_socket.filter(|&socket| !ctx.is_gone(socket));
-        let jitter = ctx.random(1000);
-        if let Some(gateway) = &mut self.gateway
-            && self.socket.is_none()
-            && matches!(gateway.state, State::Opening(_) | State::Starting(_) | State::Live)
-        {
-            gateway.closed(now, jitter, "the server was too busy");
-        }
-        if self.socket.is_none() {
-            self.frames.clear();
-        }
-        // It may not have got through, and doing it again does no harm.
-        self.presence.clear();
     }
 
     /// Puts messages that wait for another try back with their channels.
@@ -506,11 +463,7 @@ impl Bridge {
             if request.bot && !self.has_bot() {
                 continue;
             }
-            // Kept where `recover` finds it, should the host stop the call here.
-            self.sending = Some(request.clone());
-            let started = self.submit(ctx, &request, HTTP_MS);
-            self.sending = None;
-            match started {
+            match self.submit(ctx, &request, HTTP_MS) {
                 Ok(op) => self.rest.sent(op, request),
                 Err(_) => {
                     if let Kind::Lookup(listing) = &request.kind {
@@ -875,7 +828,6 @@ impl Bridge {
                     self.read.1 += data.len() + READ_COST;
                     let steps = gateway.message(now, jitter, data);
                     self.follow(ctx, steps);
-                    // Only now, so that it's read again if the host stops this call.
                     self.frames.pop_front();
                 }
                 Err(error) => {
@@ -1038,7 +990,6 @@ impl Bridge {
                 self.say(ctx, WARN, &format!("A message from Discord couldn't be shown: {}", ctx.last_error()));
             }
         }
-        // They're forgotten last. If the host stops this call, it shows none of them.
         self.to_game.drain(..count);
         self.missed = 0;
         self.window.1 += count as u32;

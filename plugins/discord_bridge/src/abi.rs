@@ -1,8 +1,6 @@
 //! The host's functions the plugin calls, from `calcite_v1`. Every one takes the call's context
 //! token first, which is good only until the call returns.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-
 use calcite_nbt::Tag;
 
 pub const EVENT_PLAYER_JOIN: u64 = 3;
@@ -37,18 +35,10 @@ macro_rules! host_functions {
     ($(fn $name:ident($($arg:ident: $ty:ty),*);)*) => {
         #[cfg(target_arch = "wasm32")]
         mod raw {
-            mod host {
-                #[link(wasm_import_module = "calcite_v1")]
-                unsafe extern "C" {
-                    $(pub fn $name(ctx: u64, $($arg: $ty),*) -> i32;)*
-                }
+            #[link(wasm_import_module = "calcite_v1")]
+            unsafe extern "C" {
+                $(pub fn $name(ctx: u64, $($arg: $ty),*) -> i32;)*
             }
-            $(pub unsafe fn $name(ctx: u64, $($arg: $ty),*) -> i32 {
-                super::AT_HOST.store(true, super::Relaxed);
-                let status = unsafe { host::$name(ctx, $($arg),*) };
-                super::AT_HOST.store(false, super::Relaxed);
-                status
-            })*
         }
         // Unit tests run outside a server, where every call says it's unsupported.
         #[cfg(not(target_arch = "wasm32"))]
@@ -96,23 +86,6 @@ host_functions! {
     fn async_result(op: u64, out: *mut u8, cap: usize);
     fn async_cancel(op: u64);
 }
-
-/// Whether the plugin is in one of the host's functions, or was when the host stopped it.
-static AT_HOST: AtomicBool = AtomicBool::new(false);
-/// The last operation the host started, kept here for a call that's stopped before it can read it.
-static LAST_OP: AtomicU64 = AtomicU64::new(0);
-
-pub fn stopped_at_host() -> bool {
-    AT_HOST.load(Relaxed)
-}
-
-pub fn last_op() -> u64 {
-    LAST_OP.load(Relaxed)
-}
-
-const BAD_HANDLE: Status = Status(-2);
-const STALE_HANDLE: Status = Status(-3);
-const NOT_FOUND: Status = Status(-9);
 
 /// A failed call's status, such as -9 for something that isn't there.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -323,14 +296,7 @@ impl Ctx {
 
     pub fn http(self, request: &Tag, callback: u32) -> Result<u64> {
         let data = request.encode();
-        LAST_OP.store(0, Relaxed);
-        check(unsafe { raw::async_http(self.0, data.as_ptr(), data.len(), callback, LAST_OP.as_ptr()) }).map(|_| last_op())
-    }
-
-    /// Whether the host doesn't have an operation, as one from a call it stopped.
-    pub fn is_gone(self, op: u64) -> bool {
-        let status = unsafe { raw::async_result(self.0, op, std::ptr::null_mut(), 0) };
-        op == 0 || matches!(Status(status), STALE_HANDLE | BAD_HANDLE | NOT_FOUND)
+        self.handle(|out| unsafe { raw::async_http(self.0, data.as_ptr(), data.len(), callback, out) })
     }
 
     pub fn websocket(self, url: &str, callback: u32) -> Result<u64> {

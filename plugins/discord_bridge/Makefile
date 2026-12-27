@@ -2,7 +2,7 @@
 # once, then 11 minutes of chat and failures.
 include ../../common.mk
 
-SOURCES := $(wildcard src/*.rs assets/*) Cargo.toml $(ROOT)/Cargo.toml $(ROOT)/Cargo.lock $(ROOT)/crates/nbt/src/lib.rs
+SOURCES := $(wildcard src/*.rs src/*.s assets/*) build.rs Cargo.toml $(ROOT)/Cargo.toml $(ROOT)/Cargo.lock $(ROOT)/crates/nbt/src/lib.rs
 export WASM := $(ROOT)/target/wasm32-unknown-unknown/release/discord_bridge.wasm
 export LAB := $(CURDIR)/build/lab
 
@@ -17,7 +17,7 @@ unit:
 	cargo test --locked -p discord_bridge -p calcite_nbt
 
 # Each scenario has a server and ports of its own, from 25800 to 25999, so they run side by side.
-SCENARIOS := chat.chat chat.commands chat.whitelist chat.bundle outages.gateway outages.down outages.fallbacks reload.reload reload.lag reload.stop ticks.paused
+SCENARIOS := chat.chat chat.commands chat.whitelist chat.bundle outages.gateway outages.down outages.fallbacks reload.reload reload.lag reload.late reload.stop ticks.paused
 SCENARIOS += $(addprefix stress.,slow_message invalid_sessions short_sessions big_guild missed_messages heavy_replay thread_webhook reload_in_flight empty_presence many_players odd_frames hostile_text fault_loses_queue)
 JOBS ?= 4
 test: unit

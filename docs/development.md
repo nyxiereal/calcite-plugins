@@ -19,7 +19,7 @@ Install Git, curl, Make and Python 3.11 or newer. For Rust plugins, install [rus
 | [Timberline](../plugins/timber/README.md#build-and-test) | Calx to WebAssembly, with lld | A Calcite server with two clients, including one who should never see the other's tree preview |
 | [Touchstone](../plugins/touchstone/README.md#build) | Calx to WebAssembly, with lld | Movement and timing checks against both native and WebAssembly builds |
 | [Doublespar](../plugins/vivecraft/README.md#build-and-test) | Native Calx | A server with a VR player, a desktop Vivecraft player and a vanilla player |
-| [Causeway](../plugins/discord_bridge/README.md#build-and-test) | Rust to WebAssembly | Calcite and a local Discord stand-in. Install Python's `websockets` package |
+| [Causeway](../plugins/discord_bridge/README.md#build-and-test) | Rust to WebAssembly, with Clang for one assembly file | Calcite and a local Discord stand-in. Install Python's `websockets` package |
 | [Phonolite](../plugins/voicechat/README.md#build-and-test) | Native Rust | Calcite with simulated voice clients. Install OpenSSL |
 | [Ridgeline](../plugins/ridgeline/README.md#verify) | C with Clang and wasm-ld | Node.js simulates the host. The terrain baker also needs zlib, libzstd and Node.js with Zstandard support |
 | [Aragonite](../plugins/aragonite/README.md#build) | Native C with Clang | Storage and codec tests with simulated disk failures. Install zstd |
