@@ -36,6 +36,12 @@ fn displays(rig: mut Rig, at: usize, expect: i32, removed: i32) {
         if name == "set_entity_data" {
             let data = ClientboundSetEntityData.read(mut r)!
             if data.entity_id < 0 {
+                // Entry 23 is the block shown, as its index, its type and its state. Air has nothing to outline.
+                var shown = false
+                for i in 0..data.items.len() {
+                    if i + 2 < data.items.len() and data.items[i] == 23 and data.items[i + 1] == 14 and data.items[i + 2] != 0 { shown = true }
+                }
+                assert(shown, "a display shows no block: {data.items}")
                 if data.items.len() >= 3 and data.items[0] == 0 and data.items[1] == 0 and data.items[2] & 64 != 0 { glow += 1 }
                 else { print("metadata {data.items}") }
             }
@@ -43,6 +49,71 @@ fn displays(rig: mut Rig, at: usize, expect: i32, removed: i32) {
     }
     assert(added == expect and glow == expect and gone == removed, "client {at}: added {added}, glowing {glow}, removed {gone}, expected {expect} and {removed}")
     rig.clients[at].play_bytes = some([])
+}
+
+fn unfaulted(rig: mut Rig, what: String) {
+    if let d = mut rig.server.driver.value {
+        for n in d.host.take_notices() {
+            if let Notice.Faulted(f) = n { panic("{what}: {f.handler}: {f.message}") }
+            print("{n}")
+        }
+    }
+}
+
+// One tree or build with its lowest log at 0 -60 2.
+struct Case {
+    name: String
+    build: List<String>
+    outlined: i32
+    after: List<String>
+}
+
+fn cases() -> List<Case> {
+    return [
+        // More logs than 64, farther up than 16 blocks, and more logs than a full food bar pays for.
+        Case { name: "giant spruce", build: ["fill 0 -60 2 1 -31 3 spruce_log", "fill -1 -30 1 2 -30 4 spruce_leaves[distance=1,persistent=false]"], outlined: 120,
+            after: ["block 1 -31 3 air", "block 0 -45 2 air", "block 2 -30 4 air", #"data entity Steve {foodLevel:18}"#] },
+        Case { name: "palm", build: ["fill 0 -60 2 0 -55 2 jungle_log", "fill -1 -54 1 1 -54 3 flowering_azalea_leaves[distance=1,persistent=false]"], outlined: 6,
+            after: ["block 0 -55 2 air", "block 0 -54 2 air"] },
+        Case { name: "baobab", build: ["fill 0 -60 2 0 -57 2 acacia_wood", "fill 0 -56 2 0 -55 2 acacia_log[axis=x]", "fill -1 -54 1 1 -54 3 acacia_leaves[distance=1,persistent=false]"], outlined: 6,
+            after: ["block 0 -55 2 air", "block 0 -54 2 air"] },
+        Case { name: "maple", build: ["fill 0 -60 2 0 -55 2 poplar_log", "fill -1 -54 1 1 -54 3 red_poplar_leaves[distance=1,persistent=false]"], outlined: 6,
+            after: ["block 0 -55 2 air", "block 0 -54 2 air"] },
+        Case { name: "tree behind grass", build: ["fill 0 -60 2 0 -55 2 birch_log", "setblock 0 -61 1 grass_block", "setblock 0 -60 1 short_grass", "fill -1 -54 1 1 -54 3 birch_leaves[distance=1,persistent=false]"], outlined: 6,
+            after: ["block 0 -55 2 air"] },
+        Case { name: "stripped beam and other wood by a tree", build: ["fill 0 -60 2 0 -55 2 oak_log", "fill 1 -58 2 4 -58 2 stripped_oak_log", "fill -4 -58 2 -1 -58 2 spruce_log", "fill -1 -54 1 1 -54 3 oak_leaves[distance=1,persistent=false]"], outlined: 6,
+            after: ["block 0 -55 2 air", "block 1 -58 2 stripped_oak_log", "block -1 -58 2 spruce_log"] },
+        Case { name: "house with placed leaves", build: ["fill 0 -60 2 0 -55 2 oak_log", "fill -1 -54 1 1 -54 3 azalea_leaves[persistent=true]"], outlined: 0,
+            after: ["block 0 -59 2 oak_log", "block 0 -54 2 azalea_leaves"] },
+        Case { name: "giant mushroom", build: ["fill 0 -60 2 0 -55 2 mushroom_stem", "fill -1 -54 1 1 -54 3 oak_leaves[distance=1,persistent=false]"], outlined: 0,
+            after: ["block 0 -59 2 mushroom_stem"] },
+    ]
+}
+
+fn chop(rig: mut Rig, p: usize, peer: usize, c: Case, sequence: i32) {
+    rig.console("fill -5 -60 1 5 -45 5 air")
+    rig.console("fill -5 -44 1 5 -29 5 air")
+    rig.console("kill @e[type=item]")
+    rig.console("item replace entity Steve weapon.mainhand with diamond_axe")
+    for line in c.build { rig.console(line) }
+    rig.tick_n(8)
+    rig.clients[p].play_bytes = some([])
+    rig.clients[peer].play_bytes = some([])
+    rig.send(p, packet(ServerboundPlayerInput { flags: 32u8 }, State.Play))
+    rig.tick_n(9)
+    unfaulted(mut rig, c.name)
+    print("{c.name}\n")
+    displays(mut rig, p, c.outlined, 0)
+    displays(mut rig, peer, 0, 0)
+    rig.send(p, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 0, y: -60, z: 2 }, direction: 2u8, sequence: sequence }, State.Play))
+    rig.tick_n(45)
+    rig.accept_pending(p)
+    unfaulted(mut rig, c.name)
+    rig.send(p, packet(ServerboundPlayerInput { flags: 0u8 }, State.Play))
+    rig.tick_n(4)
+    displays(mut rig, p, 0, c.outlined)
+    check(mut rig, "block 0 -60 2 air")
+    for line in c.after { check(mut rig, line) }
 }
 
 pub fn main() {
@@ -132,6 +203,52 @@ pub fn main() {
             check(mut rig, "items entity Steve weapon.mainhand diamond_axe[minecraft:damage=6]")
             if variable("APPLES") != none { check(mut rig, #"entity @e[type=item,nbt={Item:{id:"minecraft:golden_apple"}}]"#) }
         }
+    }
+    if variable("DEFAULTS") != none {
+        var sequence = 10
+        for c in cases() {
+            chop(mut rig, p, peer, c, sequence)
+            sequence += 1
+        }
+        // Breaking the dirt under the trunk right after, as while holding the button, drops the queue. The rest still falls.
+        rig.console("fill -5 -60 1 5 -45 5 air")
+        let trees = cases()
+        for line in trees[0].build { rig.console(line) }
+        rig.console("item replace entity Steve weapon.mainhand with diamond_axe")
+        rig.tick_n(8)
+        rig.send(p, packet(ServerboundPlayerInput { flags: 32u8 }, State.Play))
+        rig.tick_n(9)
+        rig.send(p, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 0, y: -60, z: 2 }, direction: 2u8, sequence: 40 }, State.Play))
+        rig.tick_n(3)
+        check(mut rig, "block 0 -31 2 spruce_log")
+        rig.send(p, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 0, y: -61, z: 2 }, direction: 1u8, sequence: 41 }, State.Play))
+        rig.tick_n(45)
+        rig.accept_pending(p)
+        unfaulted(mut rig, "second break during a chop")
+        check(mut rig, "block 0 -61 2 air")
+        check(mut rig, "block 0 -31 2 air")
+        check(mut rig, "block 1 -31 3 air")
+        rig.console("setblock 0 -61 2 grass_block")
+        rig.send(p, packet(ServerboundPlayerInput { flags: 0u8 }, State.Play))
+        rig.tick_n(4)
+
+        // Looking up the trunk drops the outline of the logs below and keeps the others.
+        rig.console("fill -5 -60 1 5 -45 5 air")
+        rig.console("fill 0 -60 2 0 -55 2 oak_log")
+        rig.console("fill -1 -54 1 1 -54 3 oak_leaves[distance=1,persistent=false]")
+        rig.console("item replace entity Steve weapon.mainhand with diamond_axe")
+        rig.tick_n(8)
+        rig.clients[p].play_bytes = some([])
+        rig.send(p, packet(ServerboundPlayerInput { flags: 32u8 }, State.Play))
+        rig.tick_n(9)
+        displays(mut rig, p, 6, 0)
+        rig.send(p, packet(ServerboundMovePlayerRot { y_rot: 0.0f32, x_rot: -10.0f32, flags: 1u8 }, State.Play))
+        rig.tick_n(6)
+        displays(mut rig, p, 0, 1)
+        // Dying while crouched ends the preview without faults.
+        rig.console("kill Steve")
+        rig.tick_n(40)
+        unfaulted(mut rig, "death while crouched")
     }
     stopped(mut rig)
     print("Timber integration passed\n")

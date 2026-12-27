@@ -1,2 +1,3 @@
 [plugins.timber]
 grant = ["virtual", "persistence", "mine_as_player", "mine_from_origin"]
+mining-origin-radius = 64

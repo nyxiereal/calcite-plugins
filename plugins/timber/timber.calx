@@ -9,6 +9,7 @@ import std.nbt.{Tag}
 pub struct Timber {
     config: Config
     preview: Preview
+    standing: Standing
     control: Control
     clear: Clear
     aim: Aim
@@ -23,11 +24,13 @@ pub struct Config {
     pub preview: bool = true
     pub enabled: bool = true
     pub require_axe: bool = true
-    pub max_logs: i32 = 64
+    pub max_logs: i32 = 256
+    pub max_distance: i32 = 64
     pub min_leaves: i32 = 3
-    pub max_leaves: i32 = 256
+    pub max_leaves: i32 = 512
     pub reserve_durability: i32 = 1
     pub logs_per_food: i32 = 10
+    pub max_food: i32 = 6
     pub fast_decay: bool = true
     pub apple_percent: i32 = 1
 }
@@ -39,7 +42,6 @@ pub struct Job {
     pub player: Uuid
     pub offset: i32
     pub cut: List<BlockPos>
-    pub species: String
 }
 
 @nbt
@@ -48,9 +50,18 @@ pub struct Bonus {
     pub leaves: List<BlockPos>
 }
 
-fn species_of(name: String) -> String? {
-    for s in ["oak", "dark_oak", "birch", "spruce", "jungle", "acacia", "mangrove", "cherry", "pale_oak"] {
-        if name.starts_with("minecraft:{s}_log[") { return some(String(s)) }
+// A state's block, as in "minecraft:oak_log" of "minecraft:oak_log[axis=y]".
+fn block_of(state: String) -> String {
+    return state.split("[")[0].copy()
+}
+
+// The wood of a trunk block, shared by its logs and its bark blocks. Stripped wood counts as a wood
+// of its own, so a chop doesn't spread from a tree into stripped beams.
+fn wood_of(state: String) -> String? {
+    let block = block_of(state)
+    if block.ends_with(":mushroom_stem") { return none }
+    for end in ["_log", "_wood", "_stem", "_hyphae"] {
+        if block.ends_with(end) { return some(block.trim_suffix(end)) }
     }
     return none
 }
@@ -67,40 +78,105 @@ fn shift(a: BlockPos, x: i32, y: i32, z: i32) -> BlockPos {
     return BlockPos { x: a.x + x, y: a.y + y, z: a.z + z }
 }
 
-fn leaf(name: String, species: String) -> bool {
-    return name.starts_with("minecraft:{species}_leaves[") and name.contains("persistent=false")
+// Whether a state is a leaf block that grew, not one a player placed.
+fn leaf(state: String) -> bool {
+    return block_of(state).ends_with("_leaves") and state.contains("persistent=false")
+}
+
+// Leaves whose decay can drop the bonus apple.
+fn fruiting(state: String) -> bool {
+    return state.starts_with("minecraft:oak_leaves[") or state.starts_with("minecraft:dark_oak_leaves[")
 }
 
 fn key(p: BlockPos) -> i64 {
     return (i64(p.x) << 38) | ((i64(p.z) & 67108863) << 12) | (i64(p.y) & 4095)
 }
 
+// The logs of a player's latest chop. Calcite drops a chop's queued logs when the player breaks
+// another block themselves, as while holding the button, so the next break queues them again.
+@session(per: Owner.Player)
+pub struct Standing {
+    pub world: i64 = 0
+    pub until: i64 = 0
+    pub logs: List<BlockPos> = []
+    pub states: List<i32> = []
+    pub parents: List<i32> = []
+}
+
+// Adds the logs of `old` that still stand to `targets`, each under its old parent if that stands too.
+fn resume(ctx: RegionCtx, world: World, root: BlockPos, old: Standing, targets: mut List<BreakTarget>) {
+    var places = Map<i64, u32>()
+    places.insert(key(root), 0u32)
+    for i in 0..targets.len() { places.insert(key(targets[i].pos), u32.wrap(i + 1)) }
+    var moved = List<u32>()
+    for i in 0..old.logs.len() {
+        let pos = old.logs[i]
+        if let place = places.find(key(pos)) {
+            moved.push(place)
+            continue
+        }
+        let ok(id) = ctx.block_get(world, pos) else {
+            moved.push(0)
+            continue
+        }
+        if id != u32.wrap(old.states[i]) or targets.len() >= 1024 {
+            moved.push(0)
+            continue
+        }
+        let parent = old.parents[i]
+        targets.push(BreakTarget { pos: pos, expected: id, parent: if parent > 0 { moved[usize.wrap(parent - 1)] } else { 0u32 } })
+        moved.push(u32.wrap(targets.len()))
+    }
+}
+
 @on("player_mined")
 pub fn mined(ctx: RegionCtx, e: Event) ! AbiError {
     let Tag.Byte(secondary) = e.fields["secondary"] else return
     let Tag.Int(flags) = e.fields["input_flags"] else return
-    if secondary != 0 or flags & 32 == 0 { return }
-    let Tag.Int(state) = e.fields["state"] else return
-    let species = species_of(try ctx.block_state_name(u32.wrap(state))) else return
+    if secondary != 0 { return }
     let p = e.player("player") else return
+    let Tag.Long(raw) = e.fields["world"] else return
+    let now = try ctx.server_tick()
+    let remembers = try ctx.has_capability(CAP_PERSISTENCE)
+    let old = if remembers { try Standing.of(ctx, p) } else { Standing {} }
+    let unfinished = old.world == raw and now < old.until
+    if flags & 32 == 0 and not unfinished { return }
     let cfg = try Config.get(ctx)
     if not cfg.enabled or (cfg.require_axe and not (try axe(ctx, p))) { return }
-    let Tag.Long(raw) = e.fields["world"] else return
+    let Tag.Int(state) = e.fields["state"] else return
     let Tag.Long(origin) = e.fields["origin"] else return
     let Tag.IntArray(pos) = e.fields["pos"] else return
     let world = World { raw: u64.wrap(raw) }
     let root = BlockPos { x: pos[0], y: pos[1], z: pos[2] }
-    if cfg.preview and (try ctx.has_capability(CAP_PERSISTENCE)) {
+    var targets = List<BreakTarget>()
+    if flags & 32 != 0 {
+        if let wood = wood_of(try ctx.block_state_name(u32.wrap(state))) { targets = try tree(ctx, world, root, wood, cfg) }
+    }
+    if unfinished { resume(ctx, world, root, old, mut targets) }
+    if remembers and cfg.preview {
         var view = try Preview.of(ctx, p)
         if view.refresh != 0 {
             hide(ctx, mut view)
             try view.put(ctx, p)
         }
     }
-    let targets = try tree(ctx, world, root, species, cfg)
     if targets.is_empty() { return }
     let ok(ticket) = queue_breaks(ctx, p, world, origin, targets, cfg.reserve_durability.max(0)) else return
-    let job = Job { player: try ctx.player_uuid(p), world: raw, ticket: ticket, offset: 0, cut: [root], species: species }
+    if remembers {
+        // Calcite mines up to 16 logs a tick for a player, and fewer while others chop too.
+        let ticks = i64.wrap(targets.len() / 16)
+        var left = Standing { world: raw, until: now + ticks * 2 + 10 }
+        for target in targets {
+            left.logs.push(target.pos)
+            left.states.push(i32.wrap(target.expected))
+            left.parents.push(i32.wrap(target.parent))
+        }
+        try left.put(ctx, p)
+        var view = try Preview.of(ctx, p)
+        view.quiet = now + ticks + 4
+        try view.put(ctx, p)
+    }
+    let job = Job { player: try ctx.player_uuid(p), world: raw, ticket: ticket, offset: 0, cut: [root] }
     _ = try Settle.after(ctx, TaskOn.Player(p), 2, 0, to_bytes(job.to_nbt()))
 }
 
@@ -122,7 +198,7 @@ pub fn settle(ctx: RegionCtx, captures: List<u8>) ! AbiError {
     let cfg = try Config.get(ctx)
     if cfg.logs_per_food > 0 {
         let food = try ctx.player_food(p)
-        let cost = f32.nearest(i32.wrap(job.cut.len())) / f32.nearest(cfg.logs_per_food)
+        let cost = (f32.nearest(i32.wrap(job.cut.len())) / f32.nearest(cfg.logs_per_food)).min(f32.nearest(cfg.max_food.max(0)))
         let left = food.saturation - cost
         let loss = if left < 0.0f32 { i32.saturate(-left + 0.99999f32) } else { 0 }
         try ctx.player_set_food(p, (food.food - loss).max(0), left.max(0.0f32))
@@ -137,7 +213,7 @@ pub fn decay(ctx: RegionCtx, captures: List<u8>) ! AbiError {
     let ok(job) = Job.from_nbt(try from_bytes(captures)) else return
     let world = World { raw: u64.wrap(job.world) }
     let cfg = try Config.get(ctx)
-    let chance = if job.species == "oak" or job.species == "dark_oak" { cfg.apple_percent.max(0).min(100) } else { 0 }
+    let chance = cfg.apple_percent.max(0).min(100)
     var queue = job.cut.copy()
     var seen = SortedMap<i64, bool>()
     var hits = List<BlockPos>()
@@ -153,10 +229,10 @@ pub fn decay(ctx: RegionCtx, captures: List<u8>) ! AbiError {
             let ok(id) = ctx.block_get(world, b) else continue
             if id == 0 { continue }
             let name = try ctx.block_state_name(id)
-            if not leaf(name, job.species) or not name.contains("distance=7") { continue }
+            if not leaf(name) or not name.contains("distance=7") { continue }
             if let err(_) = ctx.block_decay_leaves(world, b, id) { continue }
             queue.push(b)
-            if chance > 0 and (try ctx.random_u64()) % 100 < u64.wrap(chance) { hits.push(b) }
+            if chance > 0 and fruiting(name) and (try ctx.random_u64()) % 100 < u64.wrap(chance) { hits.push(b) }
             if queue.len() >= limit { break }
         }
     }
@@ -185,11 +261,15 @@ pub fn reward(ctx: RegionCtx, captures: List<u8>) ! AbiError {
     }
 }
 
-fn tree(ctx: RegionCtx, world: World, root: BlockPos, species: String, cfg: Config) -> List<BreakTarget> ! AbiError {
+fn tree(ctx: RegionCtx, world: World, root: BlockPos, wood: String, cfg: Config) -> List<BreakTarget> ! AbiError {
     var logs: List<BlockPos> = [root]
     var targets = List<BreakTarget>()
-    var seen = SortedMap<i64, bool>()
-    seen.insert(key(root), true)
+    var seen = Set<i64>()
+    seen.insert(key(root))
+    // Whether each state seen is the tree's wood, and whether it's a natural leaf.
+    var kinds = Map<u32, (bool, bool)>()
+    let most = usize.wrap(cfg.max_logs.max(1).min(1024))
+    let reach = cfg.max_distance.max(1).min(64)
     var leaves = 0
     var tall = false
     var i = 0usize
@@ -200,17 +280,22 @@ fn tree(ctx: RegionCtx, world: World, root: BlockPos, species: String, cfg: Conf
             for dx in (-1)..2 {
                 for dz in (-1)..2 {
                     let b = shift(a, dx, dy, dz)
-                    if seen.get(key(b)) != none { continue }
-                    seen.insert(key(b), true)
+                    if seen.contains(key(b)) { continue }
+                    seen.insert(key(b))
                     let ok(id) = ctx.block_get(world, b) else return []
                     if id == 0 { continue }
-                    let name = try ctx.block_state_name(id)
-                    if leaf(name, species) { leaves += 1 }
-                    if not name.starts_with("minecraft:{species}_log[") { continue }
+                    let (trunk, green) = if let known = kinds.find(id) { known } else {
+                        let name = try ctx.block_state_name(id)
+                        let kind = (if let w = wood_of(name) { w == wood } else { false }, leaf(name))
+                        kinds.insert(id, kind)
+                        kind
+                    }
+                    if green { leaves += 1 }
+                    if not trunk { continue }
                     let x = b.x - root.x
                     let y = b.y - root.y
                     let z = b.z - root.z
-                    if logs.len() >= usize.wrap(cfg.max_logs.max(1).min(128)) or x * x + y * y + z * z > 256 { return [] }
+                    if logs.len() >= most or x * x + y * y + z * z > reach * reach { return [] }
                     if y >= 2 { tall = true }
                     logs.push(b)
                     targets.push(BreakTarget { pos: b, expected: id, parent: u32.wrap(i) })
@@ -231,6 +316,8 @@ pub struct Preview {
     pub world: i64 = 0
     pub root: i64 = 0
     pub refresh: i64 = 0
+    // The tick until which a chop under way keeps the outline off.
+    pub quiet: i64 = 0
 }
 
 fn hide(ctx: RegionCtx, view: mut Preview) {
@@ -283,7 +370,16 @@ fn crossing(v: f64, d: f64) -> f64 {
     return (v.floor() + (if d > 0.0 { 1.0 } else { 0.0 }) - v) / d
 }
 
-fn ray(ctx: RegionCtx, w: World, at: Location) -> (BlockPos, String)? {
+// Plants and thin covers that often stand between a player and a trunk without hiding it.
+fn thin(state: String) -> bool {
+    let block = block_of(state)
+    for end in ["air", ":water", "grass", "fern", "vine", "vines", "vines_plant", "_bush", "leaf_litter", "_carpet", ":snow", "_petals", "wildflowers", "_roots", "_sapling"] {
+        if block.ends_with(end) { return true }
+    }
+    return false
+}
+
+fn ray(ctx: RegionCtx, w: World, at: Location) -> (BlockPos, u32, String)? {
     let yaw = f64(at.yaw) * PI / 180.0
     let pitch = f64(at.pitch) * PI / 180.0
     let x = -sin(yaw) * cos(pitch)
@@ -308,18 +404,35 @@ fn ray(ctx: RegionCtx, w: World, at: Location) -> (BlockPos, String)? {
         let ok(id) = ctx.block_get(w, b) else return none
         if id == 0 { continue }
         let ok(name) = ctx.block_state_name(id) else return none
-        if name.starts_with("minecraft:water[") or name == "minecraft:cave_air" { continue }
-        let species = species_of(name) else return none
-        return some((b, species))
+        if thin(name) { continue }
+        let wood = wood_of(name) else return none
+        return some((b, id, wood))
     }
     return none
 }
 
-fn display(ctx: RegionCtx, p: Player, dimension: String, pos: BlockPos, species: String) -> i64 ! AbiError {
+fn display(ctx: RegionCtx, p: Player, dimension: String, pos: BlockPos, state: u32) -> i64 ! AbiError {
+    let name = try ctx.block_state_name(state)
     var block = LinkedMap<String, Tag>()
-    block.insert("Name", Tag.String("minecraft:{species}_log"))
+    block.insert("id", Tag.String(block_of(name)))
+    var properties = LinkedMap<String, Tag>()
+    let parts = name.split("[")
+    if parts.len() > 1 {
+        for pair in parts[1].trim_suffix("]").split(",") {
+            let sides = pair.split("=")
+            if sides.len() == 2 { properties.insert(sides[0].copy(), Tag.String(sides[1].copy())) }
+        }
+    }
+    block.insert("properties", Tag.Compound(properties))
+    // A little smaller than the log, so its faces stay inside it and only the outline shows.
+    var shape = LinkedMap<String, Tag>()
+    shape.insert("translation", Tag.List([Tag.Float(0.01f32), Tag.Float(0.01f32), Tag.Float(0.01f32)]))
+    shape.insert("scale", Tag.List([Tag.Float(0.98f32), Tag.Float(0.98f32), Tag.Float(0.98f32)]))
+    shape.insert("left_rotation", Tag.List([Tag.Float(0.0f32), Tag.Float(0.0f32), Tag.Float(0.0f32), Tag.Float(1.0f32)]))
+    shape.insert("right_rotation", Tag.List([Tag.Float(0.0f32), Tag.Float(0.0f32), Tag.Float(0.0f32), Tag.Float(1.0f32)]))
     var data = LinkedMap<String, Tag>()
     data.insert("block_state", Tag.Compound(block))
+    data.insert("transformation", Tag.Compound(shape))
     data.insert("Glowing", Tag.Byte(1))
     data.insert("glow_color_override", Tag.Int(16763904))
     var spec = LinkedMap<String, Tag>()
@@ -335,6 +448,13 @@ fn display(ctx: RegionCtx, p: Player, dimension: String, pos: BlockPos, species:
     return i64.wrap(obj.raw)
 }
 
+// Whether the player still crouches. A dead player's entity is gone until they respawn.
+fn crouching(ctx: RegionCtx, p: Player) -> bool {
+    let ok(entity) = ctx.player_entity(p) else return false
+    let ok(now) = ctx.entity_snapshot(entity) else return false
+    return now.flags & 2 != 0
+}
+
 @task
 pub fn aim(ctx: RegionCtx, captures: List<u8>) ! AbiError {
     let ok(uuid) = Uuid.from_nbt(try from_bytes(captures)) else return
@@ -342,30 +462,37 @@ pub fn aim(ctx: RegionCtx, captures: List<u8>) ! AbiError {
     var view = try Preview.of(ctx, p)
     if view.task_id == 0 { return }
     let cfg = try Config.get(ctx)
-    if not cfg.enabled or not cfg.preview or (try ctx.entity_snapshot(try ctx.player_entity(p))).flags & 2 == 0 {
+    if not cfg.enabled or not cfg.preview or not crouching(ctx, p) {
         try stop(ctx, p)
         return
     }
+    let now = try ctx.server_tick()
+    if now < view.quiet { return }
     let at = try ctx.player_location(p)
     let w = World { raw: at.world }
     let eligible = (try ctx.player_game_mode(p)) == GAME_MODE_SURVIVAL and (not cfg.require_axe or (try axe(ctx, p)))
     let hit = if eligible { ray(ctx, w, at) } else { none }
-    let (root, species) = hit else {
+    let (root, state, wood) = hit else {
         if view.refresh != 0 {
             hide(ctx, mut view)
             try view.put(ctx, p)
         }
         return
     }
-    let now = try ctx.server_tick()
     if view.world == i64.wrap(w.raw) and view.root == key(root) and now < view.refresh { return }
-    let targets = try tree(ctx, w, root, species, cfg)
+    let targets = try tree(ctx, w, root, wood, cfg)
     var keys: List<i64> = [key(root)]
     for target in targets { keys.push(key(target.pos)) }
     if view.world == i64.wrap(w.raw) and view.positions == keys {
         view.refresh = now + 20
         try view.put(ctx, p)
         return
+    }
+    // Logs that stay selected keep their displays. Handles pair up with positions one to one.
+    var kept = Map<i64, i64>()
+    if view.world == i64.wrap(w.raw) and view.handles.len() == view.positions.len() {
+        for n in 0..view.handles.len() { kept.insert(view.positions[n], view.handles[n]) }
+        view.handles = []
     }
     hide(ctx, mut view)
     view.positions = keys
@@ -374,15 +501,24 @@ pub fn aim(ctx: RegionCtx, captures: List<u8>) ! AbiError {
     view.refresh = now + 20
     if not targets.is_empty() {
         let dim = try ctx.world_name(w)
-        var positions: List<BlockPos> = [root]
-        for target in targets { positions.push(target.pos) }
-        for pos in positions {
-            let ok(h) = display(ctx, p, dim, pos, species) else {
+        var logs: List<(BlockPos, u32)> = [(root, state)]
+        for target in targets { logs.push((target.pos, target.expected)) }
+        for (pos, id) in logs {
+            if let h = kept.remove(key(pos)) {
+                view.handles.push(h)
+                continue
+            }
+            let ok(h) = display(ctx, p, dim, pos, id) else {
+                // Out of room for displays. Try again with the next refresh, not on every sample.
                 hide(ctx, mut view)
+                view.refresh = now + 20
                 break
             }
             view.handles.push(h)
         }
+    }
+    for (_, h) in kept {
+        if let err(_) = ctx.virtual_destroy(VirtualObject { raw: u64.wrap(h) }) { continue }
     }
     try view.put(ctx, p)
 }
