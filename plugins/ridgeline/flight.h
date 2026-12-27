@@ -85,7 +85,7 @@ static void follow(uint64_t ctx, int64_t tick) {
         for (unsigned i = 0; i < JOBS; i++) {
             Pending *q = &queue[i];
             if (q->job.player && q->world == world && q->job.type == REQUEST && !q->job.sync &&
-                q->checked && !q->version && !needs_live(q->job.pos)) {
+                q->checked >= NO_FILE && !q->version && !needs_live(q->job.pos)) {
                 put(coordinate(q->job.pos >> 8), 4);
                 put(coordinate(q->job.pos >> 36), 4);
             }

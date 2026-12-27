@@ -60,14 +60,16 @@ Calcite creates `plugins/ridgeline/config.toml` on first load. Restart after edi
 | `generation_center_x`, `generation_center_z` | 0 | ±1875000 | That center, in Overworld chunks. Divided by 8 in the Nether |
 | `updates` | 1 | 0 or 1 | Tell clients about block changes |
 | `update_seconds` | 10 | 1 to 300 | How long to collect growth, fluids and command edits before sending them. Players' own edits go out within a second or so |
-| `requests_per_second` | 2 | 1 to 64 | DH sections per player and second, counted separately for new terrain and for sync checks. Also limits how many may wait |
+| `requests_per_second` | 2 | 1 to 64 | DH sections per player and second, counted separately for new terrain and for sync checks. Also limits how many may wait. Ridgeline shares the queue among DH clients actively loading terrain |
 | `slices_per_tick` | 24 | 1 to 96 | 16-block-high chunk slices sampled for DH per tick |
 | `columns_per_tick` | 4 | 1 to 16 | Chunks read for Voxy per tick, shared by all Voxy players |
 | `compression` | 1 | 0 or 1 | Compress live terrain, with LZ4 for DH and Zstandard for Voxy |
 | `bandwidth` | 0 | 0 to 1000000 | KB/s per player and mod. 0 means no limit |
+| `default_bandwidth` | 0 | 0 to 1000000 | KB/s for clients that still have DH's default limit of 500 KB/s. 0 keeps their limit |
 | `total_bandwidth` | 0 | 0 to 1000000 | KB/s for all players together. 0 means no limit |
 | `cache_seconds` | 120 | 1 to 3600 | Reuse time for terrain in memory |
 | `anti_xray` | 0 | 0 or 1 | Set to 1 to send only the top of each column and omit beacon data |
+| `caves` | 1 | 0 or 1 | Set to 0 to simplify buried terrain in live Overworld DH sections. Voxy still receives full columns. Use `anti_xray` to hide buried blocks |
 | `level_prefix` | empty | Up to 63 letters, digits, `-` and `_` | Set a different one on each server behind a proxy, so DH keeps their terrain apart |
 | `server_key` | empty | Up to 63 letters, digits, `-` and `_` | Lets DH reuse its folder when the server's address changes |
 | `far_players` | 0 | 0 or 1 | Show LSS clients the players beyond their render distance. It reveals positions, so it is off |
@@ -114,7 +116,7 @@ Calcite stops a plugin call after 10 ms of processor time or 20 million instruct
 
 Calcite lets plugins hold 16 terrain tickets for 100 ticks by default, which limits how fast new terrain can generate. Raise `plugin-terrain-tickets` and lower `plugin-terrain-ready-ticks` in `calcite.properties` to go faster. This affects every plugin that reads terrain.
 
-- One DH section spans 16 chunks. Ridgeline samples one section at a time and queues up to 80. While requests wait, growth, fluids and commands get one update every two seconds, the oldest first. A client's sections are sent in order, and one with three on the way waits before more are sampled for it. A section that is being sampled times out after 600 ticks.
+- One DH section spans 16 chunks. Ridgeline samples one section at a time and queues up to 256. While requests wait, growth, fluids and commands get one update every two seconds, the oldest first. A client's sections are sent in order, and one with three on the way waits before more are sampled for it. A section that is being sampled times out after 600 ticks.
 - The memory caches hold 128 DH sections and 1,024 Voxy columns, in 16 MiB each.
 - Ridgeline remembers the last change of up to 32,768 chunks. The record is saved when the server stops cleanly. After a crash, clients check their terrain again.
 - Up to 256 players can have a session. A client may send 128 messages per tick.
@@ -128,6 +130,11 @@ Calcite can generate the area around a player in parallel. For a 256-chunk radiu
 
 Build the cache from a saved copy of that Overworld. The helper needs zlib, libzstd and a native Clang toolchain. Set `REGION` to the copy's `dimensions/minecraft/overworld/region` directory and `SERVER` to the Calcite server directory. Use a fresh destination for each build. For a world kept by the Aragonite storage plugin, set `REGION` to the copy's `dimensions/minecraft/overworld/storage/aragonite`, and look for `r.*.arag` below. The native helper compresses each of the eight DH arrays as an independent Zstandard frame. A 256-chunk test area took about 1.4 GiB. Actual size depends on the terrain. Files for Voxy hold the 16 chunk columns of a section and come on top.
 
+Before running the baker, choose how to handle caves and world edits.
+
+- The baker simplifies buried terrain by default. Set `caves = 0` for matching live DH sections. To keep full caves instead, keep `caves = 1` and export `BAKE_CAVES=1` before running the baker or starting `flight.py`. Rebuild existing files when changing modes.
+- For a snapshot of a running world, export `BAKE_SINCE` with the server's last start time and `BAKE_COPIED` with the snapshot time, both in Unix seconds. This lets Ridgeline detect edits since the snapshot. Leave both unset for a stopped world.
+
 ```sh
 set -eu
 make build/bake
@@ -140,9 +147,11 @@ if [ -d "$files/baked" ]; then mv "$files/baked" "$stage.previous"; fi
 mv "$stage" "$files/baked"
 ```
 
+Growth and fluids don't remove a prepared file. Ridgeline sends the file at once and a fresh copy soon after. A player's edit removes the file, and the next live copy of the section replaces it.
+
 For a local server, set `baked_overworld = 1` and `requests_per_second = 64`. Set `generationRequestRateLimit = 64` in the DH client config. Restart Calcite and the client. DH still requests new terrain out to `radius`. This mode limits sync checks on reconnect to 24 chunks and four requests per second at most so new terrain can load first.
 
-Ridgeline reads up to four files per tick and sends them as they are. It saves live DH samples on a cache miss and removes affected files after block edits. Sections with active beacons or more than 1 MiB of data use live chunks. The disk cache persists across restarts and grows with exploration. Delete it with Calcite stopped to reclaim space. Clear or rebuild it after a world replacement or an offline edit, and after command edits if `action_audit` is not granted. The files identify a position, so a cache from another world can send the wrong terrain.
+Ridgeline reads up to 12 files per tick, at most six ahead for each player, and sends them as they are. It saves live DH samples on a cache miss. Sections with active beacons or more than 1 MiB of data use live chunks. The disk cache persists across restarts and grows with exploration. Delete it with Calcite stopped to reclaim space. Clear or rebuild it after a world replacement or an offline edit, and after command edits if `action_audit` is not granted. The files identify a position, so a cache from another world can send the wrong terrain.
 
 ## Follow moving players
 

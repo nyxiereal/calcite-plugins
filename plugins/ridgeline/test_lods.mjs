@@ -588,6 +588,7 @@ const tests = {
       const warned = (sim.log ?? []).filter(l => l.startsWith('Calcite stopped a call')).length
       assert.equal(warned, restart === 'fault' ? 1 : 0)
       const after = read(sim, a), lost = only(after, 'error')
+      assert.equal(only(after, 'config').length, 1, 'the client hears the current settings')
       assert(lost.every(e => e.code === 0))
       assert.deepEqual([...before, ...lost.map(e => e.future)].sort(), [50, 51, 52, 53, 54, 55], 'every request has one answer')
       // The client doesn't say hello again.
@@ -657,7 +658,8 @@ const tests = {
     const files = new Map([[path, file(time)], ['baked/0000000000000006', byte(0)]])
     const edited = serve(files, 3, sim => { sim.edit(1n, 17, 64, 33); sim.run(2) })
     assert.equal(edited.zstd, 0)
-    assert.equal(files.size, 0)
+    // Its other columns are still good, so growth doesn't delete the file.
+    assert.equal(files.size, 2)
     if (process.argv.includes('--bake')) {
       assert(existsSync('build/columns.bin'))
       const baked = readFileSync('build/columns.bin')
@@ -729,6 +731,14 @@ const tests = {
     say(quiet, e, 'far_player_prefs', byte(1), uvar(0), uvar(0), byte(1), uvar(0))
     quiet.run(30)
     assert.deepEqual(read(quiet, e).map(m => m.kind), ['session_config'])
+  },
+
+  'Only the default DH bandwidth can be overridden, within the server limit'() {
+    const sim = new Sim('default_bandwidth = 1200\nbandwidth = 1000\n'), p = sim.join('A')
+    for (const [bandwidth, expected] of [[500, 1000], [300, 300], [700, 700]]) {
+      config(sim, p, { bandwidth })
+      assert.equal(one(read(sim, p), 'config').bandwidth, expected)
+    }
   },
 
   'DH session config takes the lower limit of both sides'() {
@@ -834,6 +844,46 @@ const tests = {
     assert.deepEqual(only(coarse, 'error').map(e => [e.future, e.code]).sort(), [[5, 3], [6, 2]])
   },
 
+  'Growth does not hold up a prepared DH file, and a fresh copy follows'() {
+    const settings = 'baked_overworld = 1\nupdate_seconds = 1\n', path = 'baked/0000000000000006'
+    const start = files => {
+      const sim = new Sim(settings, { files }), p = sim.join('A')
+      sim.chunks = () => land
+      config(sim, p)
+      sim.run(2)
+      return [sim, p]
+    }
+    const time = b => Number(b.readBigInt64BE(b.length - 8)), files = new Map()
+    const [first, a] = start(files)
+    ask(first, a, 1, 0, 0)
+    first.run(60)
+    one(read(first, a), 'response')
+    const before = time(files.get(path))
+    const [sim, p] = start(files)
+    sim.now = first.now + 10_000
+    sim.run(2)
+    sim.take(p)
+    const reads = sim.reads
+    sim.edit(1n, 8, 64, 8)
+    sim.run(2)
+    assert(files.has(path))
+    ask(sim, p, 2, 0, 0)
+    sim.run(6)
+    assert.equal(one(read(sim, p), 'response').future, 2)
+    assert.equal(sim.reads, reads)
+    sim.run(120)
+    assert(only(read(sim, p), 'update').length > 0)
+    assert(time(files.get(path)) > before)
+    // The new copy needs no refresh.
+    sim.run(200)
+    sim.take(p)
+    ask(sim, p, 3, 0, 0)
+    sim.run(100)
+    const again = read(sim, p)
+    assert.equal(one(again, 'response').future, 3)
+    assert.equal(only(again, 'update').length, 0)
+  },
+
   'Every DH player in range gets an update, and nobody else'() {
     const sim = new Sim('radius = 32\nupdate_seconds = 1\n')
     sim.chunks = () => land
@@ -886,6 +936,47 @@ const tests = {
     writeFileSync('build/lz4.bin', small)
   },
 
+  'caves = 0 drops what nobody sees from afar'() {
+    const get = settings => {
+      const sim = new Sim('compression = 0\n' + settings), p = sim.join('A')
+      sim.chunks = () => land
+      config(sim, p)
+      sim.run(2)
+      sim.take(p)
+      ask(sim, p, 1, 0, 0)
+      sim.run(100)
+      const got = read(sim, p)
+      one(got, 'response')
+      return cat(...only(got, 'split').map(s => s.bytes))
+    }
+    const all = get(''), seen = get('caves = 0\n'), names = b => new Set([...b.toString('latin1').matchAll(/_DH-BSW_(minecraft:[a-z_]+?)(?=_STATE_|[^a-z_])/g)].map(m => m[1]))
+    assert(seen.length < all.length, `${seen.length} of ${all.length}`)
+    assert(names(all).has('minecraft:diamond_ore') && !names(seen).has('minecraft:diamond_ore'))
+    for (const name of names(seen)) assert(names(all).has(name))
+    assert(names(seen).has('minecraft:water') && names(seen).has('minecraft:stone'))
+  },
+
+  'A forgotten client hears the settings, and a client without the mod hears nothing'() {
+    const sim = new Sim(), p = sim.join('A'), plain = sim.join('B')
+    config(sim, p)
+    sim.session.clear()
+    sim.take(p)
+    sim.fault()
+    sim.session.clear()
+    sim.run(3)
+    assert.equal(only(read(sim, p), 'config').length, 1)
+    assert.equal(sim.take(plain).length, 0)
+  },
+
+  'default_bandwidth replaces only the limit DH comes with'() {
+    const limit = bandwidth => {
+      const sim = new Sim('default_bandwidth = 1500\n'), p = sim.join('A')
+      config(sim, p, { bandwidth })
+      return one(read(sim, p), 'config').bandwidth
+    }
+    assert.deepEqual([500, 499, 100, 3000].map(limit), [1500, 499, 100, 3000])
+  },
+
   'Terrain that keeps changing still reaches a DH client with a low bandwidth limit'() {
     const sim = new Sim('requests_per_second = 20\nslices_per_tick = 96\nupdate_seconds = 1\n'), p = sim.join('A')
     sim.chunks = () => land
@@ -933,6 +1024,51 @@ const tests = {
       const expected = bytes / 50_000 * 20
       assert(ticks > expected * 0.8 && ticks < expected * 1.3 + 2, `${bytes} bytes in ${ticks} ticks with ${settings}`)
     }
+  },
+
+  'Many DH clients on prepared files share the queue and the bandwidth, and nothing is sampled live'() {
+    const settings = 'baked_overworld = 1\nrequests_per_second = 40\nradius = 256\ntotal_bandwidth = 400\n', files = new Map()
+    const first = new Sim(settings, { files }), a = first.join('A')
+    first.chunks = () => land
+    config(first, a)
+    first.run(2)
+    ask(first, a, 1, 0, 0)
+    first.run(60)
+    const made = files.get('baked/0000000000000006')
+    const sim = new Sim(settings, { files, now: first.now + 10_000 })
+    sim.chunks = () => land
+    const players = Array.from({ length: 12 }, (_, i) => sim.join('P' + i))
+    for (const p of players) config(sim, p)
+    sim.run(210)
+    let asked = 0
+    for (const [i, p] of players.entries()) {
+      // Nobody loads terrain yet, so nobody has to share.
+      assert.equal(only(read(sim, p), 'config').at(-1).rate, 40)
+      for (let k = 0; k < 17; k++) {
+        const pos = section(i, k), file = Buffer.from(made)
+        pos.copy(file)
+        files.set('baked/' + pos.toString('hex'), file)
+        ask(sim, p, ++asked, i, k)
+      }
+    }
+    const reads = sim.reads, got = players.map(() => [])
+    const collect = ticks => { sim.run(ticks); players.forEach((p, i) => got[i].push(...read(sim, p))) }
+    // The first ticks go to whoever starts first.
+    collect(6)
+    const size = () => got.map(list => only(list, 'split').reduce((n, s) => n + s.bytes.length, 0)), early = size()
+    collect(20)
+    const bytes = size().map((n, i) => n - early[i])
+    assert(Math.min(...bytes) > 0.7 * Math.max(...bytes), `bytes ${bytes}`)
+    collect(Math.ceil(asked * made.length / 20_000) + 60)
+    for (const list of got) {
+      assert.equal(only(list, 'error').length, 0)
+      assert.equal(only(list, 'response').length, 17)
+      assert(only(list, 'config').some(c => c.rate === 17))
+    }
+    assert.equal(sim.reads, reads)
+    // Once they are done, the next one gets the whole rate again.
+    collect(250)
+    for (const list of got) assert.equal(only(list, 'config').at(-1).rate, 40)
   },
 
   'One DH player, one Voxy player and one plain player share a server'() {

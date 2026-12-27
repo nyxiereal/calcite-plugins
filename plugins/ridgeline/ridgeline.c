@@ -10,8 +10,10 @@
 #define MAX_PACKET (8u << 20)
 #define CACHE 128
 #define ARENA (16u << 20)
-#define JOBS 80
+#define JOBS 256
 #define FILE_LIMIT (1u << 20)
+#define READ_AHEAD 6 // Files read for one player before the first is sent. More would push each other out of the cache.
+#define NO_FILE 3    // Lookups of one section before it counts as missing.
 // Task and callback IDs. JOB to JOB + JOBS are DH sections, VOXY to VOXY + SESSIONS are players.
 #define REFRESH 0x52465348u
 #define SERVE 0x4c535300u
@@ -238,7 +240,7 @@ static void receive(uint64_t ctx, const uint8_t *p, unsigned n, int64_t tick) {
         if (s)
             s->dh = DH_CLOSED;
         if (s)
-            keep_session(ctx, s);
+            s->unsaved = 1;
         return;
     }
     Config c = config(ctx);
@@ -257,7 +259,7 @@ static void receive(uint64_t ctx, const uint8_t *p, unsigned n, int64_t tick) {
                                    .sync_rate = amount(v + 31),
                                    .bandwidth = amount(v + 35)};
             calcite_v1_player_connection(ctx, player, &s->conn);
-            keep_session(ctx, s);
+            s->unsaved = 1;
         }
         send_config(ctx, CURRENT, s, c);
     } else if (type == INIT && n >= 6 && read_be(p + 4, 2) == n - 6 && valid_level(p + 6, n - 6, 0)) {
@@ -300,7 +302,7 @@ static void receive(uint64_t ctx, const uint8_t *p, unsigned n, int64_t tick) {
         // A new session config on the same connection opens the session again.
         if (type == CLOSE && s) {
             s->dh = DH_NONE;
-            keep_session(ctx, s);
+            s->unsaved = 1;
         }
         unsigned slot = JOBS;
         for (unsigned i = 0; i < JOBS; i++) {
@@ -337,6 +339,7 @@ static void receive(uint64_t ctx, const uint8_t *p, unsigned n, int64_t tick) {
     }
 }
 
+#include "bury.h"
 #include "encode.h"
 #include "lz4.h"
 #include "column.h"
@@ -396,7 +399,8 @@ static Pending queue[JOBS];
 static uint64_t serial;
 static unsigned active = JOBS, chunk;
 static int64_t last_step = -1;
-static int reading, encoding, packing, dirty, late;
+#define BURY_COST 6000000
+static int reading, burying, encoding, packing, dirty, late;
 static int64_t begun;
 // An interrupted WASM call can leave persistent memory between two writes.
 static volatile int sampling;
@@ -433,6 +437,27 @@ static void answer_lost(uint64_t ctx, const Job *j) {
 
 static int after_fault(int64_t tick) { return !booted || tick < lost_until; }
 
+// A plugin can't send while it unloads, so the next instance answers what this one leaves behind.
+typedef struct {
+    uint64_t player;
+    uint32_t future, unused;
+} Lost;
+typedef struct {
+    uint64_t n;
+    Lost jobs[2 * JOBS];
+} Left;
+_Static_assert(sizeof(Left) + 13 <= RECORD, "a full record must fit");
+static Left left_over;
+
+static void leave(const Job *j) {
+    if (!j->player || j->type != REQUEST)
+        return;
+    for (unsigned i = 0; i < left_over.n; i++)
+        if (left_over.jobs[i].player == j->player && left_over.jobs[i].future == j->future)
+            return;
+    left_over.jobs[left_over.n++] = (Lost){j->player, j->future, 0};
+}
+
 // Runs on an instance's first tick, with the players online.
 static void resume(uint64_t ctx, const CalciteV1PlayerInfo *online, unsigned n, int64_t tick) {
     Work w;
@@ -446,8 +471,27 @@ static void resume(uint64_t ctx, const CalciteV1PlayerInfo *online, unsigned n, 
                        TEXT("Calcite stopped a call. Working in smaller steps for the next 5 minutes"));
     }
     keep_work(ctx, NULL);
-    for (unsigned i = 0; i < n; i++)
+    if (kept(ctx, CALCITE_V1_DATA_OWNER_GLOBAL, 0, (Text){TEXT("left")}, &left_over, sizeof left_over)) {
+        for (unsigned i = 0; i < left_over.n && i < 2 * JOBS; i++)
+            answer_lost(ctx, &(Job){.player = left_over.jobs[i].player, .future = left_over.jobs[i].future, .type = REQUEST});
+        left_over.n = 0;
+        calcite_v1_data_remove(ctx, CALCITE_V1_DATA_OWNER_GLOBAL, 0, CALCITE_V1_LIFETIME_SESSION, TEXT("left"));
+    }
+    Config c = config(ctx);
+    for (unsigned i = 0; i < n; i++) {
         resume_session(ctx, online[i].player, tick);
+        // The settings may have changed with the reload.
+        Session *s = session(online[i].player, 0, tick);
+        uint64_t conn;
+        if (s && s->dh == DH_READY && s->conn) {
+            s->world = online[i].world;
+            world_of(ctx, s->world);
+            send_config(ctx, s->conn, s, c);
+        } else if (c.dh && !s && online[i].player && !calcite_v1_player_connection(ctx, online[i].player, &conn)) {
+            // An older version may have forgotten this client. A client without DH isn't sent it.
+            send_config(ctx, conn, NULL, c);
+        }
+    }
 }
 
 static int coordinate(uint64_t bits) { return (int)((bits & 0x0fffffff) ^ 0x08000000) - 0x08000000; }
@@ -642,10 +686,13 @@ static void enqueue(uint64_t ctx, Job *j, uint64_t world, int64_t tick) {
     uint64_t conn;
     if (calcite_v1_player_connection(ctx, j->player, &conn))
         return;
+    static int64_t swept = -1;
+    int sweep = swept != tick;
+    swept = tick;
     for (unsigned i = 0; i < JOBS; i++) {
         Pending *q = &queue[i];
         uint64_t live;
-        if (q->job.player && calcite_v1_player_connection(ctx, q->job.player, &live))
+        if (sweep && q->job.player && calcite_v1_player_connection(ctx, q->job.player, &live))
             finish(i);
         if (!q->job.player) {
             free_slot = i;
@@ -692,7 +739,11 @@ static void enqueue(uint64_t ctx, Job *j, uint64_t world, int64_t tick) {
         return;
     }
     unsigned rate = j->sync ? agreed.sync_rate : agreed.gen_rate;
-    if (request && (owned >= rate || !allow(j->player, tick, rate, j->sync))) {
+    Session *asking = session(j->player, 0, tick);
+    if (asking && request && !j->sync)
+        asking->dh_asked = tick;
+    // Each player waits for no more than a fair share, but fast answers may use the whole rate.
+    if (request && (owned >= rate || !allow(j->player, tick, j->sync ? rate : c.rate, j->sync))) {
         reject(ctx, conn, j->future, LIMITED);
         return;
     }
@@ -863,6 +914,15 @@ static int progress(uint64_t ctx, Pending *q, Config c, int64_t tick) {
         burn(DH, 32 * (all - budget));
         return result;
     }
+    if (burying) {
+        MARK("burying");
+        if (left < BURY_COST)
+            return 0;
+        bury();
+        burn(DH, BURY_COST);
+        burying = 0;
+        return 0;
+    }
     if (encoding) {
         MARK("encoding");
         // The last batch also writes the fixed part and the block names.
@@ -884,6 +944,7 @@ static int progress(uint64_t ctx, Pending *q, Config c, int64_t tick) {
         if (result <= 0)
             return result;
         if (chunk == 16) {
+            burying = !c.caves && !surface_only && IS(((Text){q->job.level, q->job.len}), "minecraft:overworld");
             // The oldest chunk decides what this copy may claim to contain.
             begin_encoding(q->job.pos, begun);
             encoding = 1;
@@ -897,7 +958,7 @@ static int progress(uint64_t ctx, Pending *q, Config c, int64_t tick) {
 static struct { uint64_t op, pos; } writes[8];
 
 static void save_file(uint64_t ctx, uint64_t pos) {
-    if (beams.n || saved > FILE_LIMIT || needs_live(pos))
+    if (beams.n || saved > FILE_LIMIT || dirty)
         return;
     for (unsigned i = 0; i < 8; i++) {
         if (writes[i].op)
@@ -906,24 +967,40 @@ static void save_file(uint64_t ctx, uint64_t pos) {
         if (!file_op(ctx, pos, CALCITE_V1_FILE_OP_WRITE, JOBS + i, &op, 0)) {
             writes[i].pos = pos;
             writes[i].op = op;
+            // The new file holds every change so far. Another one sets this again.
+            unsigned x = (pos >> 8) & 255, z = (pos >> 36) & 255;
+            edited[x][z / 32] &= ~(1u << (z % 32));
         }
         return;
     }
 }
 
-static int lookup(uint64_t ctx, Pending *q, unsigned i, int64_t tick) {
+// Whether the section may still come from a file.
+static int on_disk(const Pending *q, Config c) {
+    return q->checked < NO_FILE && q->job.type == REQUEST && !needs_live(q->job.pos) &&
+           disk_enabled(c, (Text){q->job.level, q->job.len});
+}
+
+// Whether enough files are already read for this player.
+static int read_ahead(const Pending *q) {
+    unsigned n = 0;
+    for (unsigned k = 0; k < JOBS && n < READ_AHEAD; k++)
+        n += queue[k].job.player == q->job.player && (queue[k].version || queue[k].file);
+    return n == READ_AHEAD;
+}
+
+static void lookup(uint64_t ctx, Pending *q, unsigned i, int64_t tick) {
     unsigned *left = file_budget(tick);
     if (!*left)
-        return 1;
+        return;
     --*left;
-    q->checked = 1;
+    q->checked++;
     uint64_t op;
     if (file_op(ctx, q->job.pos, CALCITE_V1_FILE_OP_READ, i, &op, 0))
-        return 0;
+        return;
     q->file = op;
     q->file_deadline = tick + 20;
     q->retry = tick + 12;
-    return 1;
 }
 
 static void recover_tasks(uint64_t ctx, int64_t tick) {
@@ -956,7 +1033,7 @@ static void recover_tasks(uint64_t ctx, int64_t tick) {
 #include "flight.h"
 #include "players.h"
 
-static void loaded(uint64_t ctx, unsigned i, unsigned n) {
+static void loaded(uint64_t ctx, unsigned i, unsigned n, int64_t tick) {
     uint64_t op;
     if (n != 8 || calcite_v1_invocation_input(ctx, (uint8_t *)&op, 8) != 8 || !op)
         return;
@@ -973,6 +1050,7 @@ static void loaded(uint64_t ctx, unsigned i, unsigned n) {
     if (!q->job.player || q->file != op)
         return;
     q->file = 0;
+    q->checked = NO_FILE;
     if (needs_live(q->job.pos))
         return;
     static uint8_t result[FILE_LIMIT + 19];
@@ -992,13 +1070,20 @@ static void loaded(uint64_t ctx, unsigned i, unsigned n) {
             return;
     World *w = world_of(ctx, q->world);
     int x = coordinate(q->job.pos >> 8) * 4, z = coordinate(q->job.pos >> 36) * 4;
-    for (unsigned k = 0; k < 16; k++)
-        if (known_change(w, x + k / 4, z + k % 4, timestamp / 1000))
-            return;
+    int old = 0;
+    for (unsigned k = 0; !old && k < 16; k++)
+        old = known_change(w, x + k / 4, z + k % 4, timestamp / 1000);
+    Config c = config(ctx);
+    if (old && !c.updates)
+        return;
+    if (old)
+        mark_stale(q->world, q->job.pos, q->job.player, tick + c.update_seconds * 20, 0);
     q->offset = 0;
     Entry *e = store(q->world, q->job.pos, data, len, timestamp, 0, NULL);
     e->cached_at = now;
+    e->old = old;
     q->version = e->version;
+    q->checked = 0; // Read it again if the cache drops it before it is sent.
 }
 
 static int still_waiting(uint64_t ctx, unsigned i, int64_t tick) {
@@ -1092,13 +1177,18 @@ static void step(uint64_t ctx, unsigned i, Job *j, int64_t tick) {
                 goto failed;
             return;
         }
-        if (q->file && tick >= q->file_deadline)
+        if (q->file && tick >= q->file_deadline) {
             q->file = 0;
+            q->checked = NO_FILE;
+        }
         // A queued miss can become a disk hit while another section is sampled.
         int retry = c.flight && q->retry && tick >= q->retry;
-        if (q->file || ((!q->checked || retry) && disk && j->type == REQUEST &&
-                        !needs_live(j->pos) && lookup(ctx, q, i, tick))) {
-            if (schedule(ctx, i, 1))
+        int look = on_disk(q, c) || (retry && disk && j->type == REQUEST && !needs_live(j->pos));
+        if (q->file || look) {
+            int full = !q->file && read_ahead(q);
+            if (!q->file && !full)
+                lookup(ctx, q, i, tick);
+            if (schedule(ctx, i, full ? 3 : 1))
                 goto failed;
             return;
         }
@@ -1120,7 +1210,7 @@ static void step(uint64_t ctx, unsigned i, Job *j, int64_t tick) {
         }
         // A newly arrived request must not jump ahead of a sleeping retry.
         for (unsigned k = 0; k < JOBS; k++) {
-            if (!queue[k].job.player || queue[k].order >= q->order || held_back(k, tick))
+            if (!queue[k].job.player || queue[k].order >= q->order || held_back(k, tick) || on_disk(&queue[k], c))
                 continue;
             if (!still_waiting(ctx, k, tick))
                 continue;
@@ -1134,7 +1224,7 @@ static void step(uint64_t ctx, unsigned i, Job *j, int64_t tick) {
         if (!q->started)
             q->deadline = tick + 600;
         q->started = 1;
-        chunk = reading = encoding = packing = count = dirty = late = beams.n = 0;
+        chunk = reading = burying = encoding = packing = count = dirty = late = beams.n = 0;
         begun = now;
         memset(slots, 0, sizeof slots);
         for (unsigned k = 0; k < 4096; k++)
@@ -1167,7 +1257,8 @@ static void step(uint64_t ctx, unsigned i, Job *j, int64_t tick) {
         }
         if (result) {
             MARK("delivery");
-            if (disk && q->checked)
+            // An edited section has no file any more, and this gives it a new one.
+            if (disk)
                 save_file(ctx, j->pos);
             Entry *e = store(q->world, j->pos, dto, saved, created, surface_only, &beams);
             active = JOBS;
@@ -1265,17 +1356,14 @@ static void touch(uint64_t ctx, World *w, int x, int z, int64_t tick, int urgent
         else
             late = 1;
     }
-    if (c.baked && IS(world_text(w), "minecraft:overworld")) {
-        static uint64_t removed[1024];
-        uint64_t *last = &removed[mix(pos, pos >> 32, 1) % 1024];
+    // Growth and fluids change land near players all the time. Its file stays, and whoever is sent it
+    // gets a fresh copy soon after.
+    if (c.baked && urgent && IS(world_text(w), "minecraft:overworld")) {
         unsigned sx = (pos >> 8) & 255, sz = (pos >> 36) & 255;
         edited[sx][sz / 32] |= 1u << (sz % 32);
-        if (urgent || *last != pos) {
-            *last = pos;
-            remove_file(ctx, pos, 0);
-            if (c.voxy)
-                remove_file(ctx, pos, 1);
-        }
+        remove_file(ctx, pos, 0);
+        if (c.voxy)
+            remove_file(ctx, pos, 1);
     }
     for (unsigned k = 0; k < CACHE; k++)
         if (cache[k].world == w->id && cache[k].pos == pos)
@@ -1424,6 +1512,27 @@ static void changed(uint64_t ctx, int64_t tick, unsigned n) {
     refresh(ctx, tick);
 }
 
+// Tells clients how many requests each may have waiting, so that they fit the queue together. DH also
+// asks for no more than that each second, so clients with all their terrain don't count.
+static void share_queue(uint64_t ctx, int64_t tick, Config c) {
+    static int64_t shared = -200;
+    unsigned clients = 0;
+    for (unsigned i = 0; i < SESSIONS; i++)
+        clients += sessions[i].player && sessions[i].dh == DH_READY && sessions[i].dh_asked &&
+                   tick - sessions[i].dh_asked < 200;
+    unsigned fair = clients ? JOBS / clients : JOBS;
+    fair = fair > 12 ? fair - 4 : 8; // Sync checks take up to four.
+    // One player who joins or leaves among many isn't worth a message to everyone.
+    unsigned now = fair < c.rate ? fair : c.rate, before = fair_share < c.rate ? fair_share : c.rate;
+    if (tick - shared < (now > before ? 200 : 20) || (now > before ? now - before : before - now) * 5 <= before)
+        return;
+    shared = tick;
+    fair_share = fair;
+    for (unsigned i = 0; i < SESSIONS; i++)
+        if (sessions[i].player && sessions[i].dh == DH_READY && sessions[i].conn)
+            send_config(ctx, sessions[i].conn, &sessions[i], c);
+}
+
 // Runs once per tick, outside any region.
 static void tick_all(uint64_t ctx, int64_t tick) {
     static CalciteV1PlayerInfo online[SESSIONS];
@@ -1447,6 +1556,8 @@ static void tick_all(uint64_t ctx, int64_t tick) {
         s->seen = tick;
         s->x = online[i].x;
         s->z = online[i].z;
+        if (s->unsaved)
+            keep_session(ctx, s);
         if (s->world != online[i].world) {
             s->world = online[i].world;
             s->roster_at = 0;
@@ -1456,6 +1567,7 @@ static void tick_all(uint64_t ctx, int64_t tick) {
                 send_config(ctx, s->conn, s, c);
         }
     }
+    share_queue(ctx, tick, c);
     voxy_players = plain_voxy = 0;
     uint64_t updater = 0;
     for (unsigned i = 0; i < SESSIONS; i++) {
@@ -1524,13 +1636,13 @@ int32_t calcite_v1_on_load(uint64_t ctx) {
     return rc;
 }
 int32_t calcite_v1_on_unload(uint64_t ctx) {
-    // A reload drops these requests.
+    left_over.n = 0;
     for (unsigned i = 0; i < JOBS; i++) {
-        if (inbox[i].job.player)
-            answer_lost(ctx, &inbox[i].job);
-        if (queue[i].job.player)
-            answer_lost(ctx, &queue[i].job);
+        leave(&inbox[i].job);
+        leave(&queue[i].job);
     }
+    if (left_over.n)
+        keep(ctx, CALCITE_V1_DATA_OWNER_GLOBAL, 0, (Text){TEXT("left")}, &left_over, sizeof left_over);
     save_stamps(ctx, 1);
     calcite_v1_data_remove(ctx, CALCITE_V1_DATA_OWNER_GLOBAL, 0, CALCITE_V1_LIFETIME_SESSION, TEXT("work"));
     return 0;
@@ -1609,7 +1721,7 @@ int32_t ridgeline_call(uint64_t ctx, uint32_t kind, uint64_t target, uint32_t n)
         if (target == FLIGHT)
             read_plan(ctx, n);
         else if (target < JOBS + 8)
-            loaded(ctx, target, n);
+            loaded(ctx, target, n, tick);
         else if (target >= LOADS && target < LOADS + LOADING)
             columns_loaded(ctx, target - LOADS, n, tick);
         return 0;

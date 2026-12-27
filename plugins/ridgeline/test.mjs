@@ -494,11 +494,16 @@ for (const mode of ['hit', 'old', 'missing', 'wrong position', 'bad length', 'ba
   }
   const hit = mode === 'hit' || mode === 'old'
   assert.equal(samples === start, hit, mode)
-  assert.deepEqual(operations, hit ? [0] : mode === 'edit' ? [0, 3] : [0, 1])
+  assert.deepEqual(operations, hit ? [0] : mode === 'edit' ? [0, 3, 1] : [0, 1])
   const expected = Buffer.from(split)
   if (mode === 'old') result.copy(expected, expected.length - 17, result.length - 17, result.length - 1)
   assert.deepEqual(sent.shift(), expected)
   assert.equal(sent.shift()[3], 8)
+  if (mode === 'edit') {
+    // The file written after the edit answers for the section again, until the next edit.
+    call(operation, writeCallback, 6)
+    assert.deepEqual(operations, [0, 3, 1])
+  }
   if (mode === 'missing') {
     columnFiles = 0
     call(event, 15n, 0)
@@ -553,6 +558,20 @@ if (process.argv.includes('--bake')) {
     trailer[1] = 0
     assert.deepEqual(Buffer.concat([...raw, trailer]), baked.subarray(0, -16))
     writeFileSync('build/compressed.bin', actual)
+    // A snapshot of a running world is only as current as its oldest saved chunk.
+    const env = { ...process.env, BAKE_SINCE: '1000', BAKE_COPIED: '2000', BAKE_CAVES: '1' }
+    for (const [saved, expected] of [[0, 1000], [900, 1000], [1500, 1500], [2500, 2000]]) {
+      const stage = mkdtempSync(dir + '/snapshot-')
+      mkdirSync(stage + '/voxy')
+      for (let i = 4096; i < 8192; i += 4) region.writeUInt32BE(3000, i)
+      region.writeUInt32BE(saved, 4096 + (4 * 32 + 28) * 4)
+      writeFileSync(file, region)
+      execFileSync('build/bake', [stage, file, '-1', '1'], { env })
+      const dh = readFileSync(stage + '/0000001fffffff06')
+      const voxy = readFileSync(stage + '/voxy/0000001fffffff06')
+      assert.equal(dh.readBigInt64BE(dh.length - 8), BigInt(expected * 1000))
+      assert.equal(voxy.readBigInt64BE(8), BigInt(expected * 1000))
+    }
     console.log('Anvil and live terrain match. Incomplete sections skipped.')
   } finally {
     rmSync(dir, {recursive: true})
@@ -593,17 +612,18 @@ assert.equal(limits.readUInt32BE(21), 64)
 assert.equal(limits.readUInt32BE(31), 24)
 assert.equal(limits.readUInt32BE(35), 4)
 operations.length = 0
-for (let id = 1; id <= 5; id++) {
+for (let id = 1; id <= 13; id++) {
   const b = Buffer.from(request)
   b.writeUInt32BE(id, 4)
   call(b)
   call(...job)
 }
-for (let i = 0; i < 5; i++) call(...tasks.shift())
-assert.equal(operations.length, 4)
+for (let i = 0; i < 13; i++) call(...tasks.shift())
+// The rest waits, or its files would leave the cache before they are sent.
+assert.equal(operations.length, 6)
 tick++
-for (let i = 0; i < 5; i++) call(...tasks.shift())
-assert.equal(operations.length, 5)
+for (let i = 0; i < 13; i++) call(...tasks.shift())
+assert.equal(operations.length, 6)
 call(Buffer.from('001100010000','hex'))
 call(...job)
 assert.equal(tasks.length, 0)
@@ -680,12 +700,14 @@ assert.equal(tasks.length, 0)
 call(...job)
 run()
 assert.deepEqual(sent.splice(0).map(b => b[3]), [6, 10, 8])
-for (let id = 1; id <= 81; id++) {
+for (let id = 1; id <= 257; id++) {
+  // One tick takes 128 messages.
+  if (id % 100 === 0) tick++
   const b = Buffer.from(request)
   b.writeUInt32BE(id, 4)
   call(b)
 }
-assert.deepEqual(sent.map(b => [b[3], b.readUInt32BE(4), b.readUInt32BE(8)]), [[6, 81, 0]])
+assert.deepEqual(sent.map(b => [b[3], b.readUInt32BE(4), b.readUInt32BE(8)]), [[6, 257, 0]])
 call(Buffer.from('001100010000', 'hex'))
 call(...job)
 job = undefined
@@ -816,6 +838,7 @@ assert.equal(wasm.calcite_v1_on_load(0n), 0)
 call(request)
 call(...job)
 tick++
+for (let i = 0; i < 3; i++, tick++) call(...tasks.shift()) // Calcite refuses to read the file.
 call(...tasks.shift()) // The first step prepares the tables, the second reads a chunk.
 tick++
 const firstSample = samples

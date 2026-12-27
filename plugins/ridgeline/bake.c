@@ -35,12 +35,16 @@ static void copy_nbt(Nbt *to, const uint8_t *data, size_t n) {
 static void take_chunk(void *chunks, int i, const uint8_t *nbt, size_t n) { copy_nbt((Nbt *)chunks + i, nbt, n); }
 #endif
 
+// When the chunks of the last region read were saved, in seconds, or 0 where the format doesn't say.
+static uint32_t saved_at[1024];
+
 // The only code that knows the region formats. Fills out[z * 32 + x] with the chunks marked in
 // `wanted`, or all 1,024 if it is NULL. Missing or damaged chunks stay empty. Free with free_region.
 static int read_region(const char *path, const uint8_t *wanted, Nbt out[1024]) {
     static uint8_t raw[sizeof snapshot], packed[256 * 4096];
-    uint8_t locations[4096], header[5];
+    uint8_t locations[4096], times[4096], header[5];
     memset(out, 0, 1024 * sizeof *out);
+    memset(saved_at, 0, sizeof saved_at);
     if (ends_with(path, ".arag")) {
 #ifdef ARAGONITE
         return !ag_read_chunks(path, wanted, take_chunk, out);
@@ -52,7 +56,10 @@ static int read_region(const char *path, const uint8_t *wanted, Nbt out[1024]) {
     FILE *file = fopen(path, "rb");
     if (!file)
         return 0;
-    int ok = fread(locations, 1, sizeof locations, file) == sizeof locations;
+    int ok = fread(locations, 1, sizeof locations, file) == sizeof locations &&
+             fread(times, 1, sizeof times, file) == sizeof times;
+    for (unsigned i = 0; ok && i < 1024; i++)
+        saved_at[i] = read_be(times + 4 * i, 4);
     for (unsigned i = 0; ok && i < 1024; i++) {
         unsigned sector = read_be(locations + 4 * i, 3);
         if ((wanted && !wanted[i]) || sector < 2 || fseek(file, (long)sector * 4096, SEEK_SET) ||
@@ -167,12 +174,29 @@ static void write_file(const char *dir, const char *part, uint64_t pos, const ui
     }
 }
 
+static int64_t seconds_from(const char *name, int64_t otherwise) {
+    const char *value = getenv(name);
+    return value ? atoll(value) : otherwise;
+}
+
+// The plugin distrusts a file older than a chunk's last change, so the time must not be later than
+// what the file holds. BAKE_COPIED is when a running server's region files were copied, in seconds.
+// BAKE_SINCE is when that server last started: all it had until then was saved.
+static int64_t held_until(unsigned i, int64_t now) {
+    int64_t copied = seconds_from("BAKE_COPIED", 0), since = seconds_from("BAKE_SINCE", 0), at = saved_at[i];
+    if (!copied || !at)
+        return copied ? since : now;
+    if (at < since)
+        at = since;
+    return at < copied ? at : copied;
+}
+
 // Writes `dir`/<position>, and `dir`/voxy/<position> if that directory exists.
 static int bake(const char *region, int sx, int sz, const char *dir, int level) {
     static Nbt chunks[1024];
     uint8_t wanted[1024] = {0};
     uint64_t pos = 6 | ((uint64_t)(sx & 0x0fffffff) << 8) | ((uint64_t)(sz & 0x0fffffff) << 36);
-    int64_t now = (int64_t)time(NULL) * 1000;
+    int64_t now = (int64_t)time(NULL), held = now;
     char voxy[1024];
     int ok = snprintf(voxy, sizeof voxy, "%s/voxy", dir) < (int)sizeof voxy, both = ok && !access(voxy, W_OK);
 #define REGION_INDEX(k) ((((sz * 4 + (k) % 4) & 31) * 32) + ((sx * 4 + (k) / 4) & 31))
@@ -180,6 +204,13 @@ static int bake(const char *region, int sx, int sz, const char *dir, int level) 
         wanted[REGION_INDEX(k)] = 1;
     if (!read_region(region, wanted, chunks))
         ok = 0;
+    for (int k = 0; k < 16; k++) {
+        int64_t until = held_until(REGION_INDEX(k), now);
+        held = until < held ? until : held;
+    }
+    if (held <= 0)
+        ok = 0;
+    now = held * 1000;
     count = beams.n = 0;
     memset(slots, 0, sizeof slots);
     for (unsigned k = 0; k < 4096; k++)
@@ -191,6 +222,8 @@ static int bake(const char *region, int sx, int sz, const char *dir, int level) 
     free_region(chunks);
     if (!ok)
         return 0;
+    if (!getenv("BAKE_CAVES"))
+        bury();
     begin_encoding(pos, now);
     unsigned budget = 100000000;
     if (encode_batch(pos, &budget) != 1)

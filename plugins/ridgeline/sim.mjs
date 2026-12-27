@@ -68,7 +68,9 @@ export class Sim {
   fault() { this.wasm = new WebAssembly.Instance(module, { calcite_v1: this.host() }).exports }
 
   reload() {
+    this.unloading = true
     this.wasm.calcite_v1_on_unload(0n)
+    this.unloading = false
     this.start()
   }
 
@@ -104,9 +106,12 @@ export class Sim {
       connection_player: (ctx, conn, out) => (assert.equal(conn, CURRENT), u64(out, this.sender)),
       player_connection: (ctx, id, out) => player(id) ? u64(out, 100n + id) : NOT_FOUND,
       custom_payload_send: (ctx, conn, p, n, data, size) => {
+        if (this.unloading) return -1
         const to = player(conn === CURRENT ? this.sender : conn - 100n), name = this.text(p, n)
         if (!to) return NOT_FOUND
         assert(this.channels.has(name), name)
+        // Calcite refuses a channel the client hasn't announced.
+        if (!to.mods?.has(name.split(':')[0])) return NOT_FOUND
         assert(size <= 1 << 20, 'Calcite refuses payloads over 1 MiB')
         this.sent?.(name, this.memory(data, size))
         to.got.push([name, Buffer.from(this.memory(data, size)), this.ticks])
@@ -246,6 +251,7 @@ export class Sim {
   say(player, channel, data) {
     this.sender = player.id
     this.channel = channel
+    ;(player.mods ??= new Set()).add(channel.split(':')[0])
     this.call(MESSAGE, 0n, data)
   }
 

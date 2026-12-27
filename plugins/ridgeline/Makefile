@@ -1,7 +1,7 @@
 include ../../common.mk
 
 CLANG ?= clang
-HEADERS := terrain.h session.h changes.h encode.h lz4.h column.h zframe.h lss.h flight.h players.h
+HEADERS := terrain.h session.h changes.h bury.h encode.h lz4.h column.h zframe.h lss.h flight.h players.h
 # The Aragonite plugin's source folder, for a baker that reads worlds it keeps too. Set it to
 # nothing for one that reads region files only.
 ARAGONITE ?= ../aragonite

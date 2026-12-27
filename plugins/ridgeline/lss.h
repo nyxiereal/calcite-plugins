@@ -179,7 +179,7 @@ static unsigned *file_budget(int64_t tick) {
     static int64_t last = -1;
     static unsigned left;
     if (last != tick) {
-        left = 4;
+        left = 12;
         last = tick;
     }
     return &left;
@@ -293,7 +293,7 @@ static void lss_receive(uint64_t ctx, Text name, const uint8_t *p, unsigned n, i
         memset(s->recent, 0, sizeof s->recent);
         calcite_v1_player_connection(ctx, player, &s->conn);
         send_session(ctx, CURRENT, s, c);
-        keep_session(ctx, s);
+        s->unsaved = 1;
     } else if (!c.voxy) {
         return;
     } else if (is_column_request(name)) {
@@ -335,7 +335,7 @@ static void lss_receive(uint64_t ctx, Text name, const uint8_t *p, unsigned n, i
         s->asked = 1;
         if (!s->summaries) {
             s->summaries = 1;
-            keep_session(ctx, s);
+            s->unsaved = 1;
         }
     } else if (equal(name, LSS("far_player_prefs"))) {
         unsigned view = in_number(&in, 1), max = in_int(&in), min = in_int(&in), share = in_number(&in, 1),
@@ -349,7 +349,7 @@ static void lss_receive(uint64_t ctx, Text name, const uint8_t *p, unsigned n, i
         s->view_min = min;
         s->share_max = reach;
         s->roster_at = 0;
-        keep_session(ctx, s);
+        s->unsaved = 1;
     }
     // client_info names the client's data version. Identities are strings, so nothing depends on it.
 }

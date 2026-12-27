@@ -1,6 +1,6 @@
 // Settings, and what each player's client has agreed to.
 typedef struct {
-    unsigned radius, rate, ttl, generation, updates, slices, mask, baked, flight;
+    unsigned default_bandwidth, caves, radius, rate, ttl, generation, updates, slices, mask, baked, flight;
     unsigned dh, voxy, columns, update_seconds, compress, bandwidth, total_bandwidth;
     unsigned bounds, far, far_distance, markers, maps;
     int center_x, center_z;
@@ -10,8 +10,8 @@ typedef struct {
 static const char defaults[] =
     "radius = 64\nrequests_per_second = 2\ncache_seconds = 120\ngeneration = 1\nupdates = 1\n"
     "slices_per_tick = 24\nanti_xray = 0\nbaked_overworld = 0\nflight_prefetch = 0\n"
-    "distant_horizons = 1\nvoxy = 1\ncolumns_per_tick = 4\nupdate_seconds = 10\ncompression = 1\n"
-    "bandwidth = 0\ntotal_bandwidth = 0\ngeneration_radius = 0\ngeneration_center_x = 0\n"
+    "caves = 1\ndistant_horizons = 1\nvoxy = 1\ncolumns_per_tick = 4\nupdate_seconds = 10\ncompression = 1\n"
+    "bandwidth = 0\ndefault_bandwidth = 0\ntotal_bandwidth = 0\ngeneration_radius = 0\ngeneration_center_x = 0\n"
     "generation_center_z = 0\nlevel_prefix = \"\"\nserver_key = \"\"\nfar_players = 0\n"
     "far_player_distance = 2048\nfar_player_markers = 0\nmap_data = 1\n";
 
@@ -79,6 +79,8 @@ static Config config(uint64_t ctx) {
     file.p = text;
 #define OPT(key, d, lo, hi) option(file, (Text){TEXT(key)}, d, lo, hi)
     c = (Config){.radius = OPT("radius", 64, 4, 512),
+                 .caves = OPT("caves", 1, 0, 1),
+                 .default_bandwidth = OPT("default_bandwidth", 0, 0, 1000000),
                  .rate = OPT("requests_per_second", 2, 1, 64),
                  .ttl = OPT("cache_seconds", 120, 1, 3600),
                  .generation = OPT("generation", 1, 0, 1),
@@ -129,6 +131,7 @@ typedef struct {
 enum { DH_NONE, DH_READY, DH_CLOSED };
 typedef struct {
     uint64_t player, world, conn;
+    int unsaved; // Messages arrive where a player's records can't be written, so the next tick does it.
     int64_t seen;
     double x, z;
 
@@ -148,7 +151,8 @@ typedef struct {
     } recent[256];
 
     // Bytes this player may still receive, for DH and for Voxy.
-    int64_t credit[2], credit_tick[2];
+    int64_t credit[2], credit_tick[2], wanted[2], dh_asked;
+    unsigned limit[2]; // KB/s when it last wanted to send
 
     uint8_t prefs, view, share, pose, mounted, gear_known;
     unsigned view_max, view_min, share_max, gear_version, epoch;
@@ -182,14 +186,22 @@ typedef struct {
     DhConfig client;
 } Agreed;
 
+// Room for the largest record, the requests a reload leaves behind.
+#define RECORD 8704
+
 static int keep(uint64_t ctx, unsigned owner, uint64_t key, Text name, const void *p, unsigned n) {
-    uint8_t nbt[300] = {10, 7, 0, 4, 'd', 'a', 't', 'a', 0, 0, n >> 8, n};
+    static uint8_t nbt[RECORD];
+    const uint8_t start[12] = {10, 7, 0, 4, 'd', 'a', 't', 'a', 0, 0, n >> 8, n};
+    if (n + 13 > sizeof nbt)
+        return -1;
+    __builtin_memcpy(nbt, start, sizeof start);
     __builtin_memcpy(nbt + 12, p, n);
+    nbt[12 + n] = 0;
     return calcite_v1_data_write(ctx, owner, key, CALCITE_V1_LIFETIME_SESSION, name.p, name.n, nbt, n + 13);
 }
 
 static int kept(uint64_t ctx, unsigned owner, uint64_t key, Text name, void *p, unsigned n) {
-    uint8_t nbt[300];
+    static uint8_t nbt[RECORD];
     if (calcite_v1_data_read(ctx, owner, key, CALCITE_V1_LIFETIME_SESSION, name.p, name.n, nbt, sizeof nbt) !=
         (int)n + 13)
         return 0;
@@ -198,6 +210,7 @@ static int kept(uint64_t ctx, unsigned owner, uint64_t key, Text name, void *p, 
 }
 
 static void keep_session(uint64_t ctx, Session *s) {
+    s->unsaved = 0;
     Agreed a = {AGREED_VERSION, s->dh, s->voxy, s->caps, s->summaries, s->prefs, s->view, s->share,
                 s->view_max, s->view_min, s->share_max, s->client};
     keep(ctx, CALCITE_V1_DATA_OWNER_PLAYER, s->player, (Text){TEXT("agreed")}, &a, sizeof a);
@@ -228,6 +241,8 @@ static int is_nether(Text name) { return IS(name, "minecraft:the_nether"); }
 
 static unsigned sync_rate(Config c) { return c.baked && c.rate > 4 ? 4 : c.rate; }
 
+static unsigned fair_share = ~0u; // Requests one player may have waiting. Follows the number of clients that load terrain.
+
 // What this server would accept from any client.
 static DhConfig dh_limits(Config c, Text world) {
     int scale = is_nether(world) ? 8 : 1;
@@ -238,7 +253,7 @@ static DhConfig dh_limits(Config c, Text world) {
                       .center_x = c.center_x / scale,
                       .center_z = c.center_z / scale,
                       .bounds = c.bounds,
-                      .gen_rate = c.rate,
+                      .gen_rate = c.rate < fair_share ? c.rate : fair_share,
                       .update_distance = c.radius,
                       .sync_distance = c.baked && !c.mask && c.radius > 24 ? 24 : c.radius,
                       .sync_rate = sync_rate(c),
@@ -261,8 +276,10 @@ static DhConfig dh_agreed(Config c, Session *s, Text world) {
     ours.update_distance = lower(ours.update_distance, their->update_distance);
     ours.sync_distance = lower(ours.sync_distance, their->sync_distance);
     ours.sync_rate = lower(ours.sync_rate, their->sync_rate);
-    if (their->bandwidth > 0 && (!ours.bandwidth || their->bandwidth < ours.bandwidth))
-        ours.bandwidth = their->bandwidth;
+    // DH's own default says nothing about the player's connection.
+    int bandwidth = their->bandwidth == 500 && c.default_bandwidth ? (int)c.default_bandwidth : their->bandwidth;
+    if (bandwidth > 0 && (!ours.bandwidth || bandwidth < ours.bandwidth))
+        ours.bandwidth = bandwidth;
     return ours;
 }
 
@@ -312,6 +329,37 @@ static int64_t refill(int64_t *credit, int64_t *at, int64_t tick, unsigned limit
 static int64_t total_credit, total_tick = -1, burst_tick = -1;
 static int64_t burst;
 
+// Splits the total among those who sent in the last ticks. What a slower client leaves goes to the
+// others. Without this, whoever runs first each tick takes everything.
+static unsigned share_of(unsigned total, int64_t tick) {
+    static int64_t last = -1;
+    static unsigned share;
+    if (tick == last)
+        return share;
+    last = tick;
+    unsigned left = total, level = 0;
+    for (;;) {
+        unsigned open = 0, next = ~0u;
+        for (unsigned i = 0; i < SESSIONS; i++)
+            for (unsigned k = 0; k < 2; k++) {
+                Session *s = &sessions[i];
+                unsigned own = s->limit[k] ? s->limit[k] : ~0u;
+                if (!s->player || !s->wanted[k] || tick - s->wanted[k] > 3 || own <= level)
+                    continue;
+                open++;
+                next = own < next ? own : next;
+            }
+        if (!open)
+            return share = level && !left ? level : total;
+        if (left / open <= next - level) {
+            share = level + left / open;
+            return share = share ? share : 1;
+        }
+        left -= (next - level) * open;
+        level = next;
+    }
+}
+
 // Limits bursts as well, when a batch of disk reads finishes together.
 static unsigned quota(Session *s, unsigned kind, int64_t tick, unsigned limit, Config c) {
     if (tick != burst_tick) {
@@ -321,6 +369,13 @@ static unsigned quota(Session *s, unsigned kind, int64_t tick, unsigned limit, C
     int64_t left = refill(&total_credit, &total_tick, tick, c.total_bandwidth);
     if (left > burst)
         left = burst;
+    if (s) {
+        s->wanted[kind] = tick;
+        s->limit[kind] = limit;
+        unsigned share = c.total_bandwidth ? share_of(c.total_bandwidth, tick) : 0;
+        if (share && (!limit || share < limit))
+            limit = share;
+    }
     int64_t own = s ? refill(&s->credit[kind], &s->credit_tick[kind], tick, limit) : left;
     if (left > own)
         left = own;
