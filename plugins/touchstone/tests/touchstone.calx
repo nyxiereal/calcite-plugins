@@ -751,6 +751,23 @@ fn check_glow(rig: Rig, c: usize, level: i32, y: i32 = 290) {
 }
 
 fn shadow(wasm: bool) {
+    if let saved = variable("SHADOW_MANUAL") {
+        var rig = start(wasm, String(), prison: some(saved), fresh: false)
+        let c = rig.join("Steve")
+        wait_for_cell(mut rig, c)
+        assert(answer(mut rig, "touchstone player Steve").contains("fly hacking"))
+        assert(answer(mut rig, "touchstone reset Steve").contains("release"))
+        rig.tick_n(45)
+        rig.accept_pending(c)
+        assert(rig.clients[c].at.0 == 2.5 and rig.clients[c].at.1 == -60.0, "lost return point: {rig.clients[c].at}")
+        assert(answer(mut rig, "touchstone jail Steve staff test").contains("now"))
+        wait_for_cell(mut rig, c)
+        assert(answer(mut rig, "touchstone player Steve").contains("staff test"))
+        faults(mut rig)
+        stopped(mut rig)
+        if let d = mut rig.server.driver.value { d.host.shutdown() }
+        return
+    }
     if let saved = variable("SHADOW_RESTART") ?? variable("SHADOW_DISABLED") {
         var rig = start(wasm, String(), prison: some(saved), fresh: false)
         let prisoner = rig.join("Alex")
@@ -872,11 +889,24 @@ fn shadow(wasm: bool) {
     rig.tick_n(3)
     check_glow(rig, other, 3)
     assert(cell_light(rig, back) == none, "dimmed the Overworld after release")
+    assert(not ask(mut rig, other, "touchstone jail Boss test").contains("Assigned"))
+    assert(answer(mut rig, "touchstone jail Steve").contains("reason"))
+    rig.console("kick Steve")
+    assert(rig.closes(back))
+    rig.tick_n(3)
+    let queued = answer(mut rig, "touchstone jail Steve fly hacking")
+    assert(queued.contains("on next join"), queued)
+    assert(answer(mut rig, "touchstone player Steve").contains("fly hacking"))
+    assert(answer(mut rig, "touchstone jail Steve other").contains("already"))
+    assert(answer(mut rig, "touchstone reset Steve").contains("Cancelled"))
+    assert(answer(mut rig, "touchstone jail Steve fly hacking").contains("on next join"))
     faults(mut rig)
     stopped(mut rig)
     if let d = mut rig.server.driver.value { d.host.shutdown() }
     // A native plugin can bind only once per process.
     run_child("shadow", "SHADOW_RESTART", dir, keep: true)
+    write_text("{dir}/plugins/touchstone/config.toml", "shadow_realm = true\nplayer_alerts_only = true\nkick_level = 0\n")!
+    run_child("shadow", "SHADOW_MANUAL", dir, keep: true)
     write_text("{dir}/plugins/touchstone/config.toml", "shadow_realm = false\n")!
     run_child("shadow", "SHADOW_DISABLED", dir)
 }

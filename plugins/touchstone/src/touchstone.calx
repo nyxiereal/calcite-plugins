@@ -12,7 +12,7 @@
 // move is over the plain limits. A lookup that fails excuses the move.
 import calcite.{AbiError, BlockBox, BlockPos, Entity, EntitySnapshot, GAME_MODE_SURVIVAL, GlobalCtx, LOG_LEVEL_WARN, Location, Player, RegionCtx, RegistryEntry, Uuid, Vec3, World}
 import calcite.attrs.{Access, Owner, Priority, command, config, event, every, message, on, permission, plugin, save, session, task}
-import calcite.kit.{Argument, Delivery, Event, Nbt, Source, TaskOn, Text, To, compound, field, from_bytes, now_millis, str_required, tell, to_bytes}
+import calcite.kit.{Argument, Delivery, Event, Greedy, Nbt, Source, Stored, TaskOn, Text, To, compound, decode_record, encode_record, field, from_bytes, now_millis, str_required, tell, to_bytes}
 import gear.{Block, Limits, block_of, limits_of, prized, rock, wet}
 import motion.{AIR_DRAG, Body, PLAIN, REST, SLACK, ahead_after, side_limit, slip_of, up_limit}
 import shadow.{Cell, Gate, Lighting, Portal, Realm, Relight, Respawn, Sentence, Visit, imprison, rejoin, watch}
@@ -67,7 +67,7 @@ pub struct Config {
     pub off: List<String> = []
     /// Refuse violations. Set this to false to alert staff without taking action.
     pub refuse: bool = true
-    /// Only report player violations. Boat corrections still follow refuse.
+    /// Only report player violations. Boat corrections and admin sentences still follow refuse.
     pub player_alerts_only: bool = false
     /// Send players to the Shadow Realm instead of running kick_command. Release them with /touchstone reset.
     pub shadow_realm: bool = false
@@ -87,7 +87,7 @@ pub struct Config {
 }
 
 impl Config {
-    fn imprison_players(self) -> bool { return self.shadow_realm and self.refuse and not self.player_alerts_only }
+    fn realm_enabled(self) -> bool { return self.shadow_realm and self.refuse }
 }
 
 @permission("touchstone.admin", default: Access.Op, level: 3)
@@ -313,12 +313,14 @@ fn tell_staff(ctx: GlobalCtx, m: Alert) ! AbiError {
 @on("player_join")
 pub fn joined(ctx: RegionCtx, e: Event) ! AbiError {
     let player = e.player("player") else return
-    try rejoin(ctx, player, (try Config.get(ctx)).imprison_players())
+    let cfg = try Config.get(ctx)
+    try rejoin(ctx, player, cfg.realm_enabled(), cfg.player_alerts_only)
 }
 
 @every(ticks: 20, delay: 1)
 pub fn shadow_realm(ctx: GlobalCtx) ! AbiError {
-    try watch(ctx, (try Config.get(ctx)).imprison_players())
+    let cfg = try Config.get(ctx)
+    try watch(ctx, cfg.realm_enabled(), cfg.player_alerts_only)
 }
 
 // --- what excuses a player -----------------------------------------------------------------------
@@ -1009,12 +1011,12 @@ impl Argument for Action {
     const READS = "word"
 
     fn parse_arg(raw: String) -> Action ! String {
-        if raw != "player" and raw != "reset" and raw != "alerts" { fail "use player, reset or alerts" }
+        if raw != "player" and raw != "reset" and raw != "jail" and raw != "alerts" { fail "use player, jail, reset or alerts" }
         return Action { word: raw.copy() }
     }
 
     fn suggest_arg(partial: String) -> List<String> {
-        return ["player", "reset", "alerts"].filter(|w| w.starts_with(partial)).map(|w| String(w))
+        return ["player", "jail", "reset", "alerts"].filter(|w| w.starts_with(partial)).map(|w| String(w))
     }
 }
 
@@ -1035,9 +1037,10 @@ fn listed(values: List<i64>) -> String {
 }
 
 @command("touchstone", requires: "touchstone.admin")
-pub fn run(ctx: GlobalCtx, src: Source, action: Action?, name: String?) -> Text ! Text {
+pub fn run(ctx: GlobalCtx, src: Source, action: Action?, name: String?, reason: Greedy?) -> Text ! Text {
     let tick = try ctx.server_tick()
     let word = if let a = action { a.word.copy() } else { String() }
+    if word != "jail" and reason != none { fail Text.plain("Only jail takes a reason.") }
     if word == "alerts" {
         let me = src.player() else fail Text.plain("Only players get alerts in chat. The console logs them all.")
         let quiet = not (try Quiet.of(ctx, me)).on
@@ -1055,14 +1058,41 @@ pub fn run(ctx: GlobalCtx, src: Source, action: Action?, name: String?) -> Text 
     }
     let asked = name else fail Text.plain("Name a player.")
     let ok(who) = ctx.player_by_name(asked) else fail Text.plain("{asked} hasn't played here.")
-    if not (try ctx.player_online(who)) { fail Text.plain("{asked} isn't online.") }
-    var sentence = try Sentence.of(ctx, who)
+    let online = try ctx.player_online(who)
+    let id = try ctx.player_uuid(who)
+    var sentence = if online { try Sentence.of(ctx, who) } else { match decode_record<Sentence>(try ctx.player_data_read(id, String(Sentence.RECORD))) {
+        ok(s) => s,
+        err(e) => fail Text.plain(e),
+    } }
+    if word == "jail" {
+        let why = reason else fail Text.plain("Use /touchstone jail <name> <reason>.")
+        if why.text.trim().is_empty() { fail Text.plain("Give a reason for the sentence.") }
+        if not (try Config.get(ctx)).realm_enabled() { fail Text.plain("Enable shadow_realm and refuse first.") }
+        if not (try Realm.of(ctx)).ready { fail Text.plain("The Shadow Realm isn't ready.") }
+        if sentence.active() { fail Text.plain("{asked} already has a Shadow Realm sentence.") }
+        if sentence.released { fail Text.plain("{asked} is still being released.") }
+        sentence.reason = why.text.copy()
+        try ctx.player_data_write(id, String(Sentence.RECORD), encode_record(sentence))
+        if online { try (Visit { player: who.raw }).send(ctx, To.Player(who), Delivery {}) }
+        let when = if online { "now" } else { "on next join" }
+        return Text.plain("Assigned {asked} to the Shadow Realm {when}. Reason: {sentence.reason}")
+    }
+    if not online {
+        if not sentence.active() { fail Text.plain("{asked} isn't online.") }
+        if word == "reset" {
+            sentence.release()
+            try ctx.player_data_write(id, String(Sentence.RECORD), encode_record(sentence))
+            return Text.plain("Cancelled the Shadow Realm sentence for {asked}.")
+        }
+        let status = if sentence.origin.world == "" { "on next join" } else { "offline" }
+        return Text.plain("{asked} (Shadow Realm, {status}) {sentence.reason}")
+    }
     if word == "reset" {
         try (Score {}).put(ctx, who)
         try (History {}).put(ctx, who)
         try (Diggings {}).put(ctx, who)
         if sentence.active() {
-            sentence.released = true
+            sentence.release()
             try sentence.put(ctx, who)
             return Text.plain("Cleared {asked} and requested release from the Shadow Realm.")
         }
@@ -1071,6 +1101,6 @@ pub fn run(ctx: GlobalCtx, src: Source, action: Action?, name: String?) -> Text 
     let history = try History.of(ctx, who)
     let d = try Diggings.of(ctx, who)
     let now = listed(levels(try Score.of(ctx, who), tick).map(|v| i64(v)))
-    let status = if sentence.active() { " (Shadow Realm)" } else { "" }
+    let status = if not sentence.active() { String() } else if sentence.reason == "" { String(" (Shadow Realm)") } else { " (Shadow Realm) {sentence.reason}" }
     return Text.plain("{asked}{status}\nLevels now: {now}\nEver: {listed(history.counts)}\nKicks: {history.kicks}\nDug to {d.veins} veins through {d.rock} blocks of rock lately")
 }

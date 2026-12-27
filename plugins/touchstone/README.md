@@ -73,15 +73,18 @@ Prisoners see torches at light level 2 and glowstone at level 3. Light fades by 
 
 Touchstone needs `raw_packets` to send these light updates. If the server denies that capability, Touchstone logs a warning and leaves block light unchanged.
 
-Prisoners return to the cell after death, logout or a server restart. Use `/touchstone reset <name>` while the player is online to return them to their previous location. The `ore` and `boat` checks never send anyone there. Turning off `shadow_realm` or `refuse`, or turning on `player_alerts_only`, ends confinement.
+Prisoners return to the cell after death, logout or a server restart. Use `/touchstone reset <name>` while the player is online to return them to their previous location. The `ore` and `boat` checks never send anyone there. Turning off `shadow_realm` or `refuse` ends confinement. Turning on `player_alerts_only` ends automatic sentences.
+
+Staff can use `/touchstone jail <name> <reason>` even with `player_alerts_only = true` or `kick_level = 0`. Touchstone saves the sentence under the player's UUID. If the player is offline, it records their return point when they next join. Use `/touchstone player <name>` to check the sentence and reason. While the player is offline, `/touchstone reset <name>` cancels the sentence and keeps their check history.
 
 ## Commands and permissions
 
 | Command | What it does |
 | --- | --- |
 | `/touchstone` | Lists online players with a level or a Shadow Realm sentence |
-| `/touchstone player <name>` | Shows a player's levels, totals and recent digging |
-| `/touchstone reset <name>` | Clears the player's record and releases them from the Shadow Realm |
+| `/touchstone player <name>` | Shows the sentence and, for online players, levels, totals and recent digging |
+| `/touchstone jail <name> <reason>` | Sends a known player to the Shadow Realm now or on their next join |
+| `/touchstone reset <name>` | Cancels the sentence and clears check history if the player is online |
 | `/touchstone alerts` | Turns alerts off or on for you until you rejoin |
 
 | Permission | Who has it | Meaning |
