@@ -180,6 +180,8 @@ def reload_in_flight():
             def wait_first(request):
                 if "/webhooks/" in request.path and request.command == "POST" and not slow.is_set():
                     slow.set()
+                    # Left unread, it would be taken for the connection's next request.
+                    request.rfile.read(int(request.headers["Content-Length"]))
                     time.sleep(3)
                     request.send_response(503)
                     request.send_header("Content-Length", "0")
