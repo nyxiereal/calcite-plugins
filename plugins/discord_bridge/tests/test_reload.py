@@ -106,8 +106,9 @@ def lag():
                 time.sleep(0.01)
         thread = threading.Thread(target=talk, daemon=True)
         thread.start()
+        # The host cuts a plugin off for good at its fifth fault, so a slow machine stops short of that.
         end = time.monotonic() + 20
-        while time.monotonic() < end:
+        while time.monotonic() < end and "(fault 3 of 5)" not in server.log():
             os.killpg(server.process.pid, signal.SIGSTOP)
             time.sleep(random.uniform(0.01, 0.12))
             os.killpg(server.process.pid, signal.SIGCONT)
@@ -118,8 +119,13 @@ def lag():
         step(f"of {heard} lines said while ticks ran late, {len(set(got))} are there so far, {len(got) - len(set(got))} of them twice")
         maple.chat("steady 1")
         discord.find("steady 1", 30)
-        discord.say("steady 2")
-        wait(lambda: any("steady 2" in text for text in maple.texts()), 15, "Discord's chat no longer comes")
+        # After three crashes the next session waits for 22 seconds, and a new session doesn't bring
+        # what was said before it.
+        end = time.monotonic() + 45
+        while not any("steady 2" in text for text in maple.texts()):
+            assert time.monotonic() < end, "Discord's chat no longer comes"
+            discord.say("steady 2")
+            time.sleep(0.5)
         got = numbers(discord, "laggy")
         step(f"{heard - len(set(got))} never came, as the host stopped the calls that told of them")
         assert len(got) - len(set(got)) <= 5
