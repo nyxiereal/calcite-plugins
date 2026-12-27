@@ -1,0 +1,598 @@
+/// The server side of the Vivecraft mod for Calcite. Clients with the mod see each other's heads
+/// and hands, and what a VR player shoots leaves the hand it's in.
+import calcite.{AbiError, BlockBox, CALL_KIND_COMMAND, CALL_KIND_EVENT, CALL_KIND_LIVE, CALL_KIND_TASK, Connection, LIFETIME_SESSION, DATA_OWNER_PLAYER, EVENT_ENTITY_DAMAGE, Entity, EntityInteractCall, EntitySnapshot, GlobalCtx, LIVE_CALL_ITEM_USE, LIVE_CALL_PAYLOAD, LIVE_CALL_PLAYER_JOIN, LIVE_CALL_PLAYER_LEAVE, LIVE_CALL_START, LIVE_CALL_TICK_END, LIVE_CLIP_COLLIDER, LIVE_CLIP_FLUID_NONE, LIVE_FIELD_BOX_EYES, LIVE_FIELD_BOX_HEIGHT, LIVE_FIELD_FALL_DISTANCE, LIVE_FIELD_FLOAT_TICKS, LOG_LEVEL_ERROR, LOG_LEVEL_WARN, LiveCtx, LiveEntity, Location, PRIORITY_OBSERVE, PROTOCOL_STATE_PLAY, Player, REGISTRY_ENTITY_TYPE, RegionCtx, RegistryEntry, TASK_OWNER_PLAYER, Task, Vec3, World}
+import calcite.abi
+import calcite.attrs.{config, plugin}
+import calcite.kit.{Event, Part, command_spec, from_bytes, to_bytes}
+import space.{Pose, V3, flight_angles, look, turned}
+import std.bytes.{put_u64_le, u32_le, u64_le}
+import std.nbt.{Tag}
+import wire
+
+const CHANNEL: str = "vivecraft:data"
+const NAME: str = "Vivecraft for Calcite 0.1.0"
+
+// The flags of a `LivePlayer`.
+const DEAD: u32 = 512
+const USING: u32 = 1024
+
+/// How far from their eyes a player's shot can start, in blocks. The client says where the hand
+/// is, so it isn't believed further out.
+const LONGEST_ARM: f64 = 3.0
+/// For how many ticks a bow that was let go waits for its arrow.
+const LET_GO: i32 = 3
+/// The task that looks for what a VR player shot.
+const SHOTS: u32 = 1
+/// The record that keeps a player's welcome over a reload of the plugin.
+const RECORD: str = "guest"
+/// How tall a crawling player is and where their eyes are, as when they swim.
+const CRAWL_HEIGHT: f64 = 0.6
+const CRAWL_EYES: f64 = 0.4
+
+/// What a shot can be. An arrow's speed follows how far a bow is drawn by hand.
+const ARROWS: [str; 2] = ["arrow", "spectral_arrow"]
+const THROWN: [str; 10] = ["trident", "snowball", "egg", "ender_pearl", "splash_potion", "lingering_potion", "experience_bottle", "wind_charge", "firework_rocket", "fishing_bobber"]
+
+@plugin(id: "vivecraft", name: "Vivecraft", version: "0.1.0", api: "1.22")
+pub struct Vivecraft {
+    config: Config
+    bridge: Bridge
+}
+
+@config
+pub struct Config {
+    /// Let VR players teleport by pointing at a place.
+    pub teleport: bool = true
+    /// The farthest one teleport can go, in blocks.
+    pub teleport_distance: i32 = 64
+    /// Hold survival players to the three limits below when they teleport.
+    pub teleport_limited: bool = false
+    /// Blocks up, 1 to 16.
+    pub teleport_up: i32 = 4
+    /// Blocks down, 1 to 16.
+    pub teleport_down: i32 = 4
+    /// Blocks across, 1 to 32.
+    pub teleport_across: i32 = 16
+    /// Let VR players crawl by ducking down in their room.
+    pub crawling: bool = true
+    /// Start arrows, tridents and thrown items at the hand that shoots them.
+    pub shoot_from_hand: bool = true
+    /// Let players take the headset off and go on playing on their screen, and the other way round.
+    pub switching: bool = true
+    /// Let VR players hit things while they hold up a shield.
+    pub attack_while_blocking: bool = true
+    /// Tell VR clients where damage came from, for their haptics.
+    pub damage_direction: bool = true
+}
+
+pub struct Bridge {}
+
+impl Part for Bridge {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        try ctx.channel_register(String(CHANNEL), 1u32 << PROTOCOL_STATE_PLAY)
+        _ = try ctx.event_subscribe(EVENT_ENTITY_DAMAGE, PRIORITY_OBSERVE)
+        _ = try ctx.command_register(command_spec([String("vivecraft")], [], -1, String(), "live"))
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if kind != CALL_KIND_LIVE and kind != CALL_KIND_EVENT and kind != CALL_KIND_COMMAND and (kind != CALL_KIND_TASK or target != u64(SHOTS)) { return none }
+        return some(abi.live_call(token, kind, target, u32.wrap(data.len()), create))
+    }
+}
+
+fn create() -> dyn abi.LiveInstance { return Room {} }
+
+/// A bow that was drawn by hand and let go.
+struct Drawn {
+    /// Where the hand on the string is, from the player's feet.
+    from: V3
+    aim: V3
+    /// How far it was drawn, 0 to 1, which is what its arrow keeps of its speed.
+    power: f64
+    /// For how many more ticks its arrow may come.
+    ticks: i32 = LET_GO
+}
+
+/// A player whose client has Vivecraft.
+struct Guest {
+    entity: u64
+    connection: u64
+    uuid_most: u64
+    uuid_least: u64
+    /// The network version it speaks with them.
+    network: i32
+    vr: bool
+    crawling: bool = false
+    wants_damage: bool = false
+    state: wire.State? = none
+    /// Whether `state` is news to the others.
+    fresh: bool = false
+    world_scale: f32 = 1.0f32
+    height_scale: f32 = 1.0f32
+    /// The body part that acts, a number of `wire`'s.
+    active: u8 = 0
+    /// Whether they aim with their head: it was the active part since the last tick.
+    head_aims: bool = false
+    /// How far a bow is drawn by hand, 0 to 1.
+    draw: f64 = 0.0
+    drawn: Drawn? = none
+    /// Where a shot from the right and the left hand starts, from their feet.
+    right: V3 = V3()
+    left: V3 = V3()
+    /// The hand whose item they used last, 1 for the off hand, and whether they did this tick.
+    hand: u32 = 0
+    used: bool = false
+    /// Whether they were using an item as the last tick ended.
+    using: bool = false
+    /// Which way the server has them look as they shoot.
+    looked: V3 = V3 { z: 1.0 }
+    /// The last projectiles that were moved to their hand, not to be moved again.
+    moved: List<u64> = List<u64>()
+}
+
+/// What stays in memory between calls.
+struct Room {
+    guests: LinkedMap<u64, Guest> = LinkedMap<u64, Guest>()
+    /// Players whose Vivecraft the plugin doesn't speak with, who have been told.
+    refused: List<u64> = List<u64>()
+    /// Each guest's task, by their handle.
+    tasks: LinkedMap<u64, u64> = LinkedMap<u64, u64>()
+    config: Config = Config()
+    config_text: String = String()
+    arrows: List<u64> = List<u64>()
+    thrown: List<u64> = List<u64>()
+    bobber: u64 = 0
+    ticks: u32 = 0
+}
+
+impl abi.LiveInstance for Room {
+    fn call(mut self, ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+        let c = LiveCtx { token: ctx }
+        var input = List<u8>()
+        if input_len > 0 {
+            let n = abi.invocation_input(ctx, mut input)
+            if n < 0 { return n }
+        }
+        // A status below 0 counts as a fault, which costs everyone their hands, so what went wrong
+        // with one player is only logged.
+        if let err(e) = self.run(c, kind, target, input) {
+            if let err(_) = c.log(LOG_LEVEL_ERROR, "call {kind} {target}: {e.name()}") {}
+        }
+        return 0
+    }
+}
+
+impl Room {
+    fn run(mut self, c: LiveCtx, kind: u32, target: u64, input: List<u8>) ! AbiError {
+        if kind == CALL_KIND_EVENT {
+            try self.hurt(RegionCtx { token: c.token }, input)
+            return
+        }
+        if kind == CALL_KIND_COMMAND {
+            try self.list(c)
+            return
+        }
+        if kind == CALL_KIND_TASK {
+            try self.shots(RegionCtx { token: c.token }, u64_le(input, 0))
+            return
+        }
+        let what = u32.wrap(target)
+        if what == LIVE_CALL_PAYLOAD {
+            let player = u64_le(input, 0)
+            let from = 12 + usize(u32_le(input, 8))
+            if String.from_utf8(input[12..from].copy()) != some(String(CHANNEL)) or input.len() <= from { return }
+            try self.message(c, player, input[from], input[from + 1..].copy())
+            return
+        }
+        if what == LIVE_CALL_ITEM_USE {
+            let use = EntityInteractCall.read(input, 0)
+            let g = mut self.guests.find(use.player) else return
+            let now = try c.live_player(Player { raw: use.player })
+            g.hand = use.hand
+            g.used = true
+            g.looked = look(now.yaw, now.pitch)
+        } else if what == LIVE_CALL_TICK_END {
+            try self.tick(c)
+        } else if what == LIVE_CALL_PLAYER_JOIN {
+            try self.recall(c, u64_le(input, 0))
+        } else if what == LIVE_CALL_PLAYER_LEAVE {
+            let player = u64_le(input, 0)
+            _ = self.guests.remove(player)
+            _ = self.tasks.remove(player)
+            self.refused = self.refused.filter(|p| p != player)
+        } else if what == LIVE_CALL_START {
+            self.guests.clear()
+            // Those of the instance before stay.
+            for (_, t) in self.tasks { if let err(_) = c.task_cancel(Task { raw: t }) {} }
+            self.tasks.clear()
+            self.arrows.clear()
+            self.thrown.clear()
+            for name in ARROWS { self.arrows.push((try c.id_resolve(REGISTRY_ENTITY_TYPE, String(name))).raw) }
+            for name in THROWN { self.thrown.push((try c.id_resolve(REGISTRY_ENTITY_TYPE, String(name))).raw) }
+            self.bobber = (try c.id_resolve(REGISTRY_ENTITY_TYPE, String("fishing_bobber"))).raw
+            try self.settings(c)
+        }
+    }
+
+    /// Reads the config again where it changed.
+    fn settings(mut self, c: LiveCtx) ! AbiError {
+        let text = try c.config_read()
+        if text == self.config_text { return }
+        self.config_text = text.copy()
+        match Config.config_from_text(text) {
+            ok(read) => {
+                var now = read
+                now.teleport_distance = now.teleport_distance.max(1).min(512)
+                now.teleport_up = now.teleport_up.max(1).min(16)
+                now.teleport_down = now.teleport_down.max(1).min(16)
+                now.teleport_across = now.teleport_across.max(1).min(32)
+                self.config = now
+            },
+            err(why) => try c.log(LOG_LEVEL_WARN, "config.toml: {why}. The settings before it stay."),
+        }
+    }
+
+    /// Handles one message from a client. What a message says is the client's word: numbers are
+    /// checked where they're read, and one that makes no sense is dropped.
+    fn message(mut self, c: LiveCtx, player: u64, what: u8, body: List<u8>) ! AbiError {
+        if what == wire.VERSION {
+            try self.welcome(c, player, body)
+            return
+        }
+        var g = self.guests.remove(player) else return
+        var fault: AbiError? = none
+        if let err(e) = self.act(c, player, mut g, what, body) { fault = some(e) }
+        self.guests.insert(player, g)
+        if let e = fault { fail e }
+    }
+
+    fn act(self, c: LiveCtx, player: u64, g: mut Guest, what: u8, body: List<u8>) ! AbiError {
+        if what == wire.VR_STATE {
+            let state = wire.read_state(body) else return
+            if not g.vr { return }
+            if self.config.shoot_from_hand {
+                let now = try c.live_player(Player { raw: player })
+                let feet = V3 { x: now.x, y: now.y, z: now.z }
+                let world = World { raw: now.world }
+                let eyes = V3 { x: now.x, y: now.eye_y, z: now.z }
+                let right = if state.seated { seated_hand(state.head, f64(g.world_scale)) } else { state.main.position }
+                g.right = (try reachable(c, world, eyes, feet.plus(right))).minus(feet)
+                g.left = (try reachable(c, world, eyes, feet.plus(state.off.position))).minus(feet)
+            }
+            g.state = some(state)
+            g.fresh = true
+        } else if what == wire.DRAW {
+            let draw = wire.read_scale(body, 0.0f32, 1.0f32) else return
+            // The client sets it to 0 right after it let go of the string. The aim is from the hand
+            // on the string to the one that holds the bow.
+            if draw == 0.0f32 and g.draw > 0.0 {
+                let off = g.active == wire.OFF_HAND
+                let across = if let state = g.state { state.off.position.minus(state.main.position) } else { V3() }
+                if let aim = across.times(if off { -1.0 } else { 1.0 }).unit() {
+                    g.drawn = some(Drawn { from: if off { g.left } else { g.right }, aim: aim, power: g.draw })
+                }
+            }
+            g.draw = f64(draw)
+        } else if what == wire.ACTIVE_PART {
+            if body.is_empty() { return }
+            g.active = body[0]
+            if g.active == wire.HEAD { g.head_aims = true }
+        } else if what == wire.WORLD_SCALE {
+            g.world_scale = wire.read_scale(body, 0.01f32, 100.0f32) ?? g.world_scale
+        } else if what == wire.HEIGHT {
+            g.height_scale = wire.read_scale(body, 0.1f32, 10.0f32) ?? g.height_scale
+        } else if what == wire.TELEPORT {
+            if let to = wire.read_v3(body, 0) { try self.teleport(c, player, g, to) }
+        } else if what == wire.CRAWL {
+            if body.len() == 1 and g.vr and self.config.crawling { try crawl(c, mut g, body[0] != 0) }
+        } else if what == wire.VR_ACTIVE {
+            if body.len() != 1 { return }
+            let on = body[0] != 0
+            if on == g.vr or (on and not self.config.switching) { return }
+            g.vr = on
+            if not on { try self.flat(c, mut g) }
+            try c.data_write(DATA_OWNER_PLAYER, player, LIFETIME_SESSION, String(RECORD), record(g.network, on))
+        } else if what == wire.DAMAGE_DIRECTION {
+            g.wants_damage = true
+        }
+    }
+
+    /// Answers a client's version with what the server allows. It comes as they join and again
+    /// after every respawn and change of world, where the client forgot the last answer.
+    fn welcome(mut self, c: LiveCtx, player: u64, body: List<u8>) ! AbiError {
+        let hello = wire.read_hello(body) else return
+        try self.settings(c)
+        let network = hello.network else {
+            _ = self.guests.remove(player)
+            if not self.refused.contains(player) {
+                self.refused.push(player)
+                try c.player_send(Player { raw: player }, to_bytes(Tag.String(String("This server doesn't support your version of Vivecraft, so VR features are off. Update Vivecraft to turn them on."))), false)
+            }
+            return
+        }
+        // Whoever crawled stands up, as the client has forgotten they did.
+        let to = try self.admit(c, player, network, hello.vr)
+        try c.data_write(DATA_OWNER_PLAYER, player, LIFETIME_SESSION, String(RECORD), record(network, hello.vr))
+        let cfg = self.config
+        var answers = List<List<u8>>()
+        answers.push(wire.version(String(NAME)))
+        answers.push([wire.REQUEST_DATA])
+        if network >= wire.OPTIONS_SINCE {
+            answers.push(wire.flag(wire.TELEPORT, cfg.teleport))
+            answers.push(wire.flag(wire.CRAWL, cfg.crawling))
+            answers.push(wire.flag(wire.ATTACK_WHILE_BLOCKING, cfg.attack_while_blocking))
+        } else {
+            // To say one of them is to allow it.
+            if cfg.teleport { answers.push([wire.TELEPORT]) }
+            if cfg.crawling { answers.push([wire.CRAWL]) }
+        }
+        if cfg.teleport and cfg.teleport_limited { answers.push(wire.teleport_limits(cfg.teleport_up, cfg.teleport_down, cfg.teleport_across)) }
+        answers.push(wire.flag(wire.VR_SWITCHING, cfg.switching))
+        // Hitting with either hand's item needs the server to swap them, which it can't.
+        if network >= wire.DUAL_WIELDING_SINCE { answers.push(wire.flag(wire.DUAL_WIELDING, false)) }
+        // The client speaks the version it's told from here on.
+        answers.push([wire.NETWORK_VERSION, u8.wrap(network)])
+        for a in answers { try c.custom_payload_send(to, String(CHANNEL), a) }
+    }
+
+    /// Starts anew with a player and gives their connection. A task of their own follows them, as
+    /// that's what runs between a shot and its first tick.
+    fn admit(mut self, c: LiveCtx, player: u64, network: i32, vr: bool) -> Connection ! AbiError {
+        let who = Player { raw: player }
+        let now = try c.live_player(who)
+        let uuid = try c.player_uuid(who)
+        var g = Guest { entity: now.entity, connection: now.connection, uuid_most: uuid.most, uuid_least: uuid.least, network: network, vr: vr }
+        try crawl(c, mut g, false)
+        if not self.tasks.contains(player) {
+            var captures = List<u8>()
+            put_u64_le(mut captures, player)
+            self.tasks.insert(player, (try c.task_schedule(TASK_OWNER_PLAYER, player, 1, 1, SHOTS, captures)).raw)
+        }
+        self.guests.insert(player, g)
+        return Connection { raw: now.connection }
+    }
+
+    /// Takes a player up again whose client was welcomed before the plugin was reloaded, as it only
+    /// says hello again when they respawn.
+    fn recall(mut self, c: LiveCtx, player: u64) ! AbiError {
+        let kept = try c.data_read(DATA_OWNER_PLAYER, player, LIFETIME_SESSION, String(RECORD))
+        let Tag.Compound(m) = try from_bytes(kept) else return
+        let Tag.Int(network) = m.find("network") else return
+        let Tag.Byte(vr) = m.find("vr") else return
+        _ = try self.admit(c, player, network, vr != 0)
+    }
+
+    /// Takes the guest `g`, who took the headset off, out of VR for those who see them.
+    fn flat(self, c: LiveCtx, g: mut Guest) ! AbiError {
+        if g.crawling { try crawl(c, mut g, false) }
+        g.state = none
+        g.fresh = false
+        g.draw = 0.0
+        g.drawn = none
+        for (to, _) in try self.seen_by(c, g) {
+            try c.custom_payload_send(to, String(CHANNEL), wire.vr_active(g.uuid_most, g.uuid_least, false))
+        }
+    }
+
+    /// The connections and network versions of the others with Vivecraft who see the guest `g`.
+    fn seen_by(self, c: LiveCtx, g: Guest) -> List<(Connection, i32)> ! AbiError {
+        var out = List<(Connection, i32)>()
+        if self.guests.is_empty() { return out }
+        let raw = try c.live_watchers(Entity { raw: g.entity })
+        var at = 0usize
+        while at + 8 <= raw.len() {
+            if let other = self.guests.find(u64_le(raw, at)) {
+                if other.entity != g.entity { out.push((Connection { raw: other.connection }, other.network)) }
+            }
+            at += 8
+        }
+        return out
+    }
+
+    fn tick(mut self, c: LiveCtx) ! AbiError {
+        self.ticks = (self.ticks + 1) % 100
+        if self.ticks == 0 { try self.settings(c) }
+        var news = List<u64>()
+        var players = List<u64>()
+        for (p, g) in self.guests {
+            if g.fresh { news.push(p) }
+            if g.vr { players.push(p) }
+        }
+        if self.config.shoot_from_hand {
+            for p in players {
+                let now = try c.live_player(Player { raw: p })
+                self.guests[p].using = now.flags & USING != 0
+                self.guests[p].looked = look(now.yaw, now.pitch)
+            }
+        }
+        for p in news {
+            self.guests[p].fresh = false
+            let g = self.guests.find(p) else continue
+            let state = g.state else continue
+            // A client from before trackers can't read them.
+            let whole = wire.uber(g.uuid_most, g.uuid_least, state.whole, g.world_scale, g.height_scale)
+            let arms = wire.uber(g.uuid_most, g.uuid_least, state.arms, g.world_scale, g.height_scale)
+            for (to, network) in try self.seen_by(c, g) {
+                try c.custom_payload_send(to, String(CHANNEL), if network >= wire.FULL_BODY_SINCE { whole.copy() } else { arms.copy() })
+            }
+        }
+    }
+
+    /// Moves what the VR player `player` shot since the last tick to the hand it left, and turns it
+    /// the way that hand points. It runs once a tick, after their packets and before anything
+    /// moves, so what they shot is still where the server put it, at their eyes.
+    fn shots(mut self, c: RegionCtx, player: u64) ! AbiError {
+        let g = mut self.guests.find(player) else return
+        let (used, drawn, head) = (g.used, g.drawn, g.head_aims)
+        g.used = false
+        g.head_aims = g.active == wire.HEAD
+        if let d = mut g.drawn { d.ticks -= 1 }
+        if let d = g.drawn {
+            if d.ticks <= 0 { g.drawn = none }
+        }
+        if not g.vr or not self.config.shoot_from_hand or not (used or g.using or drawn != none) { return }
+        let (seated, eyes, right, left) = if let state = g.state { (state.seated, state.head, state.main, state.off) } else { return }
+        let at = try c.player_location(Player { raw: player })
+        let feet = V3 { x: at.x, y: at.y, z: at.z }
+        let (x, y, z) = (i32.saturate(at.x.floor()), i32.saturate(at.y.floor()), i32.saturate(at.z.floor()))
+        let world = World { raw: at.world }
+        for e in try c.entities_in_box(world, BlockBox { min_x: x - 1, min_y: y - 1, min_z: z - 1, max_x: x + 1, max_y: y + 3, max_z: z + 1 }) {
+            let arrow = self.arrows.contains(e.kind)
+            if (not arrow and not self.thrown.contains(e.kind)) or g.moved.contains(e.entity) { continue }
+            let motion = V3 { x: e.vx, y: e.vy, z: e.vz }
+            let way = motion.unit() else continue
+            // An arrow that lies here or flies by isn't one just shot.
+            let (dx, dz) = (e.x - at.x, e.z - at.z)
+            if dx * dx + dz * dz > 0.5 or way.dot(g.looked) < 0.7 { continue }
+            // A bobber doesn't say whose it is.
+            if not (if e.kind == self.bobber { used } else { try owned(c, e, g.uuid_most, g.uuid_least) }) { continue }
+            var from = if g.hand == 1 { g.left } else { g.right }
+            var aim = if g.hand == 1 and not seated { left.forward() } else { right.forward() }
+            var power = 1.0
+            if head {
+                from = eyes.position
+                aim = eyes.forward()
+            }
+            if arrow and not seated {
+                if let d = drawn {
+                    from = d.from
+                    aim = d.aim
+                    power = d.power
+                }
+            }
+            let to = feet.plus(from)
+            let flies = turned(motion, g.looked, aim.unit() ?? g.looked).times(power)
+            let (yaw, pitch) = flight_angles(flies)
+            let entity = Entity { raw: e.entity }
+            try c.entity_teleport(entity, Location { world: at.world, x: to.x, y: to.y, z: to.z, yaw: yaw, pitch: pitch })
+            try c.entity_set_velocity(entity, Vec3 { x: flies.x, y: flies.y, z: flies.z })
+            g.moved.push(e.entity)
+            if g.moved.len() > 16 { _ = g.moved.remove(0) }
+        }
+    }
+
+    /// Moves a player who pointed at `to` there, or puts their client back where they are.
+    fn teleport(self, c: LiveCtx, player: u64, g: Guest, to: V3) ! AbiError {
+        let now = try c.live_player(Player { raw: player })
+        if now.flags & DEAD != 0 { return }
+        let me = try c.live_entity(Entity { raw: now.entity })
+        let here = V3 { x: now.x, y: now.y, z: now.z }
+        let way = to.minus(here)
+        var may = g.vr and self.config.teleport and me.vehicle == 0 and way.length() <= f64(self.config.teleport_distance)
+        // Survival and adventure. A block of slack each way, as both sides round.
+        if self.config.teleport_limited and now.game_mode % 2 == 0 {
+            let across = (way.x * way.x + way.z * way.z).sqrt()
+            may = may and way.y <= f64(self.config.teleport_up) + 1.0 and way.y >= -f64(self.config.teleport_down) - 1.0 and across <= f64(self.config.teleport_across) + 1.0
+        }
+        if may { may = try fits(c, World { raw: now.world }, to, me) }
+        let entity = Entity { raw: now.entity }
+        if may {
+            try c.live_entity_set(entity, LIVE_FIELD_FALL_DISTANCE, 0.0)
+            try c.live_entity_set(entity, LIVE_FIELD_FLOAT_TICKS, 0.0)
+        }
+        let at = if may { to } else { here }
+        // Not `live_entity_place`: it sends packets during the call, when Calcite can't have a plugin
+        // such as Refract translate them, and clients on other versions are thrown out.
+        try c.player_teleport(Player { raw: player }, Location { world: now.world, x: at.x, y: at.y, z: at.z, yaw: now.yaw, pitch: now.pitch })
+    }
+
+    /// Tells a VR player's client which way a hit came from.
+    fn hurt(self, c: RegionCtx, input: List<u8>) ! AbiError {
+        if self.guests.is_empty() or not self.config.damage_direction { return }
+        let ok(e) = Event.read(EVENT_ENTITY_DAMAGE, input) else return
+        let victim = e.get<u64>("entity") else return
+        for (_, g) in self.guests {
+            if g.entity != victim or not g.vr or not g.wants_damage { continue }
+            var way = V3()
+            let source = if let id = e.get<u64>("source") { try c.id_name(RegistryEntry { raw: id }) } else { String() }
+            if source.contains("falling_") {
+                way = V3 { y: 1.0 }
+            } else if source == "minecraft:fall" {
+                way = V3 { y: -1.0 }
+            } else if let attacker = e.get<u64>("attacker") {
+                // One that's gone by now came from nowhere.
+                if let ok(from) = c.entity_snapshot(Entity { raw: attacker }) {
+                    let at = try c.entity_snapshot(Entity { raw: victim })
+                    way = V3 { x: from.x - at.x, y: from.y - at.y, z: from.z - at.z }.unit() ?? V3()
+                }
+            }
+            try c.custom_payload_send(Connection { raw: g.connection }, String(CHANNEL), wire.damage_direction(way))
+            return
+        }
+    }
+
+    /// `/vivecraft`: who plays with the mod, and how.
+    fn list(self, c: LiveCtx) ! AbiError {
+        var lines = List<String>()
+        for (p, g) in self.guests {
+            let how = if not g.vr {
+                "on a screen"
+            } else if let s = g.state {
+                if s.seated { "in VR, seated" } else { "in VR, standing" }
+            } else {
+                "in VR"
+            }
+            lines.push("{try c.player_name(Player { raw: p })}: {how}, network version {g.network}")
+        }
+        let text = if lines.is_empty() { String("Nobody here has Vivecraft.") } else { lines.join("\n") }
+        try c.command_reply(to_bytes(Tag.String(text)), false)
+    }
+}
+
+/// Whether the player shot the projectile `e`.
+fn owned(c: RegionCtx, e: EntitySnapshot, most: u64, least: u64) -> bool ! AbiError {
+    let Tag.Compound(data) = try from_bytes(try c.entity_nbt_read(Entity { raw: e.entity })) else return false
+    let Tag.IntArray(owner) = data.find("Owner") else return false
+    if owner.len() != 4 { return false }
+    return most == u64(u32.wrap(owner[0])) << 32 | u64(u32.wrap(owner[1])) and least == u64(u32.wrap(owner[2])) << 32 | u64(u32.wrap(owner[3]))
+}
+
+fn record(network: i32, vr: bool) -> List<u8> {
+    var m = LinkedMap<String, Tag>()
+    m.insert(String("network"), Tag.Int(network))
+    m.insert(String("vr"), Tag.Byte(if vr { 1i8 } else { 0i8 }))
+    return to_bytes(Tag.Compound(m))
+}
+
+/// Where a seated player's right hand is drawn, as they hold no controllers to tell.
+fn seated_hand(head: Pose, scale: f64) -> V3 {
+    let ahead = head.forward()
+    // 35 degrees to the right.
+    let (cos, sin) = (0.8191520442889918, -0.573576436351046)
+    let side = V3 { x: ahead.x * cos + ahead.z * sin, z: ahead.z * cos - ahead.x * sin }.unit() ?? V3()
+    return head.position.plus(V3 { x: side.x * 0.3 * scale, y: -0.4 * scale, z: side.z * 0.3 * scale })
+}
+
+/// The hand at `hand`, no further from the eyes than an arm and on this side of any wall between.
+fn reachable(c: LiveCtx, world: World, eyes: V3, hand: V3) -> V3 ! AbiError {
+    let arm = hand.minus(eyes)
+    let way = arm.unit() else return hand
+    let end = eyes.plus(way.times(arm.length().min(LONGEST_ARM)))
+    let met = try c.live_clip(world, vec(eyes), vec(end), LIVE_CLIP_COLLIDER, LIVE_CLIP_FLUID_NONE)
+    if met.hit == 0 { return end }
+    let gap = V3 { x: met.x, y: met.y, z: met.z }.minus(eyes).length()
+    return eyes.plus(way.times((gap - 0.1).max(0.0)))
+}
+
+/// Whether the box of the player `me` has room with its feet at `to`: up its middle and its
+/// corners, a little in from its sides, as the client rounds where it goes.
+fn fits(c: LiveCtx, world: World, to: V3, me: LiveEntity) -> bool ! AbiError {
+    let half = ((me.max_x - me.min_x) / 2.0 - 0.05).max(0.0)
+    let tall = me.max_y - me.min_y
+    for (x, z) in [(0.0, 0.0), (half, half), (half, -half), (-half, half), (-half, -half)] {
+        let from = Vec3 { x: to.x + x, y: to.y + 0.05, z: to.z + z }
+        let met = try c.live_clip(world, from, Vec3 { x: from.x, y: to.y + tall - 0.05, z: from.z }, LIVE_CLIP_COLLIDER, LIVE_CLIP_FLUID_NONE)
+        if met.hit != 0 { return false }
+    }
+    return true
+}
+
+/// Has the guest `g` crawl, with the box of someone who swims, or stand up again.
+fn crawl(c: LiveCtx, g: mut Guest, on: bool) ! AbiError {
+    let entity = Entity { raw: g.entity }
+    try c.live_entity_set(entity, LIVE_FIELD_BOX_HEIGHT, if on { CRAWL_HEIGHT } else { 0.0 })
+    try c.live_entity_set(entity, LIVE_FIELD_BOX_EYES, if on { CRAWL_EYES } else { 0.0 })
+    g.crawling = on
+}
+
+fn vec(v: V3) -> Vec3 { return Vec3 { x: v.x, y: v.y, z: v.z } }

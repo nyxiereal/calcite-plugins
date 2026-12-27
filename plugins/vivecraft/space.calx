@@ -1,0 +1,109 @@
+/// Directions and rotations as Vivecraft has them: forward is negative Z.
+import std.math.{atan2, cos, sin}
+
+pub struct V3 {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+}
+
+impl V3 {
+    pub fn plus(self, o: V3) -> V3 { return V3 { x: self.x + o.x, y: self.y + o.y, z: self.z + o.z } }
+    pub fn minus(self, o: V3) -> V3 { return V3 { x: self.x - o.x, y: self.y - o.y, z: self.z - o.z } }
+    pub fn times(self, n: f64) -> V3 { return V3 { x: self.x * n, y: self.y * n, z: self.z * n } }
+    pub fn dot(self, o: V3) -> f64 { return self.x * o.x + self.y * o.y + self.z * o.z }
+    pub fn cross(self, o: V3) -> V3 {
+        return V3 { x: self.y * o.z - self.z * o.y, y: self.z * o.x - self.x * o.z, z: self.x * o.y - self.y * o.x }
+    }
+    pub fn length(self) -> f64 { return self.dot(self).sqrt() }
+    pub fn finite(self) -> bool { return self.x.is_finite() and self.y.is_finite() and self.z.is_finite() }
+    /// This way with a length of 1, or none where it's no way at all.
+    pub fn unit(self) -> V3? {
+        let size = self.length()
+        return if size.is_finite() and size > 0.000001 { some(self.times(1.0 / size)) } else { none }
+    }
+}
+
+pub struct Quat {
+    pub w: f64 = 1.0
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+}
+
+impl Quat {
+    pub fn turn(self, v: V3) -> V3 {
+        let size = self.w * self.w + self.x * self.x + self.y * self.y + self.z * self.z
+        let axis = V3 { x: self.x, y: self.y, z: self.z }
+        let across = axis.cross(v).times(2.0 / size)
+        return v.plus(across.times(self.w)).plus(axis.cross(across))
+    }
+}
+
+pub struct Pose {
+    pub position: V3
+    pub rotation: Quat
+}
+
+impl Pose {
+    pub fn forward(self) -> V3 { return self.rotation.turn(V3 { z: -1.0 }) }
+}
+
+/// The way someone with this yaw and pitch looks, in degrees as the game has them.
+pub fn look(yaw: f32, pitch: f32) -> V3 {
+    let (y, p) = (f64(yaw) * 0.017453292519943295, f64(pitch) * 0.017453292519943295)
+    return V3 { x: -sin(y) * cos(p), y: -sin(p), z: cos(y) * cos(p) }
+}
+
+/// The yaw and pitch of an entity that flies `way`, which the game counts the other way round
+/// than a player's.
+pub fn flight_angles(way: V3) -> (f32, f32) {
+    let across = (way.x * way.x + way.z * way.z).sqrt()
+    return (f32.nearest(atan2(way.x, way.z) * 57.29577951308232), f32.nearest(atan2(way.y, across) * 57.29577951308232))
+}
+
+/// `v` turned the way that takes `from` to `to`, both of length 1. It keeps an arrow's spread as
+/// it's turned from where the head looks to where the hand points.
+pub fn turned(v: V3, from: V3, to: V3) -> V3 {
+    let along = from.dot(to)
+    if along > 0.9999999 { return v }
+    if along < -0.9999999 { return v.times(-1.0) }
+    let axis = from.cross(to)
+    return v.times(along).plus(axis.cross(v)).plus(axis.times(axis.dot(v) / (1.0 + along)))
+}
+
+fn near(a: V3, b: V3) -> bool { return a.minus(b).length() < 0.00001 }
+
+@test
+fn a_rotation_turns_forward() {
+    let still = Pose { position: V3(), rotation: Quat() }
+    assert(near(still.forward(), V3 { z: -1.0 }))
+    // A quarter turn about Y takes forward to negative X.
+    let half = 0.5f64.sqrt()
+    let left = Pose { position: V3(), rotation: Quat { w: half, y: half } }
+    assert(near(left.forward(), V3 { x: -1.0 }))
+    // A quaternion that isn't of length 1 turns the same.
+    let big = Pose { position: V3(), rotation: Quat { w: half * 1.3, y: half * 1.3 } }
+    assert(near(big.forward(), V3 { x: -1.0 }))
+}
+
+@test
+fn looks_match_the_game() {
+    assert(near(look(0.0f32, 0.0f32), V3 { z: 1.0 }))
+    assert(near(look(90.0f32, 0.0f32), V3 { x: -1.0 }))
+    assert(near(look(0.0f32, 90.0f32), V3 { y: -1.0 }))
+    let (yaw, pitch) = flight_angles(V3 { x: 1.0, y: 1.0 })
+    assert((yaw - 90.0f32).abs() < 0.001f32 and (pitch - 45.0f32).abs() < 0.001f32)
+}
+
+@test
+fn turning_keeps_speed_and_spread() {
+    let from = look(30.0f32, 10.0f32)
+    let to = look(-80.0f32, -40.0f32)
+    assert(near(turned(from.times(3.0), from, to), to.times(3.0)))
+    let stray = from.plus(V3 { x: 0.02, y: -0.01, z: 0.01 }).times(2.5)
+    let out = turned(stray, from, to)
+    assert((out.length() - stray.length()).abs() < 0.00001)
+    assert((out.dot(to) - stray.dot(from)).abs() < 0.00001)
+    assert(near(turned(from, from, from), from) and near(turned(from, from, from.times(-1.0)), from.times(-1.0)))
+}
