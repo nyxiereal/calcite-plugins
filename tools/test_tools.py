@@ -125,7 +125,7 @@ class ReleaseTest(unittest.TestCase):
             self.submit()
 
     def test_a_plugin_held_back_is_not_sent(self):
-        self.assertIn("not for the store", store.release(self.store, "aragonite", self.bundle))
+        self.assertIn("held back", store.release(self.store, "aragonite", self.bundle))
         self.assertEqual(self.store.log, [])
 
 
@@ -243,9 +243,9 @@ class PluginsTest(unittest.TestCase):
 
     def test_plan_releases_what_has_no_tag(self):
         versions = {id_: m["version"] for id_, m in plugins.manifests().items()}
-        tags = [plugins.tag(id_, v) for id_, v in versions.items() if id_ != "timber"]
+        tags = [plugins.tag(id_, v) for id_, v in versions.items() if id_ not in ("timber", "aragonite")]
         with mock.patch.object(plugins, "git", lambda *a: tags if a[0] == "tag" else []):
-            self.assertEqual(plugins.plan("HEAD"), {"test": ["timber"], "release": ["timber"]})
+            self.assertEqual(plugins.plan("HEAD"), {"test": ["timber"], "release": ["timber"]}, "Aragonite is held back")
 
 
 if __name__ == "__main__":

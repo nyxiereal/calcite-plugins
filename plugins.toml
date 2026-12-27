@@ -1,12 +1,12 @@
 # How each plugin is released. Its name, version and listing are in its own plugin.toml.
 #
-# store      whether releases go to the store at calcitemc.com. They go to GitHub either way
-# why        what a plugin that doesn't go to the store waits for
+# release    false keeps a plugin out of the store and off the releases page. CI still tests it
+# why        what a plugin that's held back waits for
 # banner     describes art/banner.png to somebody who can't see it
 # gallery    screenshots for its page, each a file and a description
 
 [aragonite]
-store = false
+release = false
 why = "It needs plugin API 1.27 with ellipog/calcite#1917, which no Calcite release has."
 banner = "Aragonite: a loose heap of blocks beside the same blocks packed tight"
 

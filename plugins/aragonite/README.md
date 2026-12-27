@@ -32,7 +32,7 @@ One client that joins with a view distance of 32 has all its chunks in 3.6 s, an
 
 You need a Calcite with plugin ABI 1.27, on Linux (x86-64 or arm64) or Windows (x86-64).
 
-1. Download the newest `aragonite` bundle from the [releases](https://github.com/nyxiereal/calcite-plugins/releases) and put it in `plugins/`.
+1. There's no release yet, so build the bundle with `make aragonite` in the repository's root, and put the `.calcite` file from `plugins/aragonite/build/` in `plugins/`.
 2. Trust the plugin in `calcite.properties`, as it's native code:
 
    ```properties

@@ -37,7 +37,7 @@ python3 tools/plugins.py bump timber 0.3.0 "What's new, for the store and the re
 
 Commit that and push it to `main`. CI tests the plugin on a real server, builds it for every platform, submits it to the store and makes a GitHub release with the tag `timber-v0.3.0`. The store shows a version once its team has approved it. An approved version can't be replaced, so a fix needs a new number.
 
-`plugins.toml` says which plugins go to the store and describes their pictures. A daily job sends the icons, banners and screenshots that the store doesn't have yet.
+`plugins.toml` says which plugins are held back and describes their pictures. Aragonite is, until a Calcite release can run it. A daily job sends the icons, banners and screenshots that the store doesn't have yet.
 
 ## Folders
 

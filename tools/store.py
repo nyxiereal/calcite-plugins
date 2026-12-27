@@ -89,8 +89,8 @@ def listing(id_, manifest):
 def release(store, id_, bundle):
     """Submits a bundle, unless the store has it. Gives what came of it."""
     manifest = manifests()[id_]
-    if not settings()[id_].get("store", True):
-        return f"{id_}: not for the store. {settings()[id_].get('why', '')}".strip()
+    if not settings()[id_].get("release", True):
+        return f"{id_}: held back. {settings()[id_].get('why', '')}".strip()
     version, data = manifest["version"], bundle.read_bytes()
     digest = hashlib.sha256(data).hexdigest()
     ours = [r for r in store("list_releases", project=id_) if r["version"] == version]
@@ -148,7 +148,7 @@ def fetch(url):
 def media(store, id_, get=fetch):
     """Brings a plugin's images up to date. Gives a line for each thing it did or can't do yet."""
     how, folder = settings()[id_], ROOT / "plugins" / id_
-    if not how.get("store", True):
+    if not how.get("release", True):
         return []
     if not any(r["state"] == "approved" and not r.get("revoked_at") for r in store("list_releases", project=id_)):
         return [f"{id_}: its images wait for the store to approve a first release"]

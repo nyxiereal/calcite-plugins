@@ -117,11 +117,11 @@ def git(*args):
 
 def plan(base=None):
     """The plugins to test, and of those the ones to release, whose version has no tag yet."""
-    every = manifests()
+    every, how = manifests(), settings()
     known = base and subprocess.run(["git", "cat-file", "-e", f"{base}^{{commit}}"], cwd=ROOT, capture_output=True).returncode == 0
     changed = affected(git("diff", "--name-only", base, "HEAD")) if known else sorted(every)
     tags = set(git("tag"))
-    release = [id_ for id_, manifest in every.items() if tag(id_, manifest["version"]) not in tags]
+    release = [id_ for id_, manifest in every.items() if how[id_].get("release", True) and tag(id_, manifest["version"]) not in tags]
     return {"test": sorted({*changed, *release}), "release": release}
 
 
