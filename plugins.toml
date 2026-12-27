@@ -1,0 +1,31 @@
+# How each plugin is released. Its name, version and listing are in its own plugin.toml.
+#
+# store      whether releases go to the store at calcitemc.com. They go to GitHub either way
+# why        what a plugin that doesn't go to the store waits for
+# banner     describes art/banner.png to somebody who can't see it
+# gallery    screenshots for its page, each a file and a description
+
+[aragonite]
+store = false
+why = "It needs plugin API 1.27 with ellipog/calcite#1917, which no Calcite release has."
+banner = "Aragonite: a loose heap of blocks beside the same blocks packed tight"
+
+[discord_bridge]
+banner = "Causeway: a causeway of basalt columns between two shores, with a speech bubble over each"
+
+[ridgeline]
+banner = "Ridgeline: five mountain ranges behind each other, each one fainter"
+
+[timber]
+banner = "Timberline: a felled tree beside its stump, in front of a wood and two bare peaks"
+
+[touchstone]
+banner = "Touchstone: a player's impossible path through the air, beside a black stone with two streaks"
+
+[vivecraft]
+banner = "Doublespar: a VR headset and two hands, and their double"
+gallery = [["docs/hands.png", "A VR player seen by another player who has Vivecraft: hands down, then raised"]]
+
+[voicechat]
+banner = "Phonolite: rings of sound that run over the ground from a player"
+gallery = [["docs/speaking.png", "Two players talking, each with a speaker icon beside their name"]]

@@ -1,0 +1,98 @@
+# Tests the plugins a change can affect. On main, a plugin whose version has no tag yet is then
+# submitted to the store and released on GitHub, so raising a version in plugin.toml publishes it.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      test: ${{ steps.plan.outputs.test }}
+      release: ${{ steps.plan.outputs.release }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the manifests and the tools
+        run: |
+          python3 -m pip install --quiet --break-system-packages pillow==13.0.0
+          make check
+          shellcheck -x tools/setup.sh
+      # A run by hand has no base, so it tests every plugin.
+      - id: plan
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: python3 tools/plugins.py plan ${BASE:+"$BASE"} | tee -a "$GITHUB_OUTPUT"
+
+  test:
+    name: Test ${{ matrix.plugin }}
+    needs: plan
+    if: needs.plan.outputs.test != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        plugin: ${{ fromJSON(needs.plan.outputs.test) }}
+    uses: ./.github/workflows/plugin.yml
+    with:
+      plugin: ${{ matrix.plugin }}
+
+  release:
+    name: Release ${{ matrix.plugin }}
+    needs: [plan, test]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && needs.plan.outputs.release != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: store
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        plugin: ${{ fromJSON(needs.plan.outputs.release) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.plugin }}
+          path: bundle
+      - name: Submit to the store
+        env:
+          CALCITE_STORE_KEY: ${{ secrets.CALCITE_STORE_KEY }}
+          PLUGIN: ${{ matrix.plugin }}
+        run: python3 tools/store.py release "$PLUGIN" "$(echo bundle/*.calcite)" | tee -a "$GITHUB_STEP_SUMMARY"
+      # The tag comes last. Until there is one, running this again picks up where it stopped.
+      - name: Release on GitHub
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PLUGIN: ${{ matrix.plugin }}
+        run: |
+          set -euo pipefail
+          read -r tag title < <(python3 -c '
+          import sys, tomllib
+          m = tomllib.load(open(f"plugins/{sys.argv[1]}/plugin.toml", "rb"))
+          open("notes.md", "w").write(m["directory"]["notes"] + "\n")
+          print(m["id"] + "-v" + m["version"], m["name"], m["version"])' "$PLUGIN")
+          gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
+            gh release create "$tag" bundle/*.calcite -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$title" --notes-file notes.md --latest=false

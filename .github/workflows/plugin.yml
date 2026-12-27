@@ -1,0 +1,111 @@
+# Builds one plugin for every platform it's released for, and runs all its tests on a real server.
+name: Plugin
+
+on:
+  workflow_call:
+    inputs:
+      plugin:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  PLUGIN: ${{ inputs.plugin }}
+
+jobs:
+  # Calx builds only for the system it runs on.
+  arm64:
+    name: Build and test on arm64
+    if: inputs.plugin == 'vivecraft'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up
+        run: |
+          tools/setup.sh vanilla
+          .toolchain/calx/bin/calx update --toolchain
+      - name: Test
+        run: make -C "plugins/$PLUGIN" test
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.plugin }}-arm64
+          path: plugins/${{ inputs.plugin }}/build/native/linux-arm64.so
+          if-no-files-found: error
+          retention-days: 1
+
+  test:
+    name: Build and test
+    needs: arm64
+    if: "!cancelled() && needs.arm64.result != 'failure'"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Calcite and Calx
+        run: |
+          tools/setup.sh vanilla
+          .toolchain/calx/bin/calx update --toolchain
+      - name: Set up cross compilers
+        if: contains(fromJSON('["aragonite", "ridgeline", "voicechat"]'), inputs.plugin)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends clang lld gcc-aarch64-linux-gnu libc6-dev-arm64-cross gcc-mingw-w64-x86-64 zlib1g-dev libzstd-dev zstd
+      - name: Set up the Discord stand-in
+        if: inputs.plugin == 'discord_bridge'
+        run: python3 -m pip install --quiet --break-system-packages websockets==17.2
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: inputs.plugin == 'ridgeline'
+        with:
+          node-version: 24
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: contains(fromJSON('["discord_bridge", "voicechat"]'), inputs.plugin)
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: rust-${{ inputs.plugin }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+      - name: Take the arm64 build
+        if: inputs.plugin == 'vivecraft'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.plugin }}-arm64
+          path: plugins/${{ inputs.plugin }}/build/native
+      # The runner has four cores, and the servers under test measure time.
+      - name: Test
+        run: make -C "plugins/$PLUGIN" -j4 test JOBS=2
+      - name: Test the terrain baker
+        if: inputs.plugin == 'ridgeline'
+        run: make -C "plugins/$PLUGIN" test-bake
+      - name: Pack for every platform
+        run: |
+          make -C "plugins/$PLUGIN" -j4 all
+          sha256sum "plugins/$PLUGIN"/build/*.calcite | tee -a "$GITHUB_STEP_SUMMARY"
+      # Aragonite needs a plugin API that no release has, which is what the store would say.
+      - name: Ask the store's code whether it would take the bundle
+        if: inputs.plugin != 'aragonite'
+        run: make -C "plugins/$PLUGIN" inspect
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.plugin }}
+          path: plugins/${{ inputs.plugin }}/build/*.calcite
+          if-no-files-found: error
+          retention-days: 30
+      - name: Keep the logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.plugin }}-logs
+          path: plugins/${{ inputs.plugin }}/build/**/*.log
+          if-no-files-found: ignore
+          retention-days: 7

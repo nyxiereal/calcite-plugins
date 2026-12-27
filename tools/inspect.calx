@@ -1,0 +1,31 @@
+/// Inspects bundles with the code the store runs on an upload, and says what it would refuse.
+/// `make -C plugins/<id> inspect` runs it from a checkout of Calcite, whose modules it uses.
+module test.inspect_bundles
+
+import plugin.directory_inspect.{inspect_upload}
+import std.env.{args}
+import std.fs.{read}
+import std.process.{exit}
+
+pub fn main() {
+    var bad = false
+    for path in args() {
+        match inspect_upload(read(path.copy())!) {
+            ok(done) => {
+                let r = done.0
+                println("{r.id} {r.version}: {r.size} bytes, needs {r.needed}")
+                for t in r.targets { println("  {t.key}: {t.badge}") }
+                for n in r.notes { println("  note: {n}") }
+                for p in r.problems {
+                    println("  problem: {p}")
+                    bad = true
+                }
+            },
+            err(why) => {
+                println("{path}: {why}")
+                bad = true
+            },
+        }
+    }
+    if bad { exit(1) }
+}

@@ -1,0 +1,38 @@
+# Brings the store's icons, banners and screenshots up to date. The store takes a plugin's images
+# only once it has approved a first release, which happens at any time, so this looks every day.
+name: Store media
+
+on:
+  push:
+    branches: [main]
+    paths: ["plugins/*/art/*.png", "plugins/*/docs/*.png", plugins.toml]
+  schedule:
+    - cron: "17 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency: store-media
+
+jobs:
+  media:
+    name: Update the images
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: store
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          CALCITE_STORE_KEY: ${{ secrets.CALCITE_STORE_KEY }}
+        run: |
+          set -o pipefail
+          python3 -m pip install --quiet --break-system-packages pillow==13.0.0
+          python3 tools/store.py media | tee -a "$GITHUB_STEP_SUMMARY"
