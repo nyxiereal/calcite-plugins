@@ -7,10 +7,11 @@ import plugin.capabilities.{Budgets}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.wasm.{WasmConfig}
 import protocol.chat.{ServerboundChatCommand}
-import protocol.play.{ClientboundSystemChat, ClientboundTeleportEntity, ServerboundAttack, ServerboundClientTickEnd, ServerboundMovePlayerPosRot, ServerboundMoveVehicle, ServerboundPlayerAction}
+import protocol.play.{ClientboundSystemChat, ClientboundTeleportEntity, ServerboundAttack, ServerboundClientCommand, ServerboundClientTickEnd, ServerboundMovePlayerPosRot, ServerboundMoveVehicle, ServerboundPlayerAction}
 import protocol.ids.{packet_names}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader}
+import resources.identifier.{Identifier}
 import server.link.{Link}
 import std.env.{variable}
 import std.fs.{copy, make_dir_all, temp_dir, write_text}
@@ -18,7 +19,11 @@ import std.math
 import std.net.{Net}
 import std.path.{join}
 import std.time.{Instant, Timestamp}
+import storage.level.{Spawn}
+import storage.players.{PlayerFiles}
 import test.support.hostile.{Rig, answer, load_vanilla_data, open_server_on, packet, stopped, use_item, use_on}
+import test.support.live_probe.{plugin_server}
+import test.support.plugin_fixture.{run_child}
 import world.pos.{BlockPos}
 
 struct Solid { x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64 }
@@ -217,15 +222,28 @@ fn install(wasm: bool, plugins: String, config: String) {
     write_text(join(join(plugins.copy(), "touchstone"), "config.toml"), config)!
 }
 
-fn start(wasm: bool, config: String, installed: bool = true) -> Rig {
-    let dir = temp_dir()!
+fn start(wasm: bool, config: String, installed: bool = true, prison: String? = none, fresh: bool = true) -> Rig {
+    let dir = prison.copy() ?? temp_dir()!
     let plugins = join(dir.copy(), "plugins")
     make_dir_all(plugins.copy())!
-    if installed { install(wasm, plugins, config) }
+    if installed and fresh { install(wasm, plugins, config) }
     // A move that comes once the plugin's time for its client is spent is turned back unseen, and the
     // moves here come faster than any player's. So that a slow machine gives the same answers, it has long.
     var settings = Settings { budgets: Budgets { tick_ms: 1000 }, dir: plugins, cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy() }
     if wasm { settings.wasm = some(WasmConfig { allow_download: true }) } else { settings.trusted = ["touchstone"] }
+    if prison != none {
+        settings.budgets = Budgets {}
+        settings.configure_dynamic_worlds()
+        let vanilla = load_vanilla_data()
+        var host = PluginHost.boot(settings, [], some(vanilla.registries.copy()))
+        let startup = host.take_notices()
+        assert(host.load_order == [String("touchstone")], "{startup}")
+        var rig = plugin_server(host, dir, fresh, worldgen: true, saving: true)
+        let spawn = Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }
+        rig.server.set_spawn(spawn, 0, some(PlayerFiles { folder: "{dir}/world/players/data" }))
+        rig.server.server_started()
+        return rig
+    }
     var host = PluginHost.start(settings, [])
     let startup = host.take_notices()
     assert(not installed or host.load_order == [String("touchstone")], "{startup}")
@@ -681,8 +699,143 @@ fn timer(wasm: bool) {
     if let d = mut rig.server.driver.value { d.host.shutdown() }
 }
 
+fn wait_for_cell(rig: mut Rig, c: usize) {
+    for _ in 0..1200 {
+        rig.tick()
+        rig.accept_pending(c)
+        if rig.clients[c].at == (8.5, 290.0, 8.5) { break }
+    }
+    faults(mut rig)
+    let name = rig.clients[c].name.copy()
+    let dimension = answer(mut rig, "data get entity {name} Dimension")
+    assert(dimension.contains("touchstone:shadow_realm"), "wrong dimension: {dimension}")
+    let status = answer(mut rig, "touchstone player {name}")
+    assert(rig.clients[c].at == (8.5, 290.0, 8.5) and not rig.clients[c].closed, "{name} missed the cell: {rig.clients[c].at}, {status}")
+    assert(status.contains("Shadow Realm") and status.contains("Kicks: 0"), status)
+}
+
+fn send_to_cell(rig: mut Rig, c: usize) {
+    let name = rig.clients[c].name.copy()
+    rig.console("gamemode survival {name}")
+    var w = put(mut rig, c, 2.5, -60.0, 0.5)
+    for _ in 0..12 {
+        w.z += 0.7
+        if beat(mut rig, c, mut w) { break }
+    }
+    wait_for_cell(mut rig, c)
+}
+
+fn shadow(wasm: bool) {
+    if let saved = variable("SHADOW_RESTART") ?? variable("SHADOW_DISABLED") {
+        var rig = start(wasm, String(), prison: some(saved), fresh: false)
+        let prisoner = rig.join("Alex")
+        if variable("SHADOW_DISABLED") != none {
+            rig.tick_n(50)
+            assert(not answer(mut rig, "touchstone player Alex").contains("Shadow Realm"), "held after disabling")
+            assert(rig.clients[prisoner].at.1 == -60.0, "left over the void after disabling: {rig.clients[prisoner].at}")
+        } else {
+            wait_for_cell(mut rig, prisoner)
+            let block = answer(mut rig, "execute in touchstone:shadow_realm if block 10 290 8 stone")
+            assert(block.contains("passed"), "lost a block across restart: {block}")
+        }
+        faults(mut rig)
+        stopped(mut rig)
+        if let d = mut rig.server.driver.value { d.host.shutdown() }
+        return
+    }
+    let dir = temp_dir()!
+    var rig = start(wasm, "shadow_realm = true\nkick_level = 1\n", prison: some(dir.copy()))
+    let boss = rig.join("Boss")
+    rig.console("op Boss")
+    let c = rig.join("Steve")
+    send_to_cell(mut rig, c)
+    let border = answer(mut rig, "execute in touchstone:shadow_realm run worldborder get")
+    assert(border.contains("16"), border)
+    assert(not rig.server.world_settings_for_test(3).0 and rig.server.world_settings_for_test(0).0, "wrong world has PvP disabled")
+    rig.tick_n(25)
+    faults(mut rig)
+    for x in 0..16 {
+        for z in 0..16 {
+            let light = rig.server.light_at_for_test(3, BlockPos { x: x, y: 291, z: z })
+            assert(light == (0, 0), "light at {x} {z}: {light}")
+        }
+    }
+    let effects = answer(mut rig, "data get entity Steve active_effects")
+    assert(effects.contains("minecraft:darkness"), effects)
+    rig.console("tp Steve Boss")
+    rig.console("tp Boss Steve")
+    rig.tick_n(4)
+    assert(not rig.clients[c].pending and not rig.clients[boss].pending, "someone crossed the prison border")
+    rig.console("item replace entity Steve weapon.mainhand with slime_block")
+    var w = Walker { x: 8.5, y: 290.0, z: 8.5 }
+    look(mut rig, c, mut w, 0.0, 45.0)
+    rig.send(c, packet_on(BlockPos { x: 8, y: 289, z: 10 }))
+    rig.tick_n(3)
+    let placed = answer(mut rig, "execute in touchstone:shadow_realm if block 8 290 10 slime_block")
+    assert(placed.contains("passed"), "could not place a block: {placed}")
+    mine(mut rig, c, 8, 290, 10)
+    let mined = answer(mut rig, "execute in touchstone:shadow_realm if block 8 290 10 air")
+    assert(mined.contains("passed"), "could not mine a block: {mined}")
+    let other = rig.join("Alex")
+    send_to_cell(mut rig, other)
+    var target_at = Walker { x: 8.5, y: 290.0, z: 8.5 }
+    target_at.solids = [Solid { x0: 0.0, x1: 16.0, y0: 288.0, y1: 290.0, z0: 0.0, z1: 16.0 }]
+    assert(run(mut rig, other, mut target_at, 8, false, false) == 0, "could not walk inside the cell")
+    rig.tick_n(80)
+    look(mut rig, c, mut w, 0.0, 0.0)
+    let before = answer(mut rig, "data get entity Alex Health")
+    let target = rig.clients[other].id
+    hit(mut rig, c, target)
+    assert(answer(mut rig, "data get entity Alex Health") == before, "PvP in the Shadow Realm")
+    rig.clients[c].listening = true
+    rig.clients[boss].listening = true
+    rig.tick_n(620)
+    faults(mut rig)
+    let reg = load_vanilla_data().registries
+    let sounds = reg.value.find_builtin("sound_event")!
+    let cave = reg.value.builtin[sounds].id(Identifier { namespace: "minecraft", path: "ambient.cave" })!
+    assert(rig.clients[c].sounds.any(|s| s.source == 8 and s.sound.id == cave + 1), "missing cave sound")
+    assert(not rig.clients[boss].sound_ids.contains(cave), "sound leaked to the Overworld")
+    let last = rig.clients[c].teleport
+    rig.console("kill Steve")
+    rig.tick_n(25)
+    rig.send(c, packet(ServerboundClientCommand { action: 0 }, State.Play))
+    rig.tick_n(4)
+    assert(rig.clients[c].teleport != last and rig.clients[c].at == (8.5, 290.0, 8.5), "wrong respawn: {rig.clients[c].at}")
+    rig.accept_pending(c)
+    rig.console("kick Steve")
+    assert(rig.closes(c))
+    rig.tick_n(3)
+    let back = rig.join("Steve")
+    wait_for_cell(mut rig, back)
+    let reset = ask(mut rig, boss, "touchstone reset Steve")
+    assert(reset.contains("release"), reset)
+    rig.tick_n(60)
+    rig.accept_pending(back)
+    faults(mut rig)
+    assert(rig.clients[back].at.0 == 2.5 and rig.clients[back].at.1 == -60.0, "release: {rig.clients[back].at}")
+    assert(not answer(mut rig, "touchstone player Steve").contains("Shadow Realm"))
+    assert(not answer(mut rig, "data get entity Steve active_effects").contains("minecraft:darkness"))
+    assert(answer(mut rig, "touchstone player Alex").contains("Shadow Realm"))
+    rig.console("item replace entity Alex weapon.mainhand with stone")
+    rig.send(other, packet_on(BlockPos { x: 10, y: 289, z: 8 }))
+    rig.tick_n(4)
+    assert(answer(mut rig, "execute in touchstone:shadow_realm if block 10 290 8 stone").contains("passed"))
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+    // A native plugin can bind only once per process.
+    run_child("shadow", "SHADOW_RESTART", dir, keep: true)
+    write_text("{dir}/plugins/touchstone/config.toml", "shadow_realm = false\n")!
+    run_child("shadow", "SHADOW_DISABLED", dir)
+}
+
 pub fn main() {
     let wasm = variable("RUNTIME") == some(String("wasm"))
+    if variable("CASE") == some(String("shadow")) {
+        shadow(wasm)
+        println("ok")
+        return
+    }
     if variable("CASE") == some(String("timer")) {
         timer(wasm)
         println("ok")
@@ -693,7 +846,7 @@ pub fn main() {
         return
     }
     let alerts = variable("CASE") == some(String("alerts"))
-    let cfg = if alerts { "player_alerts_only = true\nkick_level = 1\n" } else { "kick_level = 0\n" }
+    let cfg = if alerts { "player_alerts_only = true\nshadow_realm = true\nkick_level = 1\n" } else { "kick_level = 0\n" }
     var rig = start(wasm, String(cfg))
     let boss = rig.join("Boss")
     rig.console("op Boss")
@@ -724,6 +877,7 @@ pub fn main() {
         let said = chat(mut rig, boss)
         assert(said.contains("Steve failed fly"), "staff missed the alert: {said}")
         assert(not rig.clients[c].closed, "alert-only flight kicked the player")
+        assert(not answer(mut rig, "touchstone player Steve").contains("Shadow Realm"), "alert-only flight sent the player to prison")
         caught(mut rig, boss, "flight in alert-only mode", "fly")
         stopped(mut rig)
         if let d = mut rig.server.driver.value { d.host.shutdown() }

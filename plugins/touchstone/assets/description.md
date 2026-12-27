@@ -8,4 +8,6 @@ Calcite already refuses what vanilla refuses. Touchstone checks what vanilla let
 - **Blocks.** Placing and breaking without looking.
 - **X-ray.** An alert when someone digs to vein after vein of diamond or ancient debris with little rock in between. It never kicks for this.
 
+Turn on `shadow_realm` to send repeat offenders to a dark, one-chunk prison instead of kicking them. They can mine and build there. PvP is off. Staff can release them with `/touchstone reset <name>`.
+
 Players need nothing installed. By default, only the x-ray and boat checks apply to Bedrock players who join through Floodgate.

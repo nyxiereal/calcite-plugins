@@ -1,0 +1,246 @@
+/// The Shadow Realm has one shared cell and a saved return point for each prisoner.
+module shadow
+
+import calcite.{AbiError, BlockPos, GlobalCtx, HEIGHTMAP_MOTION_BLOCKING, LOG_LEVEL_WARN, Location, Player, REGISTRY_MOB_EFFECT, RegionCtx, SOUND_CATEGORY_AMBIENT, STATUS_DENIED, STATUS_STALE_HANDLE, Vec3, WORLD_OPEN_STATE_FAILED, WORLD_OPEN_STATE_PENDING, World}
+import calcite.attrs.{Owner, Priority, message, on, save, session}
+import calcite.kit.{Delivery, Event, Place, To, to_bytes}
+import calcite.world_tools.{ACT_ARRIVE, ACT_BREAK, ACT_BUILD, ACT_ENTER, ACT_LEAVE, ACT_WARP, CAUSE_FALLING, CAUSE_PISTON, EDIT_DONE, EDIT_STOPPED, Edit, Guard, all_explosions, all_fluids, end_edit, mask_of, read_edit, set_guards}
+import std.nbt.{Tag}
+
+const NAME: str = "touchstone:shadow_realm"
+const FLOOR: i32 = 289
+const ROOF: i32 = FLOOR + 16
+const LANDING: Vec3 = Vec3 { x: 8.5, y: f64(FLOOR + 1), z: 8.5 }
+
+@session(per: Owner.Global)
+pub struct Realm {
+    pub world: u64 = 0
+    pub edit: i64 = 0
+    pub ready: bool = false
+    pub failed: bool = false
+    pub next_sound: i64 = 0
+}
+
+@save(per: Owner.World)
+pub struct Cell {
+    pub built: bool = false
+}
+
+@save(per: Owner.Player)
+pub struct Sentence {
+    pub origin: Place = Place { world: "" }
+    pub released: bool = false
+}
+
+impl Sentence {
+    pub fn active(self) -> bool { return self.origin.world != "" and not self.released }
+}
+
+pub fn imprison(ctx: RegionCtx, player: Player) -> bool ! AbiError {
+    let realm = try Realm.of(ctx)
+    if realm.failed or (try Sentence.of(ctx, player)).origin.world != "" { return false }
+    let at = try ctx.player_location(player)
+    let name = try ctx.world_name(World { raw: at.world })
+    if name == NAME { return false }
+    let origin = Place { world: name, x: at.x, y: at.y, z: at.z, yaw: at.yaw, pitch: at.pitch }
+    try (Sentence { origin: origin }).put(ctx, player)
+    if realm.ready { try (Visit { player: player.raw }).send(ctx, To.Player(player), Delivery {}) }
+    return true
+}
+
+fn pos(x: i32, y: i32, z: i32) -> BlockPos { return BlockPos { x: x, y: y, z: z } }
+
+fn inside(at: Vec3) -> bool {
+    return at.x >= 0.0 and at.x < 16.0 and at.z >= 0.0 and at.z < 16.0 and at.y >= f64(FLOOR) and at.y < f64(ROOF)
+}
+
+// Put the walls outside the border so all 256 columns are usable.
+fn build(ctx: GlobalCtx, world: World) -> i64 ! AbiError {
+    let bedrock = try ctx.block_state_resolve("minecraft:bedrock")
+    var edit = Edit.new()
+    for y in [FLOOR - 1, ROOF] { edit.fill(pos(-1, y, -1), pos(16, y, 16), bedrock) }
+    for side in [-1, 16] {
+        edit.fill(pos(-1, FLOOR, side), pos(16, ROOF - 1, side), bedrock)
+        edit.fill(pos(side, FLOOR, 0), pos(side, ROOF - 1, 15), bedrock)
+    }
+    if not (try Cell.of(ctx, world)).built {
+        edit.fill(pos(0, FLOOR, 0), pos(15, FLOOR, 15), try ctx.block_state_resolve("minecraft:blackstone"))
+        edit.fill(pos(0, FLOOR + 1, 0), pos(15, ROOF - 1, 15), try ctx.block_state_resolve("minecraft:air"))
+    }
+    return (try edit.queue(ctx, world, undo: false))[0]
+}
+
+// World opening and the block edit both finish on later ticks. Never send anyone into a partial cell.
+fn prepare(ctx: GlobalCtx, realm: mut Realm) ! AbiError {
+    if realm.world == 0 {
+        if let ok(loaded) = ctx.world_by_name(String(NAME)) {
+            realm.world = loaded.raw
+        } else {
+            var settings = LinkedMap<String, Tag>()
+            settings.insert("like", Tag.String("minecraft:overworld"))
+            realm.world = (try ctx.world_create(String(NAME), to_bytes(Tag.Compound(settings)))).raw
+            return
+        }
+    }
+    let world = World { raw: realm.world }
+    let state = try ctx.world_open_state(world)
+    if state == WORLD_OPEN_STATE_PENDING { return }
+    if state == WORLD_OPEN_STATE_FAILED {
+        realm.failed = true
+        try ctx.log(LOG_LEVEL_WARN, "Could not open the Shadow Realm. Check the server log.")
+        return
+    }
+    if realm.edit == 0 {
+        try ctx.world_set_border_center(world, 8.0, 8.0)
+        try ctx.world_set_border_size(world, 16.0, 0)
+        try ctx.world_set_pvp(world, false)
+        try ctx.world_set_spawning(world, false)
+        // Keep the landing clear without protecting the rest of the floor from mining.
+        let pad = Guard { min: pos(8, FLOOR, 8), max: pos(8, FLOOR + 2, 8), deny: mask_of([ACT_BUILD, ACT_BREAK, CAUSE_PISTON, CAUSE_FALLING]) | all_fluids() | all_explosions() }
+        let cell = Guard { min: pos(0, FLOOR, 0), max: pos(15, ROOF - 1, 15), deny: mask_of([ACT_ENTER, ACT_LEAVE, ACT_ARRIVE, ACT_WARP]) }
+        try set_guards(ctx, world, [pad, cell])
+        realm.edit = try build(ctx, world)
+        return
+    }
+    let edit = try read_edit(ctx, world, realm.edit)
+    if edit.phase != EDIT_DONE and edit.phase != EDIT_STOPPED { return }
+    try end_edit(ctx, world, realm.edit)
+    if edit.phase == EDIT_STOPPED or edit.failed != 0 or edit.conflicts != 0 {
+        realm.failed = true
+        try ctx.log(LOG_LEVEL_WARN, "Could not finish the Shadow Realm cell. Check the world's block protections.")
+        return
+    }
+    try (Cell { built: true }).put(ctx, world)
+    realm.ready = true
+}
+
+@message(region: "visit")
+pub struct Visit {
+    pub player: u64
+    pub sound: bool = false
+}
+
+pub fn watch(ctx: GlobalCtx, enabled: bool) ! AbiError {
+    var realm = try Realm.of(ctx)
+    if enabled and not realm.ready and not realm.failed {
+        if let err(reason) = prepare(ctx, mut realm) {
+            realm.failed = true
+            try ctx.log(LOG_LEVEL_WARN, "Shadow Realm setup failed: {reason.name()}. Check dynamic_worlds and world_write.")
+        }
+        try realm.put(ctx)
+    }
+    if realm.world == 0 or (enabled and not realm.ready) { return }
+    let tick = try ctx.server_tick()
+    let sound = enabled and realm.ready and tick >= realm.next_sound
+    if sound {
+        realm.next_sound = tick + 20 * (10 + i64.wrap((try ctx.random_u64()) % 21))
+        try realm.put(ctx)
+    }
+    for info in try ctx.server_players() {
+        let player = Player { raw: info.player }
+        var sentence = try Sentence.of(ctx, player)
+        if sentence.origin.world == "" { continue }
+        if not enabled and sentence.active() {
+            sentence.released = true
+            try sentence.put(ctx, player)
+        }
+        if sentence.released and info.world != realm.world {
+            try Sentence.clear(ctx, player)
+            continue
+        }
+        try (Visit { player: player.raw, sound: sound }).send(ctx, To.Player(player), Delivery {})
+    }
+}
+
+pub fn rejoin(ctx: RegionCtx, player: Player, enabled: bool) ! AbiError {
+    let sentence = try Sentence.of(ctx, player)
+    if sentence.origin.world == "" { return }
+    let realm = try Realm.of(ctx)
+    if enabled and sentence.active() and realm.ready {
+        try (Visit { player: player.raw }).send(ctx, To.Player(player), Delivery {})
+        return
+    }
+    // Before the dimension reopens, Calcite can load its coordinates in the Overworld.
+    let at = try ctx.player_location(player)
+    if not enabled or sentence.released { try Sentence.clear(ctx, player) }
+    if at.world == realm.world or inside(Vec3 { x: at.x, y: at.y, z: at.z }) {
+        try go_back(ctx, player, sentence.origin)
+    }
+}
+
+fn go_back(ctx: RegionCtx, player: Player, to: Place) ! AbiError {
+    let ok(world) = ctx.world_by_name(to.world) else {
+        // A temporary dimension can be gone by the time staff release the player.
+        let overworld = try ctx.world_by_name("minecraft:overworld")
+        let ok(y) = ctx.terrain_top_y(overworld, 8, 8, HEIGHTMAP_MOTION_BLOCKING) else {
+            try ctx.terrain_request(overworld, 8, 8)
+            return
+        }
+        try move(ctx, player, Location { world: overworld.raw, x: 8.5, y: f64(y), z: 8.5 })
+        return
+    }
+    let dark = try ctx.id_resolve(REGISTRY_MOB_EFFECT, "minecraft:darkness")
+    try ctx.entity_remove_effect(try ctx.player_entity(player), dark)
+    try move(ctx, player, Location { world: world.raw, x: to.x, y: to.y, z: to.z, yaw: to.yaw, pitch: to.pitch })
+}
+
+fn visit(ctx: RegionCtx, m: Visit) ! AbiError {
+    let player = Player { raw: m.player }
+    let sentence = try Sentence.of(ctx, player)
+    if sentence.origin.world == "" { return }
+    let at = try ctx.player_location(player)
+    let realm = try Realm.of(ctx)
+    if sentence.released {
+        if at.world == realm.world { try go_back(ctx, player, sentence.origin) }
+        return
+    }
+    let here = Vec3 { x: at.x, y: at.y, z: at.z }
+    if at.world != realm.world or not inside(here) {
+        try move(ctx, player, Location { world: realm.world, x: LANDING.x, y: LANDING.y, z: LANDING.z })
+        return
+    }
+    let dark = try ctx.id_resolve(REGISTRY_MOB_EFFECT, "minecraft:darkness")
+    try ctx.entity_add_effect(try ctx.player_entity(player), dark, 60, 0, 0)
+    if m.sound { try ctx.player_sound(player, "minecraft:ambient.cave", SOUND_CATEGORY_AMBIENT, here, 1.0f32, 1.0f32) }
+}
+
+fn move(ctx: RegionCtx, player: Player, to: Location) ! AbiError {
+    if let err(reason) = ctx.player_teleport(player, to) {
+        // Dead players are still online. The respawn handler takes them back.
+        if reason.code != STATUS_STALE_HANDLE and reason.code != STATUS_DENIED { fail reason }
+    }
+}
+
+@on("player_teleport", priority: Priority.Late)
+pub fn gate(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let realm = try Realm.of(ctx)
+    if realm.world == 0 { return }
+    let target = e.get<u64>("to_world") else return
+    let to = e.get<Vec3>("to") else return
+    let held = (try Sentence.of(ctx, player)).active()
+    if target == realm.world {
+        if not held or not realm.ready or not inside(to) { try Event.cancel(ctx, true) }
+    } else if held and realm.ready {
+        try Event.cancel(ctx, true)
+    }
+}
+
+// Stop a portal before it builds an exit, including when a prisoner rides through it.
+@on("portal_use")
+pub fn portal(ctx: RegionCtx, e: Event) ! AbiError {
+    let world = (try Realm.of(ctx)).world
+    if world != 0 and (e.get<u64>("from") == some(world) or e.get<u64>("to") == some(world)) {
+        try Event.cancel(ctx, true)
+    }
+}
+
+@on("player_respawn", priority: Priority.Late)
+pub fn respawn(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    let realm = try Realm.of(ctx)
+    if not realm.ready or not (try Sentence.of(ctx, player)).active() { return }
+    var edit = e.copy()
+    try edit.set(ctx, "world", realm.world)
+    try edit.set(ctx, "at", LANDING)
+}

@@ -4,17 +4,18 @@
 // digging too fast, floating for four seconds. This plugin judges what vanilla lets through. A
 // check adds up how far a player is over what vanilla's client can do, and acts once that can't
 // be rounding or lag: the move, hit or block is refused, staff are told, and a player who keeps at
-// it is kicked.
+// it is kicked or sent to the Shadow Realm.
 //
 // Every move runs `moved`, so its usual path reads only the player's snapshot, this plugin's
 // record of them and, as they jump, the blocks under them. Everything that could excuse a move,
 // such as their effects, the water they're in or the hit they just took, is looked up only once a
 // move is over the plain limits. A lookup that fails excuses the move.
 import calcite.{AbiError, BlockBox, BlockPos, Entity, EntitySnapshot, GAME_MODE_SURVIVAL, GlobalCtx, LOG_LEVEL_WARN, Location, Player, RegionCtx, RegistryEntry, Uuid, Vec3, World}
-import calcite.attrs.{Access, Owner, Priority, command, config, event, message, on, permission, plugin, save, session, task}
+import calcite.attrs.{Access, Owner, Priority, command, config, event, every, message, on, permission, plugin, save, session, task}
 import calcite.kit.{Argument, Delivery, Event, Nbt, Source, TaskOn, Text, To, compound, field, from_bytes, now_millis, str_required, tell, to_bytes}
 import gear.{Block, Limits, block_of, limits_of, prized, rock, wet}
 import motion.{AIR_DRAG, Body, PLAIN, REST, SLACK, ahead_after, side_limit, slip_of, up_limit}
+import shadow.{Cell, Gate, Portal, Realm, Respawn, Sentence, Visit, imprison, rejoin, watch}
 import sight.{Hull, Vec, looks_at, reach_to, size_of}
 import std.bytes.{u32_le}
 
@@ -45,6 +46,15 @@ pub struct Touchstone {
     placed: Placed
     mined: Mined
     broken: Broken
+    realm: Realm
+    cell: Cell
+    sentence: Sentence
+    visit: Visit
+    gate: Gate
+    portal: Portal
+    joined: Joined
+    respawn: Respawn
+    shadow_realm: ShadowRealm
     touchstone: Run
 }
 
@@ -53,15 +63,16 @@ pub struct Config {
     /// Checks to leave out, any of: speed, fly, ground, timer, reach, aim, build, dig, ore, boat.
     /// Leave out timer while you use /tick rate, which changes how often clients move.
     pub off: List<String> = []
-    /// Refuse the move, hit or block that gave a player away. With false, staff are only told and nobody
-    /// is kicked, which is how to try it out.
+    /// Refuse violations. Set this to false to alert staff without taking action.
     pub refuse: bool = true
-    /// Report player violations without blocking actions or kicking. Boat corrections still follow refuse.
+    /// Only report player violations. Boat corrections still follow refuse.
     pub player_alerts_only: bool = false
-    /// Run kick_command once a check's level reaches this, or 0 for never. Each refusal adds 1,
+    /// Send players to the Shadow Realm instead of running kick_command. Release them with /touchstone reset.
+    pub shadow_realm: bool = false
+    /// Act once a check's level reaches this, or 0 for never. Each refusal adds 1,
     /// or 2 for ground, reach, aim, build and dig. A level falls by 1 every 5 seconds.
     pub kick_level: i32 = 40
-    /// The console command for that, with the name for {player} or the UUID for {uuid}.
+    /// The command to run outside Shadow Realm mode. Use {player} for the name and {uuid} for the UUID.
     pub kick_command: String = "kick \{player\} Unfair advantage"
     /// Leave players from Bedrock out, whose touch controls and movement aren't Java's. They are
     /// told by Floodgate's UUIDs. The ore and boat checks still run.
@@ -71,6 +82,10 @@ pub struct Config {
     pub ore_veins: i32 = 6
     /// with fewer blocks of rock dug for each than this. It never refuses or kicks.
     pub ore_rock: i32 = 25
+}
+
+impl Config {
+    fn imprison_players(self) -> bool { return self.shadow_realm and self.refuse and not self.player_alerts_only }
 }
 
 @permission("touchstone.admin", default: Access.Op, level: 3)
@@ -229,7 +244,7 @@ fn flag(ctx: RegionCtx, player: Player, check: Check, detail: String) -> bool ! 
     let cfg = try Config.get(ctx)
     let at = index(check)
     let name = NAMES.split(" ")[at].copy()
-    if cfg.off.contains(name) { return false }
+    if cfg.off.contains(name) or (cfg.shadow_realm and (try world_of(ctx, player)).raw == (try Realm.of(ctx)).world) { return false }
     if (try (Violation { player: player.raw, check: name.copy(), detail: detail.copy() }).fire(ctx)).cancelled { return false }
     let tick = try ctx.server_tick()
     var score = try Score.of(ctx, player)
@@ -237,17 +252,20 @@ fn flag(ctx: RegionCtx, player: Player, check: Check, detail: String) -> bool ! 
     score.levels[at] = (score.levels[at] - faded).max(0.0) + (if check == Check.Speed or check == Check.Fly or check == Check.Timer { 1.0 } else { 2.0 })
     score.ticks[at] = tick
     let enforce = cfg.refuse and not cfg.player_alerts_only and check != Check.Ore
-    let kick = enforce and cfg.kick_level > 0 and score.levels[at] >= f64(cfg.kick_level)
+    let punish = enforce and cfg.kick_level > 0 and score.levels[at] >= f64(cfg.kick_level)
+    let kick = punish and not cfg.shadow_realm
+    let jailed = punish and cfg.shadow_realm and (try imprison(ctx, player))
     var history = try History.of(ctx, player)
     history.counts[at] += 1
     if kick { history.kicks += 1 }
     try history.put(ctx, player)
-    if kick or ((check == Check.Ore or score.levels[at] >= TELL_LEVEL) and tick - score.told[at] >= TELL_EVERY) {
+    if punish or ((check == Check.Ore or score.levels[at] >= TELL_LEVEL) and tick - score.told[at] >= TELL_EVERY) {
         score.told[at] = tick
-        let alert = Alert { who: try ctx.player_uuid(player), name: try ctx.player_name(player), check: name, detail: detail.copy(), level: i32.saturate(score.levels[at]), kick: kick }
+        let report = if jailed { "{detail}. Assigned to the Shadow Realm." } else { detail.copy() }
+        let alert = Alert { who: try ctx.player_uuid(player), name: try ctx.player_name(player), check: name, detail: report, level: i32.saturate(score.levels[at]), kick: kick }
         try alert.send(ctx, To.Global, Delivery {})
     }
-    if kick { score.levels[at] = 0.0 }
+    if punish { score.levels[at] = 0.0 }
     try score.put(ctx, player)
     return enforce
 }
@@ -288,6 +306,17 @@ fn tell_staff(ctx: GlobalCtx, m: Alert) ! AbiError {
         let line = (try Config.get(ctx)).kick_command.replace("\{player\}", command_name(m.name, m.who)).replace("\{uuid\}", uuid_text(m.who))
         try ctx.command_run_console(line)
     }
+}
+
+@on("player_join")
+pub fn joined(ctx: RegionCtx, e: Event) ! AbiError {
+    let player = e.player("player") else return
+    try rejoin(ctx, player, (try Config.get(ctx)).imprison_players())
+}
+
+@every(ticks: 20, delay: 1)
+pub fn shadow_realm(ctx: GlobalCtx) ! AbiError {
+    try watch(ctx, (try Config.get(ctx)).imprison_players())
 }
 
 // --- what excuses a player -----------------------------------------------------------------------
@@ -1017,7 +1046,7 @@ pub fn run(ctx: GlobalCtx, src: Source, action: Action?, name: String?) -> Text 
         var out = List<String>()
         for info in try ctx.server_players() {
             let who = Player { raw: info.player }
-            let now = listed(levels(try Score.of(ctx, who), tick).map(|v| i64(v)))
+            let now = if (try Sentence.of(ctx, who)).active() { String("Shadow Realm") } else { listed(levels(try Score.of(ctx, who), tick).map(|v| i64(v))) }
             if now != "nothing" { out.push("{try ctx.player_name(who)}: {now}") }
         }
         return Text.plain(if out.is_empty() { String("Nobody online has a level.") } else { out.join("\n") })
@@ -1025,14 +1054,21 @@ pub fn run(ctx: GlobalCtx, src: Source, action: Action?, name: String?) -> Text 
     let asked = name else fail Text.plain("Name a player.")
     let ok(who) = ctx.player_by_name(asked) else fail Text.plain("{asked} hasn't played here.")
     if not (try ctx.player_online(who)) { fail Text.plain("{asked} isn't online.") }
+    var sentence = try Sentence.of(ctx, who)
     if word == "reset" {
         try (Score {}).put(ctx, who)
         try (History {}).put(ctx, who)
         try (Diggings {}).put(ctx, who)
+        if sentence.active() {
+            sentence.released = true
+            try sentence.put(ctx, who)
+            return Text.plain("Cleared {asked} and requested release from the Shadow Realm.")
+        }
         return Text.plain("Cleared {asked}.")
     }
     let history = try History.of(ctx, who)
     let d = try Diggings.of(ctx, who)
     let now = listed(levels(try Score.of(ctx, who), tick).map(|v| i64(v)))
-    return Text.plain("{asked}\nLevels now: {now}\nEver: {listed(history.counts)}\nKicks: {history.kicks}\nDug to {d.veins} veins through {d.rock} blocks of rock lately")
+    let status = if sentence.active() { " (Shadow Realm)" } else { "" }
+    return Text.plain("{asked}{status}\nLevels now: {now}\nEver: {listed(history.counts)}\nKicks: {history.kicks}\nDug to {d.veins} veins through {d.rock} blocks of rock lately")
 }

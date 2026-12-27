@@ -29,7 +29,7 @@ It doesn't catch everything. A cheat that stays inside vanilla's limits, such as
 
 The boat check follows a boat or raft for 32 ticks after a wind charge launches it over land or water. One charge can lift a stationary boat about 18 blocks. Touchstone checks every four ticks and stops its motion if it has risen more than 21 blocks. If the boat rises more than half a block in the next four ticks, Touchstone returns it and its riders to the last position it saw within the limit. Another blast can add a real boost, so it ends the check. With `refuse = false`, Touchstone only logs the coordinates and rise.
 
-This check runs on the vehicle even when the driver uses Bedrock. Neither rider gets a violation or kick. Servers with custom launch mechanics can set `off = ["boat"]`.
+This check runs on the vehicle even when the driver uses Bedrock. Neither rider gets a violation or punishment. Servers with custom launch mechanics can set `off = ["boat"]`.
 
 ## Install
 
@@ -43,7 +43,7 @@ You need Calcite 1.0.0 or later.
    grant = ["mine_as_player"]
    ```
 
-Touchstone never mines for a player. Calcite asks for `mine_as_player` to hear which breaks came from another plugin, such as one that fells whole trees. `console` runs the kick command. `world_write` lets Touchstone stop a boat.
+Touchstone never mines for a player. Calcite asks for `mine_as_player` to hear which breaks came from another plugin, such as one that fells whole trees. `console` runs the kick command. `dynamic_worlds` lets Touchstone open the Shadow Realm. It uses `world_write` to build the cell, move prisoners and stop boats.
 
 ## Settings
 
@@ -52,9 +52,10 @@ The settings are in `plugins/touchstone/config.toml`.
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `off` | `[]` | Checks to leave out, such as `["timer"]` |
-| `refuse` | `true` | With `false`, staff are told and nothing is refused or kicked |
-| `player_alerts_only` | `false` | With `true`, player checks still alert staff but never block an action or kick. Boat corrections still follow `refuse`. |
-| `kick_level` | `40` | The level at which the kick command runs, or `0` for never |
+| `refuse` | `true` | With `false`, Touchstone only reports violations |
+| `player_alerts_only` | `false` | With `true`, player checks only alert staff. Boat corrections still follow `refuse`. |
+| `shadow_realm` | `false` | Send players to the Shadow Realm instead of running `kick_command` |
+| `kick_level` | `40` | The level at which Touchstone kicks or imprisons a player. Set it to `0` to disable both. |
 | `kick_command` | `kick {player} Unfair advantage` | `{player}` is the name and `{uuid}` the UUID |
 | `skip_bedrock` | `true` | Skips player checks for Floodgate players except `ore`. The boat check still runs. |
 | `ore_veins` | `6` | Veins dug to before the `ore` check speaks up |
@@ -64,13 +65,19 @@ Each violation adds 1 to that check's level, or 2 for `ground`, `reach`, `aim`, 
 
 Turn `timer` off while you use `/tick rate`, which changes how often clients move.
 
+### Shadow Realm
+
+Set `shadow_realm = true` to open `touchstone:shadow_realm`. Players who reach `kick_level` share a 16 by 16 block cell. The bedrock shell keeps out daylight. Prisoners have Darkness and hear a cave sound every 10 to 30 seconds. PvP is off in this dimension. Players can mine the blackstone floor and build anywhere inside except on the landing spot.
+
+Prisoners return to the cell after death, logout or a server restart. Use `/touchstone reset <name>` while the player is online to return them to their previous location. The `ore` and `boat` checks never send anyone there. Turning off `shadow_realm` or `refuse`, or turning on `player_alerts_only`, ends confinement.
+
 ## Commands and permissions
 
 | Command | What it does |
 | --- | --- |
-| `/touchstone` | Lists online players who have a level |
+| `/touchstone` | Lists online players with a level or a Shadow Realm sentence |
 | `/touchstone player <name>` | Shows a player's levels, totals and recent digging |
-| `/touchstone reset <name>` | Clears them |
+| `/touchstone reset <name>` | Clears the player's record and releases them from the Shadow Realm |
 | `/touchstone alerts` | Turns alerts off or on for you until you rejoin |
 
 | Permission | Who has it | Meaning |
