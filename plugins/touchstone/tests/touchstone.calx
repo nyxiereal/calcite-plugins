@@ -3,6 +3,7 @@
 module test.touchstone
 
 import plugin.bundle.{native_ext}
+import plugin.capabilities.{Budgets}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.wasm.{WasmConfig}
 import protocol.chat.{ServerboundChatCommand}
@@ -216,7 +217,9 @@ fn start(wasm: bool, config: String, installed: bool = true) -> Rig {
     let plugins = join(dir.copy(), "plugins")
     make_dir_all(plugins.copy())!
     if installed { install(wasm, plugins, config) }
-    var settings = Settings { dir: plugins, cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy() }
+    // A move that comes once the plugin's time for its client is spent is turned back unseen, and the
+    // moves here come faster than any player's. So that a slow machine gives the same answers, it has long.
+    var settings = Settings { budgets: Budgets { tick_ms: 1000 }, dir: plugins, cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy() }
     if wasm { settings.wasm = some(WasmConfig { allow_download: true }) } else { settings.trusted = ["touchstone"] }
     var host = PluginHost.start(settings, [])
     let startup = host.take_notices()
