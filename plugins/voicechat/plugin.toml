@@ -1,0 +1,22 @@
+id = "voicechat"
+name = "Simple Voice Chat"
+version = "0.1.0"
+api_version = "1.22"
+capabilities = ["live", "modded_clients", "commands", "persistence"]
+
+[directory]
+summary = "Proximity voice chat and groups for players with the Simple Voice Chat mod"
+category = "chat"
+tags = ["voice", "chat", "proximity", "mod"]
+homepage = "https://github.com/nyxiereal/SimpleVoiceChat-Calcite"
+source = "https://github.com/nyxiereal/SimpleVoiceChat-Calcite"
+issues = "https://github.com/nyxiereal/SimpleVoiceChat-Calcite/issues"
+license = "MIT"
+description_file = "assets/description.md"
+commands = ["/voicechat help", "/voicechat test <player>", "/voicechat invite <player>", "/voicechat join <group> [<password>]", "/voicechat leave"]
+
+[[directory.compatibility]]
+mc_version = "26.4.1"
+protocol = 779
+calcite_version = "1.0.0"
+players = "no_client_install"

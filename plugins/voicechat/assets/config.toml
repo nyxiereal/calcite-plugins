@@ -1,0 +1,30 @@
+# The UDP port voice chat uses. Open it in your firewall, next to the game's TCP port.
+port = 24454
+# The IP address to listen on. Empty listens on all of them.
+bind_address = ""
+# Where clients connect for voice chat: a host, a port or "host:port". Empty uses the address they
+# joined with. Set it behind a proxy, as voice chat doesn't go through the proxy.
+voice_host = ""
+
+# How far away players hear each other, in blocks.
+max_voice_distance = 48.0
+# How far away a whisper is heard, in blocks.
+whisper_distance = 24.0
+# How far away audio is sent to, in blocks. -1 is as far as it can be heard.
+broadcast_range = -1.0
+
+# Let players make and join groups.
+enable_groups = true
+# Let players record voice chat with their client.
+allow_recording = true
+# Let players near a spectator hear them. Other spectators always do.
+spectator_interaction = false
+
+# How clients encode their voice: "VOIP", "AUDIO" or "RESTRICTED_LOWDELAY".
+codec = "VOIP"
+# The most bytes of audio in one packet, 512 to 2048.
+mtu_size = 1275
+# Milliseconds between checks that a client is still there. One that misses ten is connected anew.
+keep_alive = 1000
+# Answer pings from outside the game, such as those of server lists.
+allow_pings = true
