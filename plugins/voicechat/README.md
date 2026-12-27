@@ -85,7 +85,7 @@ A permissions plugin can change who has them.
 
 ## Build and test
 
-You need [Rust](https://rustup.rs). Run `make setup` in the repository's root folder once. It downloads the Calcite and Calx that [versions.env](../../versions.env) names.
+Check the [build requirements](../../docs/development.md#tools). At the repository root, run `make setup` once, then `cd plugins/voicechat`.
 
 - `make` packs `build/voicechat-<version>.calcite` for the machine you build on.
 - `make all` builds it for all three platforms. It needs `aarch64-linux-gnu-gcc`, `x86_64-w64-mingw32-gcc` and Rust's targets for both.

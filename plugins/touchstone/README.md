@@ -85,7 +85,7 @@ A move takes the server 21.1 µs with Touchstone and 20.2 µs without it. That i
 
 ## Build
 
-Run `make setup` in the repository's root folder once. It downloads the Calcite and Calx that [versions.env](../../versions.env) names.
+Check the [build requirements](../../docs/development.md#tools). At the repository root, run `make setup` once, then `cd plugins/touchstone`.
 
 ```sh
 make         # build/touchstone-<version>.calcite

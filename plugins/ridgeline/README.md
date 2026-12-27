@@ -2,7 +2,7 @@
 
 # Ridgeline
 
-Ridgeline is a server plugin for Calcite 26.4.1. It sends distant terrain to players who use Distant Horizons or Voxy. Both can be on the same server with players who use neither.
+Ridgeline is a server plugin for Calcite on Minecraft 26.4.1. It sends distant terrain to players who use Distant Horizons or Voxy. Both can be on the same server with players who use neither.
 
 | Client | Works with | Protocol |
 | --- | --- | --- |
@@ -25,8 +25,7 @@ With that setting, Ridgeline extends the first non-air block in each column down
 
 Run `/plugin install ridgeline` in the console, once the [store](https://calcitemc.com/plugins/ridgeline) lists it. Or download the newest `ridgeline` bundle from the [releases](https://github.com/nyxiereal/calcite-plugins/releases) and put it in `plugins/`, still packed. If you ran a loose `ridgeline.wasm` before, remove it and `ridgeline.toml` first and keep the `ridgeline` folder.
 
-To build it, you need Clang with the wasm32 target, wasm-ld and Make. Run `make setup` in the repository's root folder once. It downloads the Calcite and Calx that [versions.env](../../versions.env) names.
-Then `make` packs `build/ridgeline-<version>.calcite`.
+Check the [build requirements](../../docs/development.md#tools). At the repository root, run `make setup` once, then `cd plugins/ridgeline`. Run `make` to pack `build/ridgeline-<version>.calcite`.
 
 Servers with `require-trusted-plugins=true` need this grant in `plugins/capabilities.toml`:
 

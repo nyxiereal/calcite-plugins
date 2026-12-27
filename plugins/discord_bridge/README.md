@@ -19,6 +19,8 @@ Run `/plugin install discord_bridge` in the console, once the [store](https://ca
 
 ### 1. Make the bot
 
+Use a dedicated Discord application. Causeway replies to every slash command it receives, including commands it does not recognize. Sharing an application with another bot can cause both bots to answer the same command.
+
 1. Open Discord's [developer portal](https://discord.com/developers/applications) and create an application.
 2. On its **Bot** page, turn on **Message Content Intent**. Without it Discord sends messages with no text in them.
 3. On the same page, press **Reset Token** and copy the token. Whoever has it controls the bot.
@@ -33,9 +35,9 @@ Run `/plugin install discord_bridge` in the console, once the [store](https://ca
 
 The bot asks for two gateway intents: Guild Messages and Message Content.
 
-### 2. Install the plugin
+### 2. Grant permissions
 
-With the server stopped, put `discord_bridge.calcite` in its `plugins/` folder and start it. The plugin writes `plugins/discord_bridge/config.toml`.
+After installation, start the server. The plugin writes `plugins/discord_bridge/config.toml`.
 
 With `require-trusted-plugins=true` in `calcite.properties`, grant the plugin its capabilities in `plugins/capabilities.toml` too:
 
@@ -180,7 +182,7 @@ So Calcite's own HTTP and WebSocket calls carry the traffic, on the server's net
 
 ## Build and test
 
-You need [Rust](https://rustup.rs), and Python 3 with `websockets` for the tests. Run `make setup` in the repository's root folder once. It downloads the Calcite and Calx that [versions.env](../../versions.env) names.
+Check the [build requirements](../../docs/development.md#tools). At the repository root, run `make setup` once, then `cd plugins/discord_bridge`.
 
 ```sh
 make         # packs build/discord_bridge-<version>.calcite

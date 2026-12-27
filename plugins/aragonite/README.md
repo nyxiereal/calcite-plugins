@@ -71,7 +71,7 @@ While Aragonite keeps the world, vanilla and tools that read region files can't 
 
 ## Build
 
-Run `make setup` in the repository's root folder once. It downloads the Calcite and Calx that [versions.env](../../versions.env) names.
+Check the [build requirements](../../docs/development.md#tools). At the repository root, run `make setup` once, then `cd plugins/aragonite`.
 You also need clang and zstd, and `aarch64-linux-gnu-gcc` and `x86_64-w64-mingw32-gcc` for `make all`.
 
 ```sh
@@ -80,7 +80,7 @@ make all        # packs it for every platform
 make -j8 test
 ```
 
-The tests cut the power, kill the server and fail calls at random points, flip bits in stored files, and compare what the codec writes on this machine with a fixed hash.
+The storage tests simulate power cuts, process exits, failed calls and bit flips. The codec tests compare the encoded data against a fixed hash. These tests run without a Calcite server.
 
 ## Limits
 

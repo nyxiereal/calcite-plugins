@@ -51,7 +51,7 @@ Ten ticks after the batch settles, Timberline asks Calcite to decay up to `max_l
 
 ## Build and test
 
-Run `make setup` in the repository's root folder once. It downloads the Calcite and Calx that [versions.env](../../versions.env) names.
+Check the [build requirements](../../docs/development.md#tools). At the repository root, run `make setup` once, then `cd plugins/timber`.
 
 - `make` packs `build/timber-<version>.calcite`.
 - `make test` runs the packed plugin on a server with two clients. It checks preview visibility, cleanup, the off switch, crouching, tools, canopy detection, saturation, wear, leaf decay, guaranteed apple drops, the log cap and durability reserve.

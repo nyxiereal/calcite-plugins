@@ -14,39 +14,25 @@ Plugins for [Calcite](https://calcitemc.com), a Minecraft server written from sc
 
 Install one with `/plugin install <ID>` in the server's console once the [store](https://calcitemc.com/plugins) lists it, or take its `.calcite` file from the [releases](https://github.com/nyxiereal/calcite-plugins/releases) and put it in `plugins/`.
 
-## Build and test
+## Documentation
 
-On Linux you need Make, Clang with lld, Python 3 and Rust. Each plugin's README names what else it needs.
+Each plugin name above opens its installation guide, settings and tests. The guides on `main` describe the code here. For an older release, select its Git tag, such as [timber-v0.2.1](https://github.com/nyxiereal/calcite-plugins/blob/timber-v0.2.1/plugins/timber/README.md).
 
-```sh
-make setup          # downloads the Calcite and Calx in versions.env to .toolchain/
-make timber         # packs a plugin for this machine
-make test-timber    # its tests, on a real server
-make                # lists the rest
-```
+- [Build and test](docs/development.md) lists dependencies, individual test commands and fixes for common problems.
+- [Release a plugin](docs/releases.md) covers version bumps, store listings, images and failed submissions.
+- [Unreleased changes](docs/drafts.md) records work from separate development builds of Timberline, Ridgeline and Causeway.
 
-`make setup` also downloads Mojang's server from Mojang, which the tests read.
+## Build one plugin
 
-## Release
-
-Raising a plugin's version publishes it.
+Run these commands at the repository root. Replace `timber` with another ID from the table.
 
 ```sh
-python3 tools/plugins.py bump timber 0.3.0 "What's new, for the store and the release page."
+make setup
+make timber
+make test-timber
 ```
 
-Commit that and push it to `main`. CI tests the plugin on a real server, builds it for every platform, submits it to the store and makes a GitHub release with the tag `timber-v0.3.0`. The store shows a version once its team has approved it. An approved version can't be replaced, so a fix needs a new number.
-
-`plugins.toml` says which plugins are held back and describes their pictures. Aragonite is, until a Calcite release can run it. A daily job sends the icons, banners and screenshots that the store doesn't have yet.
-
-## Folders
-
-| Folder | What's in it |
-| --- | --- |
-| `plugins/<id>` | One plugin, with its manifest, sources, tests and art |
-| `crates/nbt` | NBT for the plugins in Rust |
-| `testing` | The test server and client that the Python tests share |
-| `tools` | Setup, versions, publishing and the program that draws the art |
+The bundle is in `plugins/timber/build/`. Run `make` without a target to list the available commands.
 
 ## Licence
 
