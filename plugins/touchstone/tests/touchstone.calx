@@ -159,6 +159,10 @@ fn ask(rig: mut Rig, c: usize, line: String) -> String {
     rig.clients[c].command_packets = some([])
     rig.send(c, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
     rig.tick_n(3)
+    return chat(mut rig, c)
+}
+
+fn chat(rig: mut Rig, c: usize) -> String {
     let packets = rig.clients[c].command_packets.take()!
     var said = String()
     for (kind, body) in packets {
@@ -688,7 +692,9 @@ pub fn main() {
         bench(wasm)
         return
     }
-    var rig = start(wasm, String("kick_level = 0\n"))
+    let alerts = variable("CASE") == some(String("alerts"))
+    let cfg = if alerts { "player_alerts_only = true\nkick_level = 1\n" } else { "kick_level = 0\n" }
+    var rig = start(wasm, String(cfg))
     let boss = rig.join("Boss")
     rig.console("op Boss")
     // A slime that wanders in would throw them about.
@@ -703,6 +709,27 @@ pub fn main() {
         return
     }
     boats(mut rig, c, boss)
+    if alerts {
+        // Walk off the wind charge before testing flight with a kick threshold of one.
+        var w = put(mut rig, c, 0.5, -60.0, 0.5)
+        assert(run(mut rig, c, mut w, 45, false, false) == 0, "walk was refused")
+        rig.clients[boss].command_packets = some([])
+        for _ in 0..30 {
+            w.y += 0.3
+            w.ground = false
+            let refused = beat(mut rig, c, mut w)
+            assert(not refused, "alert-only flight was refused")
+        }
+        rig.tick_n(3)
+        let said = chat(mut rig, boss)
+        assert(said.contains("Steve failed fly"), "staff missed the alert: {said}")
+        assert(not rig.clients[c].closed, "alert-only flight kicked the player")
+        caught(mut rig, boss, "flight in alert-only mode", "fly")
+        stopped(mut rig)
+        if let d = mut rig.server.driver.value { d.host.shutdown() }
+        println("ok")
+        return
+    }
     fair(mut rig, boss, c)
     cheats(mut rig, boss, c)
     let target = rig.join("Target")

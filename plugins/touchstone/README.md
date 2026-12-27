@@ -53,6 +53,7 @@ The settings are in `plugins/touchstone/config.toml`.
 | --- | --- | --- |
 | `off` | `[]` | Checks to leave out, such as `["timer"]` |
 | `refuse` | `true` | With `false`, staff are told and nothing is refused or kicked |
+| `player_alerts_only` | `false` | With `true`, player checks still alert staff but never block an action or kick. Boat corrections still follow `refuse`. |
 | `kick_level` | `40` | The level at which the kick command runs, or `0` for never |
 | `kick_command` | `kick {player} Unfair advantage` | `{player}` is the name and `{uuid}` the UUID |
 | `skip_bedrock` | `true` | Skips player checks for Floodgate players except `ore`. The boat check still runs. |

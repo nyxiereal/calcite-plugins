@@ -35,7 +35,7 @@ $(LAB)/touchstone: tests/touchstone.calx
 READY := $(LAB)/touchstone build/plugin/touchstone.wasm build/plugin/touchstone.$(EXT) build/plugin/touchstone.toml
 test: unit $(READY)
 	cd $(LAB) && failed=0; jobs=; \
-	for r in native wasm; do for c in play timer; do \
+	for r in native wasm; do for c in play timer alerts; do \
 		TOUCHSTONE=$(abspath build/plugin) RUNTIME=$$r CASE=$$c timeout 600 ./touchstone > $$r-$$c.log 2>&1 & jobs="$$jobs $$!"; \
 	done; done; \
 	for j in $$jobs; do wait $$j || failed=1; done; \

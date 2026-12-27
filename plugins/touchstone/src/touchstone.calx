@@ -56,6 +56,8 @@ pub struct Config {
     /// Refuse the move, hit or block that gave a player away. With false, staff are only told and nobody
     /// is kicked, which is how to try it out.
     pub refuse: bool = true
+    /// Report player violations without blocking actions or kicking. Boat corrections still follow refuse.
+    pub player_alerts_only: bool = false
     /// Run kick_command once a check's level reaches this, or 0 for never. Each refusal adds 1,
     /// or 2 for ground, reach, aim, build and dig. A level falls by 1 every 5 seconds.
     pub kick_level: i32 = 40
@@ -234,20 +236,20 @@ fn flag(ctx: RegionCtx, player: Player, check: Check, detail: String) -> bool ! 
     let faded = f64.nearest(tick - score.ticks[at]) / FADE
     score.levels[at] = (score.levels[at] - faded).max(0.0) + (if check == Check.Speed or check == Check.Fly or check == Check.Timer { 1.0 } else { 2.0 })
     score.ticks[at] = tick
-    let only_told = check == Check.Ore
-    let kick = cfg.refuse and not only_told and cfg.kick_level > 0 and score.levels[at] >= f64(cfg.kick_level)
+    let enforce = cfg.refuse and not cfg.player_alerts_only and check != Check.Ore
+    let kick = enforce and cfg.kick_level > 0 and score.levels[at] >= f64(cfg.kick_level)
     var history = try History.of(ctx, player)
     history.counts[at] += 1
     if kick { history.kicks += 1 }
     try history.put(ctx, player)
-    if kick or ((only_told or score.levels[at] >= TELL_LEVEL) and tick - score.told[at] >= TELL_EVERY) {
+    if kick or ((check == Check.Ore or score.levels[at] >= TELL_LEVEL) and tick - score.told[at] >= TELL_EVERY) {
         score.told[at] = tick
         let alert = Alert { who: try ctx.player_uuid(player), name: try ctx.player_name(player), check: name, detail: detail.copy(), level: i32.saturate(score.levels[at]), kick: kick }
         try alert.send(ctx, To.Global, Delivery {})
     }
     if kick { score.levels[at] = 0.0 }
     try score.put(ctx, player)
-    return cfg.refuse and not only_told
+    return enforce
 }
 
 @message(region: "show_notice")
