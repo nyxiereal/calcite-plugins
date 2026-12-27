@@ -1,0 +1,118 @@
+// Where a player's eyes are and what they look at.
+module sight
+
+import std.math
+
+pub struct Vec {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+}
+
+pub struct Hull {
+    pub min: Vec
+    pub max: Vec
+}
+
+impl Hull {
+    /// The box of an entity `width` wide and `height` high whose feet are at `at`.
+    pub fn standing(at: Vec, width: f64, height: f64) -> Hull {
+        let r = width / 2.0
+        return Hull { min: Vec { x: at.x - r, y: at.y, z: at.z - r }, max: Vec { x: at.x + r, y: at.y + height, z: at.z + r } }
+    }
+
+    /// The whole cell of the block at x, y, z.
+    pub fn cell(x: i32, y: i32, z: i32) -> Hull {
+        let (a, b, c) = (f64(x), f64(y), f64(z))
+        return Hull { min: Vec { x: a, y: b, z: c }, max: Vec { x: a + 1.0, y: b + 1.0, z: c + 1.0 } }
+    }
+
+    pub fn grown(self, by: f64) -> Hull {
+        return Hull { min: Vec { x: self.min.x - by, y: self.min.y - by, z: self.min.z - by }, max: Vec { x: self.max.x + by, y: self.max.y + by, z: self.max.z + by } }
+    }
+
+    /// The smallest box around both.
+    pub fn with(self, o: Hull) -> Hull {
+        return Hull { min: Vec { x: self.min.x.min(o.min.x), y: self.min.y.min(o.min.y), z: self.min.z.min(o.min.z) }, max: Vec { x: self.max.x.max(o.max.x), y: self.max.y.max(o.max.y), z: self.max.z.max(o.max.z) } }
+    }
+}
+
+fn gap(v: f64, lo: f64, hi: f64) -> f64 {
+    return (lo - v).max(v - hi).max(0.0)
+}
+
+/// How far `box` is from a player at `feet`, from whichever height of their eyes is nearest.
+pub fn reach_to(feet: Vec, box: Hull) -> f64 {
+    let (dx, dz) = (gap(feet.x, box.min.x, box.max.x), gap(feet.z, box.min.z, box.max.z))
+    let dy = (box.min.y - (feet.y + 1.62)).max(feet.y + 0.4 - box.max.y).max(0.0)
+    return (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+/// Whether a player at `feet` turned to `yaw` and `pitch` looks at `box`, however far it is. Their
+/// eyes are tried at each height, standing, sneaking and swimming, as which it was isn't known.
+pub fn looks_at(feet: Vec, yaw: f64, pitch: f64, box: Hull) -> bool {
+    let (y, p) = (yaw * math.PI / 180.0, pitch * math.PI / 180.0)
+    let look = Vec { x: -math.sin(y) * math.cos(p), y: -math.sin(p), z: math.cos(y) * math.cos(p) }
+    for eye in [1.62, 1.27, 0.4] {
+        if meets(Vec { x: feet.x, y: feet.y + eye, z: feet.z }, look, box) { return true }
+    }
+    return false
+}
+
+// Whether the ray from `a` along `d` meets `box`, by the slabs it's between on each axis.
+fn meets(a: Vec, d: Vec, box: Hull) -> bool {
+    var near = 0.0
+    var far = 1.0e9
+    for (from, step, lo, hi) in [(a.x, d.x, box.min.x, box.max.x), (a.y, d.y, box.min.y, box.max.y), (a.z, d.z, box.min.z, box.max.z)] {
+        if step.abs() < 1.0e-9 {
+            if from < lo or from > hi { return false }
+            continue
+        }
+        let (p, q) = ((lo - from) / step, (hi - from) / step)
+        near = near.max(p.min(q))
+        far = far.min(p.max(q))
+    }
+    return near <= far
+}
+
+/// The width and height of an entity type, or none for one whose size varies or isn't listed.
+pub fn size_of(kind: String) -> (f64, f64)? {
+    return match kind {
+        "minecraft:player" => some((0.6, 1.8)),
+        "minecraft:zombie" | "minecraft:husk" | "minecraft:drowned" | "minecraft:zombie_villager" | "minecraft:zombified_piglin" => some((0.6, 1.95)),
+        "minecraft:villager" | "minecraft:wandering_trader" | "minecraft:witch" | "minecraft:pillager" | "minecraft:vindicator" | "minecraft:evoker" => some((0.6, 1.95)),
+        "minecraft:piglin" | "minecraft:piglin_brute" => some((0.6, 1.95)),
+        "minecraft:skeleton" | "minecraft:stray" | "minecraft:bogged" => some((0.6, 1.99)),
+        "minecraft:wither_skeleton" => some((0.7, 2.4)),
+        "minecraft:creeper" => some((0.6, 1.7)),
+        "minecraft:spider" => some((1.4, 0.9)),
+        "minecraft:cave_spider" => some((0.7, 0.5)),
+        "minecraft:enderman" => some((0.6, 2.9)),
+        "minecraft:blaze" => some((0.6, 1.8)),
+        "minecraft:cow" | "minecraft:mooshroom" => some((0.9, 1.4)),
+        "minecraft:sheep" => some((0.9, 1.3)),
+        "minecraft:pig" => some((0.9, 0.9)),
+        "minecraft:chicken" => some((0.4, 0.7)),
+        "minecraft:iron_golem" => some((1.4, 2.7)),
+        "minecraft:end_crystal" => some((2.0, 2.0)),
+        _ => none,
+    }
+}
+
+@test
+fn reach_is_to_the_nearest_side() {
+    let far = reach_to(Vec {}, Hull.standing(Vec { x: 0.0, y: 0.0, z: 4.3 }, 0.6, 1.8))
+    assert((far - 4.0).abs() < 1.0e-9, "{far}")
+}
+
+@test
+fn a_look_meets_only_whats_ahead() {
+    let ahead = Hull.standing(Vec { x: 0.0, y: 0.0, z: 3.0 }, 0.6, 1.8)
+    assert(looks_at(Vec {}, 0.0, 0.0, ahead))
+    assert(not looks_at(Vec {}, 180.0, 0.0, ahead))
+    assert(not looks_at(Vec {}, 30.0, 0.0, ahead))
+    // West is a quarter turn.
+    assert(looks_at(Vec {}, 90.0, 0.0, Hull.standing(Vec { x: -3.0, y: 0.0, z: 0.0 }, 0.6, 1.8)))
+    // The block under them.
+    assert(looks_at(Vec { x: 0.5, y: 1.0, z: 0.5 }, 0.0, 90.0, Hull.cell(0, 0, 0)))
+}

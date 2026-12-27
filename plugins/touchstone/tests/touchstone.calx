@@ -1,0 +1,630 @@
+/// Joins a client to a real server with Touchstone on it. Played by vanilla's rules, nothing it
+/// does may be held against it. Then it cheats, each way in turn, and has to be caught.
+module test.touchstone
+
+import plugin.bundle.{native_ext}
+import plugin.loader.{Notice, PluginHost, Settings}
+import plugin.wasm.{WasmConfig}
+import protocol.chat.{ServerboundChatCommand}
+import protocol.play.{ClientboundSystemChat, ServerboundAttack, ServerboundClientTickEnd, ServerboundMovePlayerPosRot, ServerboundPlayerAction}
+import protocol.state.{State}
+import protocol.wire.{Reader}
+import server.link.{Link}
+import std.env.{variable}
+import std.fs.{copy, make_dir_all, temp_dir, write_text}
+import std.math
+import std.net.{Net}
+import std.path.{join}
+import std.time.{Instant, Timestamp}
+import test.support.hostile.{Rig, load_vanilla_data, open_server_on, packet, stopped, use_on}
+import world.pos.{BlockPos}
+
+struct Solid { x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64 }
+
+/// A vanilla client's player: `LivingEntity.travelInAir` over boxes.
+struct Walker {
+    x: f64
+    y: f64
+    z: f64
+    vx: f64 = 0.0
+    vy: f64 = 0.0
+    vz: f64 = 0.0
+    ground: bool = true
+    told: bool = true
+    yaw: f64 = 0.0
+    pitch: f64 = 0.0
+    speed: f64 = 0.1
+    jump: f64 = 0.42
+    slip: f64 = 0.6
+    solids: List<Solid> = []
+    /// Says it stands, whatever is under it.
+    lies: bool = false
+}
+
+impl Walker {
+    fn hits(self, x: f64, y: f64, z: f64) -> bool {
+        // The flat world's surface.
+        if y < -60.0 - 1.0e-9 { return true }
+        for s in self.solids {
+            if x + 0.3 > s.x0 + 1.0e-7 and x - 0.3 < s.x1 - 1.0e-7 and z + 0.3 > s.z0 + 1.0e-7 and z - 0.3 < s.z1 - 1.0e-7 and y + 1.8 > s.y0 + 1.0e-7 and y < s.y1 - 1.0e-7 { return true }
+        }
+        return false
+    }
+
+    // As far down as nothing's in the way.
+    fn sink(self, x: f64, y: f64, z: f64, by: f64) -> f64 {
+        var floor = -60.0
+        for s in self.solids {
+            if x + 0.3 > s.x0 + 1.0e-7 and x - 0.3 < s.x1 - 1.0e-7 and z + 0.3 > s.z0 + 1.0e-7 and z - 0.3 < s.z1 - 1.0e-7 and s.y1 <= y + 1.0e-7 { floor = floor.max(s.y1) }
+        }
+        return (y + by).max(floor)
+    }
+
+    fn step(mut self, forward: f64, sprint: bool, jump: bool) {
+        if self.vx.abs() < 0.003 { self.vx = 0.0 }
+        if self.vz.abs() < 0.003 { self.vz = 0.0 }
+        let turn = self.yaw * math.PI / 180.0
+        let (ax, az) = (-math.sin(turn), math.cos(turn))
+        if jump and self.ground {
+            self.vy = self.jump
+            if sprint {
+                self.vx += ax * 0.2
+                self.vz += az * 0.2
+            }
+        }
+        let grip = if self.ground { self.slip } else { 1.0 }
+        let fast = if sprint { 1.3 } else { 1.0 }
+        let push = if self.ground { self.speed * fast * 0.21600002 / (grip * grip * grip) } else if sprint { 0.026 } else { 0.02 }
+        self.vx += ax * forward * push
+        self.vz += az * forward * push
+        // Down or up first, then across, then up a step where something's in the way.
+        let was = self.y
+        if self.vy <= 0.0 {
+            let y = self.sink(self.x, self.y, self.z, self.vy)
+            self.ground = y > self.y + self.vy + 1.0e-9
+            self.y = y
+            if self.ground { self.vy = 0.0 }
+        } else {
+            self.ground = false
+            self.y += self.vy
+        }
+        let (nx, nz) = (self.x + self.vx, self.z + self.vz)
+        if self.hits(nx, self.y, nz) and (self.ground or was == self.y) and not self.hits(nx, self.y + 0.6, nz) {
+            self.y = self.sink(nx, self.y + 0.6, nz, -0.6)
+            self.x = nx
+            self.z = nz
+        } else {
+            // The faster way first, as `Direction.axisStepOrder` has it.
+            if self.vx.abs() < self.vz.abs() {
+                if self.hits(self.x, self.y, nz) { self.vz = 0.0 } else { self.z = nz }
+                if self.hits(nx, self.y, self.z) { self.vx = 0.0 } else { self.x = nx }
+            } else {
+                if self.hits(nx, self.y, self.z) { self.vx = 0.0 } else { self.x = nx }
+                if self.hits(self.x, self.y, nz) { self.vz = 0.0 } else { self.z = nz }
+            }
+        }
+        self.vy = (self.vy - 0.08) * 0.98
+        self.vx *= grip * 0.91
+        self.vz *= grip * 0.91
+    }
+}
+
+fn place(rig: mut Rig, c: usize, w: Walker) {
+    let flags = if w.ground or w.lies { 1u8 } else { 0u8 }
+    rig.send_fast(c, packet(ServerboundMovePlayerPosRot { x: w.x, y: w.y, z: w.z, y_rot: f32.nearest(w.yaw), x_rot: f32.nearest(w.pitch), flags: flags }, State.Play))
+    // The server takes one move from each tick of the client's.
+    rig.send_fast(c, packet(ServerboundClientTickEnd {}, State.Play))
+}
+
+/// Ticks the server, its clock along with it.
+fn advance(rig: mut Rig, ticks: i32) {
+    for _ in 0..ticks {
+        rig.server.set_clock(Timestamp { unix_ms: i64.wrap(rig.now / 1000000) + 50 })
+        rig.tick()
+    }
+}
+
+/// One tick of a client's: where it is, sent, and the server's tick. True where the server put it
+/// back, which the client takes as vanilla's does, standing still.
+fn beat(rig: mut Rig, c: usize, w: mut Walker) -> bool {
+    place(mut rig, c, w)
+    advance(mut rig, 1)
+    if not rig.clients[c].pending { return false }
+    if variable("LOUD") != none { println("    put back from {w.x:.3} {w.y:.3} {w.z:.3} moving {w.vx:.3} {w.vy:.3} {w.vz:.3} ground {w.ground}") }
+    let at = rig.clients[c].at
+    rig.accept_pending(c)
+    w.x = at.0
+    w.y = at.1
+    w.z = at.2
+    w.vx = 0.0
+    w.vy = 0.0
+    w.vz = 0.0
+    w.ground = false
+    return true
+}
+
+/// The player put at a place, and a walker there.
+fn put(rig: mut Rig, c: usize, x: f64, y: f64, z: f64) -> Walker {
+    let name = rig.clients[c].name.copy()
+    rig.console("tp {name} {x} {y} {z} 0 0")
+    rig.tick()
+    rig.accept_pending(c)
+    rig.tick()
+    return Walker { x: x, y: y, z: z }
+}
+
+fn ask(rig: mut Rig, c: usize, line: String) -> String {
+    rig.clients[c].command_packets = some([])
+    rig.send(c, packet(ServerboundChatCommand { command: line.copy() }, State.Play))
+    rig.tick_n(3)
+    let packets = rig.clients[c].command_packets.take()!
+    var said = String()
+    for (kind, body) in packets {
+        if kind != "system_chat" { continue }
+        var r = Reader.new(body.copy())
+        said.push_str(ClientboundSystemChat.read(mut r)!.content.to_json())
+    }
+    return said
+}
+
+/// What's been held against a player since they were last cleared.
+fn ever(rig: mut Rig, boss: usize, name: str) -> String {
+    let said = ask(mut rig, boss, "touchstone player {name}")
+    let from = said.find("Ever: ") else panic("no history: {said}")
+    let rest = said[from + 6..]
+    let end = rest.find("\\n") ?? rest.len()
+    let out = rest[..end].copy()
+    _ = ask(mut rig, boss, "touchstone reset {name}")
+    return out
+}
+
+fn faults(rig: mut Rig) {
+    if variable("LOUD") != none { for line in rig.server.take_logs() { println("    {line.message}") } }
+    if let d = mut rig.server.driver.value {
+        for n in d.host.take_notices() {
+            if let Notice.Faulted(f) = n { panic("fault {f.plugin} {f.handler}: {f.message}") }
+            if let Notice.Log(_, _, text) = n { if variable("LOUD") != none { println("    {text}") } }
+        }
+    }
+}
+
+fn clean(rig: mut Rig, boss: usize, what: str, sent_back: i32) {
+    faults(mut rig)
+    let held = ever(mut rig, boss, "Steve")
+    assert(held == "nothing" and sent_back == 0, "{what} was held against a fair player: {held}, put back {sent_back} times")
+    println("  fair   {what}")
+}
+
+fn caught(rig: mut Rig, boss: usize, what: str, check: str) {
+    faults(mut rig)
+    let held = ever(mut rig, boss, "Steve")
+    assert(held.contains(check), "{what} wasn't caught by {check}: {held}")
+    println("  caught {what}: {held}")
+}
+
+fn install(wasm: bool, plugins: String, config: String) {
+    let ext = if wasm { "wasm" } else { native_ext() }
+    let built = variable("TOUCHSTONE") ?? panic("TOUCHSTONE is the folder with the built plugin")
+    make_dir_all(join(plugins.copy(), "touchstone"))!
+    copy(join(built.copy(), "touchstone.{ext}"), join(plugins.copy(), "touchstone.{ext}"))!
+    copy(join(built, "touchstone.toml"), join(plugins.copy(), "touchstone.toml"))!
+    write_text(join(join(plugins.copy(), "touchstone"), "config.toml"), config)!
+}
+
+fn start(wasm: bool, config: String, installed: bool = true) -> Rig {
+    let dir = temp_dir()!
+    let plugins = join(dir.copy(), "plugins")
+    make_dir_all(plugins.copy())!
+    if installed { install(wasm, plugins, config) }
+    var settings = Settings { dir: plugins, cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy() }
+    if wasm { settings.wasm = some(WasmConfig { allow_download: true }) } else { settings.trusted = ["touchstone"] }
+    var host = PluginHost.start(settings, [])
+    let startup = host.take_notices()
+    assert(not installed or host.load_order == [String("touchstone")], "{startup}")
+    let vanilla = load_vanilla_data()
+    host.bind_registries(vanilla.registries.copy())
+    let net = Net.new()!
+    var server = open_server_on(vanilla, Link.live(net), join(dir, "world"), true)
+    server.install_plugins(host)
+    let port = server.listen("127.0.0.1", 0)!
+    return Rig { net: net, server: server, port: port, clients: [], now: 0, loud: false }
+}
+
+fn run(rig: mut Rig, c: usize, w: mut Walker, ticks: i32, sprint: bool, jump: bool) -> i32 {
+    var back = 0
+    for _ in 0..ticks {
+        w.step(1.0, sprint, jump)
+        if beat(mut rig, c, mut w) { back += 1 }
+    }
+    return back
+}
+
+/// Runs and jumps at random over pillars, for `CASE=rough` with any `SEED`.
+fn rough(rig: mut Rig, boss: usize, c: usize, first: u32) {
+    var seed = first
+    // Pillars of all heights, jumped between at random, which lands them on edges and off them.
+    var back = 0
+    _ = put(mut rig, c, 412.5, -45.0, 12.5)
+    rig.tick_n(20)
+    var pillars = List<Solid>()
+    for px in 0..12 {
+        for pz in 0..12 {
+            seed = seed.wrapping_mul(1103515245).wrapping_add(12345)
+            let top = -60 + i32.wrap((seed >> 16) % 8)
+            if top == -60 { continue }
+            let (bx, bz) = (400 + px * 2, pz * 2)
+            rig.console("fill {bx} -60 {bz} {bx + 1} {top - 1} {bz + 1} oak_leaves[persistent=true]")
+            pillars.push(Solid { x0: f64(bx), y0: -60.0, z0: f64(bz), x1: f64(bx + 2), y1: f64(top), z1: f64(bz + 2) })
+        }
+    }
+    var late = 0
+    for drop in 0..80 {
+        // Every height ends its fall at another point of a tick.
+        var w = put(mut rig, c, 412.5 + f64(drop % 7) * 0.3, -52.0 + f64(drop % 40) * 0.21, 12.5)
+        w.solids = pillars.copy()
+        w.ground = false
+        w.yaw = f64(drop) * 47.0
+        for _ in 0..35 {
+            seed = seed.wrapping_mul(1103515245).wrapping_add(12345)
+            let roll = seed >> 16
+            if roll % 16 == 0 { w.yaw = f64(roll % 360) }
+            w.step(1.0, roll % 5 != 0, roll % 4 != 0)
+            // A real connection often brings two moves in one tick and none in the next.
+            if roll % 3 == 0 {
+                place(mut rig, c, w)
+                late += 1
+                continue
+            }
+            if beat(mut rig, c, mut w) { back += 1 }
+            advance(mut rig, late)
+            late = 0
+        }
+    }
+    clean(mut rig, boss, "jumping about on rough ground", back)
+}
+
+fn fair(rig: mut Rig, boss: usize, c: usize) {
+    _ = ever(mut rig, boss, "Steve")
+    var w = put(mut rig, c, 0.5, -60.0, 0.5)
+    var back = run(mut rig, c, mut w, 40, false, false) + run(mut rig, c, mut w, 40, true, false)
+    clean(mut rig, boss, "walking and sprinting", back)
+
+    back = run(mut rig, c, mut w, 80, true, true)
+    // Turning as they go, which carries the old speed into the new direction.
+    for i in 0..60 {
+        w.yaw = f64(i) * 11.0
+        w.step(1.0, true, true)
+        if beat(mut rig, c, mut w) { back += 1 }
+    }
+    clean(mut rig, boss, "sprint jumping and turning", back)
+
+    // Up three slabs and a block, off the end.
+    rig.console("fill 20 -60 4 22 -60 4 smooth_stone_slab")
+    rig.console("fill 20 -60 5 22 -60 6 stone")
+    rig.console("fill 20 -59 7 22 -59 7 stone")
+    w = put(mut rig, c, 21.5, -60.0, 0.5)
+    w.solids = [Solid { x0: 20.0, y0: -60.0, z0: 4.0, x1: 23.0, y1: -59.5, z1: 5.0 }, Solid { x0: 20.0, y0: -60.0, z0: 5.0, x1: 23.0, y1: -59.0, z1: 7.0 }, Solid { x0: 20.0, y0: -59.0, z0: 7.0, x1: 23.0, y1: -58.0, z1: 8.0 }]
+    back = run(mut rig, c, mut w, 20, true, false) + run(mut rig, c, mut w, 70, true, true)
+
+    clean(mut rig, boss, "steps and a jump over a wall", back)
+    assert(w.z > 9.0, "didn't get over the steps: {w.x} {w.y} {w.z}")
+
+    rig.console("effect give Steve resistance infinite 4 true")
+    rough(mut rig, boss, c, 7)
+
+    rig.console("setblock 40 -40 0 stone")
+    w = put(mut rig, c, 40.5, -39.0, 0.5)
+    w.solids = [Solid { x0: 40.0, y0: -40.0, z0: 0.0, x1: 41.0, y1: -39.0, z1: 1.0 }]
+    back = run(mut rig, c, mut w, 60, true, false)
+
+    clean(mut rig, boss, "a fall of 21 blocks", back)
+    assert(w.y == -60.0, "didn't land: {w.y}")
+
+    rig.console("effect give Steve speed 60 1 true")
+    rig.console("effect give Steve jump_boost 60 1 true")
+    w = put(mut rig, c, 0.5, -60.0, 0.5)
+    w.speed = 0.14
+    w.jump = 0.62
+    back = run(mut rig, c, mut w, 40, true, false) + run(mut rig, c, mut w, 80, true, true)
+    clean(mut rig, boss, "Speed II and Jump Boost II", back)
+    rig.console("effect clear Steve")
+
+    rig.console("fill 60 -61 0 62 -61 90 packed_ice")
+    w = put(mut rig, c, 61.5, -60.0, 0.5)
+    w.slip = 0.98
+    back = run(mut rig, c, mut w, 100, true, true)
+    clean(mut rig, boss, "sprint jumping on ice", back)
+
+    // Hit hard: the server says so, and the client flies off.
+    w = put(mut rig, c, 0.5, -60.0, 0.5)
+    back = run(mut rig, c, mut w, 10, true, false)
+    rig.console("summon zombie 0.5 -60 8 \{NoAI:1b,Tags:[\"foe\"]\}")
+    rig.console("effect give Steve instant_health 1 5 true")
+    rig.console("damage Steve 1 minecraft:mob_attack by @e[tag=foe,limit=1]")
+    w.vz = -1.1
+    w.vy = 0.5
+    w.ground = false
+    back += run(mut rig, c, mut w, 30, false, false)
+    rig.console("kill @e[tag=foe]")
+    clean(mut rig, boss, "being knocked back", back)
+
+    // A second without a word, then all of it at once. After two, the server itself refuses it.
+    w = put(mut rig, c, 0.5, -60.0, 0.5)
+    back = run(mut rig, c, mut w, 10, true, true)
+    advance(mut rig, 20)
+    for _ in 0..20 {
+        w.step(1.0, true, true)
+        place(mut rig, c, w)
+    }
+    advance(mut rig, 3)
+    if rig.clients[c].pending { back += 1 }
+    clean(mut rig, boss, "a connection that stalled", back)
+
+    rig.console("gamemode creative Steve")
+    w = put(mut rig, c, 0.5, -60.0, 0.5)
+    back = 0
+    for _ in 0..30 {
+        w.y += 0.4
+        w.z += 0.5
+        w.ground = false
+        if beat(mut rig, c, mut w) { back += 1 }
+    }
+    clean(mut rig, boss, "flying in creative", back)
+    rig.console("gamemode survival Steve")
+    // The plugin keeps what a player's allowed for two seconds.
+    rig.tick_n(45)
+}
+
+fn cheats(rig: mut Rig, boss: usize, c: usize) {
+    var w = put(mut rig, c, 0.5, -60.0, 0.5)
+    w.speed = 0.15
+    _ = run(mut rig, c, mut w, 40, true, false)
+    caught(mut rig, boss, "running half again as fast", "speed")
+    assert(w.z < 0.5 + 40.0 * 0.32, "gained ground anyway: {w.z}")
+
+    w = put(mut rig, c, 0.5, -60.0, 0.5)
+    for _ in 0..40 {
+        w.z += 0.6
+        w.ground = true
+        _ = beat(mut rig, c, mut w)
+    }
+    caught(mut rig, boss, "gliding over the ground at 12 blocks a second", "speed")
+
+    w = put(mut rig, c, 0.5, -60.0, 0.5)
+    for _ in 0..30 {
+        w.y += 0.3
+        w.ground = false
+        _ = beat(mut rig, c, mut w)
+    }
+    caught(mut rig, boss, "flying up", "fly")
+    assert(w.y < -57.0, "got to {w.y}")
+
+    w = put(mut rig, c, 0.5, -55.0, 0.5)
+    for _ in 0..30 {
+        w.z += 0.2
+        w.ground = false
+        _ = beat(mut rig, c, mut w)
+    }
+    caught(mut rig, boss, "hovering", "fly")
+
+    w = put(mut rig, c, 0.5, -55.0, 0.5)
+    for _ in 0..30 {
+        w.z += 0.2
+        w.ground = true
+        _ = beat(mut rig, c, mut w)
+    }
+    caught(mut rig, boss, "walking on air", "fly")
+
+    w = put(mut rig, c, 0.5, -40.0, 0.5)
+    w.lies = true
+    w.ground = false
+    _ = run(mut rig, c, mut w, 30, false, false)
+    caught(mut rig, boss, "a fall without damage", "ground")
+
+    w = put(mut rig, c, 0.5, -60.0, 0.5)
+    for _ in 0..5 {
+        w.y += 1.0
+        _ = beat(mut rig, c, mut w)
+        w.y = -60.0
+        _ = beat(mut rig, c, mut w)
+    }
+    caught(mut rig, boss, "stepping a block up at once", "fly")
+
+    rig.console("fill -10 -61 -40 -8 -61 -10 water")
+    w = put(mut rig, c, -8.5, -60.0, -39.5)
+    for _ in 0..30 {
+        w.z += 0.2
+        w.ground = true
+        _ = beat(mut rig, c, mut w)
+    }
+    caught(mut rig, boss, "walking on water", "fly")
+}
+
+fn look(rig: mut Rig, c: usize, w: mut Walker, yaw: f64, pitch: f64) {
+    w.yaw = yaw
+    w.pitch = pitch
+    _ = beat(mut rig, c, mut w)
+}
+
+fn hit(rig: mut Rig, c: usize, target: i32) {
+    rig.send(c, packet(ServerboundAttack { entity_id: target }, State.Play))
+    rig.tick()
+}
+
+fn fights(rig: mut Rig, boss: usize, c: usize, target: usize) {
+    let id = rig.clients[target].id
+    let name = rig.clients[target].name.copy()
+    rig.console("effect give {name} resistance infinite 4 true")
+    rig.console("effect give {name} regeneration infinite 4 true")
+    _ = put(mut rig, target, 100.5, -60.0, 3.3)
+    var w = put(mut rig, c, 100.5, -60.0, 0.5)
+    look(mut rig, c, mut w, 0.0, 0.0)
+    for _ in 0..25 { hit(mut rig, c, id) }
+    clean(mut rig, boss, "hitting what they look at", 0)
+
+    look(mut rig, c, mut w, 180.0, 0.0)
+    for _ in 0..12 { hit(mut rig, c, id) }
+    caught(mut rig, boss, "hitting what's behind them", "aim")
+
+    _ = put(mut rig, target, 100.5, -60.0, 5.6)
+    look(mut rig, c, mut w, 0.0, 0.0)
+    for _ in 0..12 { hit(mut rig, c, id) }
+    caught(mut rig, boss, "hitting from 4.8 blocks", "reach")
+}
+
+fn builds(rig: mut Rig, boss: usize, c: usize) {
+    rig.console("gamerule block_drops false")
+    rig.console("item replace entity Steve weapon.mainhand with dirt 64")
+    var w = put(mut rig, c, 200.5, -60.0, 0.5)
+    // Up a wall of their own in front of them, then the same with their back to it.
+    rig.console("setblock 200 -60 3 stone")
+    for (what, yaw) in [("building where they look", 0.0), ("building behind their back", 180.0)] {
+        look(mut rig, c, mut w, yaw, 30.0)
+        for _ in 0..10 {
+            rig.send(c, packet_on(BlockPos { x: 200, y: -60, z: 3 }))
+            rig.tick()
+            rig.console("setblock 200 -59 3 air")
+        }
+        if yaw == 0.0 { clean(mut rig, boss, what, 0) } else { caught(mut rig, boss, what, "build") }
+    }
+    for (what, yaw) in [("digging where they look", 0.0), ("digging behind their back", 180.0)] {
+        look(mut rig, c, mut w, yaw, 30.0)
+        for _ in 0..10 {
+            rig.console("setblock 200 -60 3 short_grass")
+            rig.tick()
+            rig.send(c, packet(ServerboundPlayerAction { action: 0, pos: BlockPos { x: 200, y: -60, z: 3 }, direction: 1u8, sequence: 9 }, State.Play))
+            rig.tick()
+        }
+        if yaw == 0.0 { clean(mut rig, boss, what, 0) } else { caught(mut rig, boss, what, "dig") }
+    }
+}
+
+fn packet_on(pos: BlockPos) -> List<u8> { return use_on(pos, 7) }
+
+fn mine(rig: mut Rig, c: usize, x: i32, y: i32, z: i32) {
+    rig.send(c, packet(ServerboundPlayerAction { action: 0, pos: BlockPos { x: x, y: y, z: z }, direction: 1u8, sequence: 11 }, State.Play))
+    rig.tick()
+}
+
+/// Two tunnels through rock with an ore every few blocks. In the first the ores are open to caves.
+fn mines(rig: mut Rig, boss: usize, c: usize) {
+    rig.console("effect give Steve haste infinite 100 true")
+    rig.console("item replace entity Steve weapon.mainhand with netherite_pickaxe[enchantments=\{efficiency:5\}]")
+    for (what, open, x) in [("ores found in caves", true, 300), ("tunnels from ore to ore", false, 320)] {
+        rig.console("fill {x - 3} -60 0 {x + 3} -54 60 stone")
+        rig.console("fill {x} -59 1 {x} -58 60 stone")
+        for i in 0..8 {
+            rig.console("setblock {x} -59 {4 + i * 6} diamond_ore")
+            if open { rig.console("setblock {x + 1} -59 {4 + i * 6} air") }
+        }
+        rig.console("fill {x} -59 0 {x} -58 0 air")
+        for z in 1..50 {
+            _ = put(mut rig, c, f64(x) + 0.5, -59.0, f64(z) - 0.5)
+            mine(mut rig, c, x, -58, z)
+            mine(mut rig, c, x, -59, z)
+        }
+        rig.tick_n(3)
+        if open { clean(mut rig, boss, what, 0) } else { caught(mut rig, boss, what, "ore") }
+    }
+    rig.console("effect clear Steve")
+}
+
+/// What a move costs the server with the plugin and without it.
+fn bench(wasm: bool) {
+    var cost = [0.0, 0.0]
+    for (i, on) in [(0usize, false), (1usize, true)] {
+        var rig = start(wasm, String(), on)
+        let c = rig.join("Steve")
+        rig.console("gamemode survival Steve")
+        var best = 1.0e9
+        for _ in 0..5 {
+            var w = put(mut rig, c, 0.5, -60.0, 0.5)
+            let began = unsafe { Instant.now() }
+            for _ in 0..200 {
+                w.yaw += 9.0
+                for _ in 0..20 {
+                    w.step(1.0, false, false)
+                    place(mut rig, c, w)
+                }
+                // Twenty moves are a second's worth.
+                rig.now += 950000000
+                advance(mut rig, 1)
+                // On a busy machine twenty moves can go over the time a tick gives one client.
+                if rig.clients[c].pending { w = put(mut rig, c, 0.5, -60.0, 0.5) }
+            }
+            best = best.min(unsafe { Instant.now() }.secs_since(began) / 4000.0)
+        }
+        cost[i] = best * 1.0e6
+        stopped(mut rig)
+        if let d = mut rig.server.driver.value { d.host.shutdown() }
+    }
+    println("a move takes the server {cost[0]:.1} us without the plugin and {cost[1]:.1} us with it")
+}
+
+fn timer(wasm: bool) {
+    var rig = start(wasm, String("kick_level = 10\n"))
+    let boss = rig.join("Boss")
+    rig.console("op Boss")
+    let c = rig.join("Steve")
+    rig.console("gamemode survival Steve")
+    var w = put(mut rig, c, 0.5, -60.0, 0.5)
+    _ = ever(mut rig, boss, "Steve")
+    for _ in 0..20 {
+        w.step(1.0, false, false)
+        place(mut rig, c, w)
+    }
+    advance(mut rig, 3)
+    let back = if rig.clients[c].pending { 1 } else { 0 }
+    clean(mut rig, boss, "first moves that come all at once", back)
+
+    var i = 0
+    while not rig.clients[c].closed and i < 200 {
+        i += 1
+        w.step(1.0, false, false)
+        place(mut rig, c, w)
+        w.step(1.0, false, false)
+        _ = beat(mut rig, c, mut w)
+    }
+    assert(rig.closes(c), "twice as fast a clock didn't get them kicked: {ever(mut rig, boss, "Steve")}")
+    faults(mut rig)
+    println("  caught a clock twice as fast, kicked after {i} ticks")
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+}
+
+pub fn main() {
+    let wasm = variable("RUNTIME") == some(String("wasm"))
+    if variable("CASE") == some(String("timer")) {
+        timer(wasm)
+        println("ok")
+        return
+    }
+    if variable("CASE") == some(String("bench")) {
+        bench(wasm)
+        return
+    }
+    var rig = start(wasm, String("kick_level = 0\n"))
+    let boss = rig.join("Boss")
+    rig.console("op Boss")
+    // A slime that wanders in would throw them about.
+    rig.console("gamerule spawn_mobs false")
+    rig.console("kill @e[type=!player]")
+    let c = rig.join("Steve")
+    rig.console("gamemode survival Steve")
+    if variable("CASE") == some(String("rough")) {
+        rig.console("effect give Steve resistance infinite 4 true")
+        rough(mut rig, boss, c, u32.parse(variable("SEED") ?? String("1"))!)
+        println("ok")
+        return
+    }
+    fair(mut rig, boss, c)
+    cheats(mut rig, boss, c)
+    let target = rig.join("Target")
+    rig.console("gamemode survival Target")
+    fights(mut rig, boss, c, target)
+    builds(mut rig, boss, c)
+    mines(mut rig, boss, c)
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+    println("ok")
+}
