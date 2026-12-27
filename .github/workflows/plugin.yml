@@ -86,9 +86,9 @@ jobs:
         with:
           name: ${{ inputs.plugin }}-arm64
           path: plugins/${{ inputs.plugin }}/build/native
-      # The runner has four cores, and the servers under test measure time.
+      # The runner has four cores, and the servers under test measure time. -k shows every failure.
       - name: Test
-        run: make -C "plugins/$PLUGIN" -j4 test JOBS=2
+        run: make -C "plugins/$PLUGIN" -k -j4 test JOBS=2
       - name: Test the terrain baker
         if: inputs.plugin == 'ridgeline'
         run: make -C "plugins/$PLUGIN" test-bake
