@@ -144,6 +144,13 @@ fn on_call(ctx: u64, kind: u32, target: u64, input_len: u32) {
     if kind != CALL_ASYNC {
         // In a tick that's already late the host stops the call here, before the work of a copy.
         Ctx(ctx).now();
+        if kind == CALL_TASK && target == u64::from(ON_ADVANCEMENTS)
+            && let Some(tick) = Ctx(ctx).tick()
+            && let Some(bridge) = slot()
+            && !bridge.allow_look(tick)
+        {
+            return;
+        }
         memory::save();
     }
     work(ctx, kind, target, input_len);

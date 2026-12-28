@@ -222,6 +222,7 @@ pub struct Bridge {
     done: HashMap<u128, u128>,
     /// Those who joined and weren't looked at yet.
     joined: VecDeque<u64>,
+    looks: (i64, usize),
     /// The last mob that hurt each player, and when.
     hurt: HashMap<u128, (Tag, u64, i64)>,
     nonce: u64,
@@ -284,6 +285,7 @@ impl Bridge {
             advancements: game::advancements(),
             done: HashMap::new(),
             joined: VecDeque::new(),
+            looks: (0, 0),
             hurt: HashMap::new(),
             nonce: 0,
             sent: 0,
@@ -1270,6 +1272,20 @@ impl Bridge {
         }
     }
 
+    /// After lag, several ticks' player tasks can arrive together. Skip extra polls before
+    /// copying the heap. The next round still checks every unfinished advancement.
+    pub fn allow_look(&mut self, tick: i64) -> bool {
+        if self.looks.0 != tick {
+            self.looks = (tick, 0);
+        }
+        // One batch of new players and one regular batch can be due together.
+        if self.looks.1 >= 2 * MAX_LOOKS {
+            return false;
+        }
+        self.looks.1 += 1;
+        true
+    }
+
     /// Looks for advancements a player got since the last time, as the host has no event for them. The
     /// host answers this only in a task of the player's.
     pub fn on_advancements(&mut self, ctx: Ctx, player: u64) {
@@ -1594,6 +1610,14 @@ fn allows(allowed: &str, line: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_advancement_tasks_share_one_tick_limit() {
+        let mut bridge = Bridge::start(Ctx(0));
+        for tick in [12, 13, 30] {
+            assert_eq!((0..300).filter(|_| bridge.allow_look(tick)).count(), 2 * MAX_LOOKS);
+        }
+    }
 
     #[test]
     fn only_moderators_may_add_players() {

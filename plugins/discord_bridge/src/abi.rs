@@ -56,6 +56,7 @@ host_functions! {
     fn has_capability(capability: u32);
     fn event_subscribe(event: u32, priority: u32, out: *mut u64);
     fn event_cancelled();
+    fn server_tick(out: *mut i64);
     fn server_now_millis(out: *mut i64);
     fn server_players(out: *mut u8, cap: usize);
     fn server_max_players();
@@ -167,6 +168,11 @@ impl Ctx {
 
     pub fn cancelled(self) -> bool {
         unsafe { raw::event_cancelled(self.0) == 1 }
+    }
+
+    pub fn tick(self) -> Option<i64> {
+        let mut tick = 0;
+        check(unsafe { raw::server_tick(self.0, &mut tick) }).ok().map(|_| tick)
     }
 
     pub fn now(self) -> i64 {
