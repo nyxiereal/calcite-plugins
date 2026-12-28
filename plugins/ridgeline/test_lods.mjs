@@ -1052,9 +1052,29 @@ const tests = {
     source.run(80)
     const file = 'baked/0000001fffffff06', sectionData = source.files.get(file)
     assert(sectionData)
-    for (const mode of ['hit', 'slow', 'missing', 'order', 'time', 'short', 'pos', 'edit', 'audit', 'gap',
-      'loaded', 'cancel', 'moved', 'shared']) {
+    for (const mode of ['cached', 'loaded', 'edited', 'gap']) {
       const files = new Map([[file, sectionData]])
+      const sim = new Sim('bake_on_demand = 1\nbaked_overworld = 1\nslices_per_tick = 96\nupdates = 0\n', { files })
+      const p = sim.join('A')
+      sim.now = source.now
+      sim.chunks = () => empty
+      config(sim, p)
+      sim.run(2)
+      ask(sim, p, 1, -1, 1)
+      sim.run(2)
+      if (mode === 'loaded') sim.loaded = () => 1
+      if (mode === 'edited') sim.edit(1n, -64, 64, 127)
+      if (mode === 'gap') sim.changes.set(1n, { rows: [], missed: 1 })
+      sim.run(90)
+      const got = read(sim, p)
+      assert.equal(one(got, 'response').future, 1)
+      assert(!files.has('demand'), mode)
+      assert.equal(sim.reads, mode === 'cached' ? 0 : 16, mode)
+      if (mode === 'cached') assert.deepEqual(cat(...only(got, 'split').map(s => s.bytes)), sectionData)
+    }
+    for (const mode of ['hit', 'slow', 'delayed', 'missing', 'order', 'time', 'short', 'pos', 'edit', 'audit', 'gap',
+      'loaded', 'cancel', 'moved', 'shared']) {
+      const files = mode === 'hit' ? new Map([[file, byte(0)]]) : new Map()
       const sim = new Sim('bake_on_demand = 1\nbaked_overworld = 1\nslices_per_tick = 96\nupdates = 0\n', { files })
       const p = sim.join('A'), peer = mode === 'shared' && sim.join('B')
       sim.chunks = () => empty
@@ -1063,7 +1083,7 @@ const tests = {
       sim.run(2)
       ask(sim, p, 1, -1, 1)
       if (peer) ask(sim, peer, 3, -1, 1)
-      sim.run(3)
+      sim.run(5)
       const batch = files.get('demand')
       assert.equal(batch.length, 26)
       assert.equal(batch[8], 1)
@@ -1075,6 +1095,10 @@ const tests = {
       if (mode === 'time') reply[7]--
       if (mode === 'pos') reply[17]++
       if (mode === 'slow') sim.now += 4000
+      if (mode === 'delayed') {
+        sim.run(4)
+        assert(sim.operations.some(([op, path]) => op === 0 && path.startsWith('replies/')))
+      }
       if (mode !== 'missing') files.set('replies/' + batch.subarray(9, 10).toString('hex'),
         mode === 'short' ? reply.subarray(0, 8) : reply)
       if (mode === 'cancel') sim.say(p, DH, cat(head(5), be(1)))
@@ -1084,7 +1108,7 @@ const tests = {
       if (mode === 'gap') sim.changes.set(1n, { rows: [], missed: 1 })
       if (mode === 'loaded') sim.loaded = (_, x, z) => x === -1 && z === 7
       sim.run(90)
-      const got = read(sim, p), hit = ['hit', 'slow', 'shared'].includes(mode), stopped = ['cancel', 'moved'].includes(mode)
+      const got = read(sim, p), hit = ['hit', 'slow', 'delayed', 'shared'].includes(mode), stopped = ['cancel', 'moved'].includes(mode)
       assert.equal(only(got, 'response').length, stopped ? 0 : 1, mode)
       assert.equal(sim.reads, hit || stopped ? 0 : 16, mode)
       if (hit) {
@@ -1098,7 +1122,8 @@ const tests = {
         assert.equal(one(read(sim, p), 'response').future, 2)
       }
       assert.equal(sim.operations.filter(([op, path]) => op === 1 && path === 'demand').length, 1)
-      assert(!sim.operations.some(([op, path]) => op !== 3 && path.startsWith('baked/')))
+      assert.deepEqual(sim.operations[0], [0, file])
+      if (!stopped) assert(files.has(file), mode)
     }
   },
 

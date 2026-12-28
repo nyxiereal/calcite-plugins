@@ -148,7 +148,7 @@ python3 -B demand.py "$SERVER"
 
 The helper uses half the available CPUs, rounded down, with one to eight workers. Pass `--workers 2` to cap it at two. It pauses below 12 GiB free. To allow more requests, raise `requests_per_second` and DH's `generationRequestRateLimit` together, up to 64. Client and server bandwidth limits still apply.
 
-The helper reads Anvil or Aragonite files and follows the plugin's `caves` setting. It replaces up to 256 temporary replies in `plugins/ridgeline/files/replies`. Each holds at most 1 MiB of terrain plus a 16-byte request header. Ridgeline checks the request, position and timestamps and keeps accepted terrain in memory. In this mode DH skips the permanent `baked` cache. Voxy keeps its existing settings.
+The helper reads Anvil or Aragonite files and follows the plugin's `caves` setting. It replaces up to 256 temporary replies in `plugins/ridgeline/files/replies`. Each holds at most 1 MiB of terrain plus a 16-byte request header. Ridgeline checks the request, position and timestamps and keeps accepted terrain in memory. With `baked_overworld = 1`, Ridgeline checks prepared files before it asks the worker. A missing or invalid file falls through to the worker. Live samples replenish the disk cache. Worker replies stay in memory. Voxy keeps its existing settings.
 
 Loaded chunks, sections edited since startup, missing terrain, a region that changes during the read and late or missing replies use live sampling. After a gap in Calcite's change log or a plugin reload, live sampling continues until the next full server restart. Stop the helper before replacing the world. To turn the feature off, set `bake_on_demand = 0` and restart Calcite. You can delete `replies` with both processes stopped.
 

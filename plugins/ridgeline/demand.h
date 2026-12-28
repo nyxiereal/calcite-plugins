@@ -1,6 +1,7 @@
 // A worker can only answer for unloaded terrain untouched since this server started.
 // Hash collisions cost a live read. Never clear a bit on eviction or a background save.
-#define BAKE_BATCH 8
+// Pace bursts so the worker queue does not fill before the first replies arrive.
+#define BAKE_BATCH 4
 static uint32_t changed_sections[32768];
 static uint64_t demand_world;
 static int caught_up;
@@ -66,7 +67,7 @@ static void demand(uint64_t ctx, int64_t tick) {
     for (unsigned k = 0; k < JOBS && count < BAKE_BATCH; k++) {
         unsigned i = JOBS - 1 - (cursor++ % JOBS);
         Pending *q = &queue[i];
-        if (!q->job.player || !q->retry || q->bake || q->checked || q->version || q->started ||
+        if (!q->job.player || !q->worker || !q->retry || q->bake || q->checked || q->version || q->started ||
             !can_bake(q, c) || baking(q->job.pos))
             continue;
         count++;

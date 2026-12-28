@@ -394,7 +394,7 @@ static Entry *store(uint64_t world, uint64_t pos, const uint8_t *data, unsigned 
 typedef struct {
     Job job;
     uint64_t world, task, order, version, file;
-    unsigned offset, started, prefetched, checked;
+    unsigned offset, started, prefetched, checked, worker;
     int64_t deadline, file_deadline, retry, last_run, bake;
 } Pending;
 static Pending queue[JOBS];
@@ -774,6 +774,7 @@ static void enqueue(uint64_t ctx, Job *j, uint64_t world, int64_t tick) {
     }
     Pending *q = &queue[free_slot];
     q->job = *j;
+    q->worker = c.demand && !c.baked;
     q->bake = q->retry = q->file = q->checked = 0;
     q->started = q->prefetched = q->offset = q->version = 0;
     q->world = world;
@@ -1059,15 +1060,22 @@ static void loaded(uint64_t ctx, unsigned i, unsigned n, int64_t tick) {
     if (!q->job.player || q->file != op)
         return;
     q->file = 0;
+    int first_reply = q->bake && q->checked == 1;
     q->checked = NO_FILE;
     Config c = config(ctx);
-    if (q->bake ? !can_bake(q, c) : c.demand || needs_live(q->job.pos))
+    if (c.demand ? !can_bake(q, c) : q->bake || needs_live(q->job.pos))
         return;
     static uint8_t result[FILE_LIMIT + 16 + 19];
     Text payload = file_result(ctx, op, result, sizeof result);
     if (q->bake) {
-        if (payload.n < 16 || read_be(payload.p, 8) != (uint64_t)q->bake || read_be(payload.p + 8, 8) != q->order)
+        if (payload.n < 16 || read_be(payload.p, 8) != (uint64_t)q->bake || read_be(payload.p + 8, 8) != q->order) {
+            // The slot still holds a previous request while its replacement is being baked.
+            if (first_reply) {
+                q->checked = 1;
+                q->retry = tick + 3;
+            }
             return;
+        }
         payload.p += 16;
         payload.n -= 16;
     }
@@ -1091,17 +1099,17 @@ static void loaded(uint64_t ctx, unsigned i, unsigned n, int64_t tick) {
         old = known_change(w, x + k / 4, z + k % 4, timestamp / 1000);
     if (q->bake && (timestamp != (uint64_t)(q->bake / 1000 * 1000) || now < q->bake))
         return;
-    if (old && (!c.updates || q->bake))
+    if (old && (!c.updates || c.demand))
         return;
     if (old)
         mark_stale(q->world, q->job.pos, q->job.player, tick + c.update_seconds * 20, 0);
     q->offset = 0;
     Entry *e = store(q->world, q->job.pos, data, len, timestamp, 0, NULL);
     e->cached_at = now;
-    e->demand = q->bake != 0;
+    e->demand = c.demand;
     e->old = old;
     q->version = e->version;
-    if (!q->bake)
+    if (!c.demand)
         q->checked = 0; // Read it again if the cache drops it before it is sent.
 }
 
@@ -1171,7 +1179,7 @@ static void step(uint64_t ctx, unsigned i, Job *j, int64_t tick) {
         goto failed;
     }
 
-    int disk = !c.demand && disk_enabled(c, (Text){j->level, j->len});
+    int disk = disk_enabled(c, (Text){j->level, j->len});
     if (active != i) {
         Entry *ready = NULL;
         for (unsigned k = 0; k < CACHE; k++) {
@@ -1203,13 +1211,18 @@ static void step(uint64_t ctx, unsigned i, Job *j, int64_t tick) {
             q->file = 0;
             q->checked = NO_FILE;
         }
+        // Try the worker once after a prepared file misses, fails validation or times out.
+        if (c.demand && !q->worker && !q->file && q->checked >= NO_FILE) {
+            q->worker = 1;
+            q->checked = q->retry = 0;
+        }
         // A queued miss can become a disk hit while another section is sampled.
-        int retry = c.flight && q->retry && tick >= q->retry;
+        int retry = !c.demand && c.flight && q->retry && tick >= q->retry;
         int look = on_disk(q, c) || (retry && disk && j->type == REQUEST && !needs_live(j->pos));
         if (q->file || look) {
             int full = !q->file && read_ahead(q);
             if (!q->file && !full) {
-                if (c.demand && !q->bake) {
+                if (q->worker && !q->bake) {
                     if (!q->retry)
                         q->retry = tick + JOBS / BAKE_BATCH + 4;
                     else if (tick >= q->retry)
