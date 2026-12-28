@@ -1673,9 +1673,10 @@ int32_t calcite_v1_on_load(uint64_t ctx) {
     static const unsigned events[] = {CALCITE_V1_EVENT_BLOCK_BREAK, CALCITE_V1_EVENT_BLOCK_PLACE,
                                       CALCITE_V1_EVENT_PISTON_MOVE, CALCITE_V1_EVENT_FALLING_BLOCK_LAND,
                                       CALCITE_V1_EVENT_EXPLOSION, CALCITE_V1_EVENT_SERVER_STOPPING,
+                                      CALCITE_V1_EVENT_SERVER_STARTED,
                                       CALCITE_V1_EVENT_PLAYER_ACTION, CALCITE_V1_EVENT_PLAYER_EQUIPMENT_CHANGED};
     // Only far players need the last two.
-    for (unsigned i = 0; !rc && i < (c.voxy && c.far ? 8 : 6); i++)
+    for (unsigned i = 0; !rc && i < (c.voxy && c.far ? 9 : 7); i++)
         rc = calcite_v1_event_subscribe(ctx, events[i], CALCITE_V1_PRIORITY_OBSERVE, &sub);
     if (!rc && c.dh)
         rc = calcite_v1_channel_register(ctx, TEXT(channel), 1u << CALCITE_V1_PROTOCOL_STATE_PLAY);
@@ -1781,7 +1782,10 @@ int32_t ridgeline_call(uint64_t ctx, uint32_t kind, uint64_t target, uint32_t n)
         return 0;
     }
     if (kind == CALCITE_V1_CALL_KIND_EVENT) {
-        if (target == CALCITE_V1_EVENT_SERVER_STOPPING)
+        if (target == CALCITE_V1_EVENT_SERVER_STARTED) {
+            // A hot restart carries session data across the save. A plugin reload has no startup event.
+            calcite_v1_data_remove(ctx, CALCITE_V1_DATA_OWNER_GLOBAL, 0, CALCITE_V1_LIFETIME_SESSION, TEXT("demand"));
+        } else if (target == CALCITE_V1_EVENT_SERVER_STOPPING)
             save_stamps(ctx, 1);
         else if (target == CALCITE_V1_EVENT_PLAYER_ACTION || target == CALCITE_V1_EVENT_PLAYER_EQUIPMENT_CHANGED)
             player_event(ctx, target, tick, n);

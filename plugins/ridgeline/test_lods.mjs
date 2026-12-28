@@ -1102,6 +1102,21 @@ const tests = {
     }
   },
 
+  'A hot restart restores on-demand baking after Calcite carries the session over'() {
+    const sim = new Sim('bake_on_demand = 1\n')
+    sim.run(2)
+    assert(sim.session.has('0:0:demand'))
+    sim.start()
+    assert(sim.events.has(42))
+    sim.event(42)
+    const p = sim.join('A')
+    config(sim, p)
+    sim.run(2)
+    ask(sim, p, 1, 0, 0)
+    sim.run(4)
+    assert(sim.files.has('demand'))
+  },
+
   'On-demand baking needs a continuous watch, an unloaded Overworld and an eligible DH request'() {
     for (const mode of ['audit', 'persistence', 'reload', 'fault', 'busy', 'other', 'folder', 'sync', 'mask', 'generation', 'off']) {
       const sim = new Sim(`bake_on_demand = ${+(mode !== 'off')}\nanti_xray = ${+(mode === 'mask')}\ngeneration = ${+(mode !== 'generation')}\n`,
