@@ -419,6 +419,7 @@ fn worn(ctx: RegionCtx, player: Player, tick: i64, age: i64) -> Worn ! AbiError 
 pub fn switched(ctx: RegionCtx, e: Event) ! AbiError {
     let player = e.player("player") else return
     let old = e.get<i32>("old_slot") else return
+    try Worn {}.put(ctx, player)
     var st = try Motion.of(ctx, player)
     if st.use_slot == old {
         st.use_slot = -1
@@ -1126,7 +1127,8 @@ fn next_look(ctx: RegionCtx, player: Player, turn: Turn, pending: PendingLook) !
     var view = View { feet: pending.feet }
     view.turn(turn.next_yaw, turn.next_pitch)
     for box in pending.boxes {
-        if view.distance(box) > pending.limit { continue }
+        let distance = view.distance(box)
+        if distance == MISS or distance > pending.limit { continue }
         var fight = try Fight.of(ctx, player)
         if usize(pending.check) == index(Check.Aim) { fight.aim = (fight.aim - 1.0).max(0.0) }
         if usize(pending.check) == index(Check.Reach) { fight.reach = (fight.reach - 1.0).max(0.0) }
@@ -1163,7 +1165,10 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
     if gear.limits.ranged or swapped {
         // Vanilla extends a stab by the attacker's movement along the look direction.
         let st = try Motion.of(ctx, player)
-        if st.known and st.x == me.x and st.y == me.y and st.z == me.z {
+        // Mounts move without a player_move event. Their contribution to reach is unknown.
+        if not st.known or st.x != me.x or st.y != me.y or st.z != me.z {
+            reach = MISS
+        } else {
             let ray = view.rays[0]
             reach += ((st.x - st.from_x) * ray.x + st.up * ray.y + (st.z - st.from_z) * ray.z).max(0.0)
         }

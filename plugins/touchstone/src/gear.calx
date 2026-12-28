@@ -76,24 +76,33 @@ fn rows(m: LinkedMap<String, Tag>, key: str) -> List<LinkedMap<String, Tag>> {
 // The value of the attribute `name` by vanilla's order of operations, or `plain` where it isn't
 // saved. Sprinting's own modifier is left out: `motion` allows for it always, as the client's
 // word for it can come a move late.
-fn attribute(all: List<LinkedMap<String, Tag>>, name: str, plain: f64) -> f64 {
+fn attribute(all: List<LinkedMap<String, Tag>>, held: List<LinkedMap<String, Tag>>, name: str, plain: f64) -> f64 {
+    var base = plain
+    var mods = List<LinkedMap<String, Tag>>()
     for one in all {
         if text(one, "id") != name { continue }
-        let base = number(one, "base") ?? plain
-        var added = base
-        var share = 0.0
-        var times = 1.0
-        for m in rows(one, "modifiers") {
-            if text(m, "id") == "minecraft:sprinting" { continue }
-            let amount = number(m, "amount") ?? 0.0
-            let how = text(m, "operation")
-            if how == "add_value" { added += amount }
-            if how == "add_multiplied_base" { share += amount }
-            if how == "add_multiplied_total" { times *= 1.0 + amount }
-        }
-        return added * (1.0 + share) * times
+        base = number(one, "base") ?? plain
+        mods = rows(one, "modifiers")
+        break
     }
-    return plain
+    // Calcite saves permanent modifiers on the player and transient ones on the item.
+    for m in held {
+        let kind = text(m, "type")
+        let id = if kind.starts_with(":") { "minecraft{kind}" } else if kind.contains(":") { kind } else { "minecraft:{kind}" }
+        if id == name { mods.push(m.copy()) }
+    }
+    var added = base
+    var share = 0.0
+    var times = 1.0
+    for m in mods {
+        if text(m, "id") == "minecraft:sprinting" { continue }
+        let amount = number(m, "amount") ?? 0.0
+        let how = text(m, "operation")
+        if how == "add_value" { added += amount }
+        if how == "add_multiplied_base" { share += amount }
+        if how == "add_multiplied_total" { times *= 1.0 + amount }
+    }
+    return added * (1.0 + share) * times
 }
 
 /// The level of the enchantment `name` on the item stack `item`, 0 for none.
@@ -126,15 +135,40 @@ pub fn lunge_of(stack: LinkedMap<String, Tag>) -> f64 {
 /// The limits of the player whose saved data is `data`.
 pub fn limits_of(data: LinkedMap<String, Tag>) -> Limits {
     var out = Limits {}
+    let abilities = get(data, "abilities")
+    out.flies = (number(data, "FallFlying") ?? 0.0) != 0.0 or (number(abilities, "mayfly") ?? 0.0) != 0.0
+    let worn = get(data, "equipment")
+    for slot in ["head", "chest", "legs", "feet", "offhand"] {
+        if custom(get(worn, slot)) { out.odd = true }
+    }
+    var hands: List<LinkedMap<String, Tag>> = [get(worn, "offhand")]
+    let selected = number(data, "SelectedItemSlot") ?? 0.0
+    out.impulse_ticks = i64.saturate(number(data, "current_impulse_context_reset_grace_time") ?? 0.0)
+    var mods = List<LinkedMap<String, Tag>>()
+    for stack in rows(data, "Inventory") {
+        if number(stack, "Slot") != some(selected) { continue }
+        hands.push(stack.copy())
+        for m in rows(get(stack, "components"), "minecraft:attribute_modifiers") {
+            let slot = text(m, "slot")
+            if slot == "" or slot == "any" or slot == "hand" or slot == "mainhand" { mods.push(m.copy()) }
+        }
+        if let (reach, margin) = weapon(stack) {
+            out.ranged = true
+            out.reach = reach
+            out.margin = margin
+        }
+        if out.impulse_ticks > 0 { out.lunge = lunge_of(stack) }
+        break
+    }
     let attributes = rows(data, "attributes")
-    out.speed = attribute(attributes, "minecraft:movement_speed", 0.1)
-    out.jump = attribute(attributes, "minecraft:jump_strength", 0.42)
-    out.gravity = attribute(attributes, "minecraft:gravity", 0.08)
-    out.step = attribute(attributes, "minecraft:step_height", 0.6)
-    out.block_reach = attribute(attributes, "minecraft:block_interaction_range", 4.5)
-    out.reach = attribute(attributes, "minecraft:entity_interaction_range", 3.0)
+    out.speed = attribute(attributes, mods, "minecraft:movement_speed", 0.1)
+    out.jump = attribute(attributes, mods, "minecraft:jump_strength", 0.42)
+    out.gravity = attribute(attributes, mods, "minecraft:gravity", 0.08)
+    out.step = attribute(attributes, mods, "minecraft:step_height", 0.6)
+    out.block_reach = attribute(attributes, mods, "minecraft:block_interaction_range", 4.5)
+    if not out.ranged { out.reach = attribute(attributes, mods, "minecraft:entity_interaction_range", 3.0) }
     for (name, plain) in [("minecraft:scale", 1.0), ("minecraft:friction_modifier", 1.0), ("minecraft:air_drag_modifier", 1.0), ("minecraft:bounciness", 0.0)] {
-        if attribute(attributes, name, plain) != plain { out.odd = true }
+        if attribute(attributes, mods, name, plain) != plain { out.odd = true }
     }
     for effect in rows(data, "active_effects") {
         let level = (number(effect, "amplifier") ?? 0.0) + 1.0
@@ -144,31 +178,10 @@ pub fn limits_of(data: LinkedMap<String, Tag>) -> Limits {
         if id == "minecraft:slow_falling" { out.gravity = out.gravity.min(0.01) }
         if id == "minecraft:dolphins_grace" { out.swims = true }
     }
-    let abilities = get(data, "abilities")
-    out.flies = (number(data, "FallFlying") ?? 0.0) != 0.0 or (number(abilities, "mayfly") ?? 0.0) != 0.0
-    let worn = get(data, "equipment")
-    for slot in ["head", "chest", "legs", "feet", "offhand"] {
-        if custom(get(worn, slot)) { out.odd = true }
-    }
     let boots = get(worn, "feet")
     let soul = enchanted(boots, "minecraft:soul_speed")
     if soul > 0.0 { out.speed += 0.0405 + 0.0105 * (soul - 1.0) }
     if enchanted(boots, "minecraft:depth_strider") > 0.0 { out.swims = true }
-    var hands: List<LinkedMap<String, Tag>> = [get(worn, "offhand")]
-    let selected = number(data, "SelectedItemSlot") ?? 0.0
-    out.impulse_ticks = i64.saturate(number(data, "current_impulse_context_reset_grace_time") ?? 0.0)
-    for stack in rows(data, "Inventory") {
-        if number(stack, "Slot") == some(selected) {
-            hands.push(stack.copy())
-            if let (reach, margin) = weapon(stack) {
-                out.ranged = true
-                out.reach = reach
-                out.margin = margin
-            }
-            if out.impulse_ticks > 0 { out.lunge = lunge_of(stack) }
-            break
-        }
-    }
     for held in hands {
         let riptide = enchanted(held, "minecraft:riptide")
         if riptide > 0.0 { out.riptide = out.riptide.max(1.0 + riptide) }
@@ -263,4 +276,10 @@ fn the_selected_weapon_sets_the_attack_range() {
     assert(spear.reach == 4.5 and spear.margin == 0.125)
     let changed = sample("\{SelectedItemSlot:1,Inventory:[\{Slot:0b,id:\"minecraft:iron_spear\"\},\{Slot:1b,id:\"minecraft:stick\",components:\{\"minecraft:attack_range\":\{max_reach:5.0f\}\}\}]\}")
     assert(changed.reach == 5.0 and changed.margin == 0.3)
+}
+
+@test
+fn held_attributes_combine_with_permanent_modifiers() {
+    let l = sample("\{attributes:[\{id:'minecraft:entity_interaction_range',base:3.0d,modifiers:[\{amount:0.5d,operation:'add_multiplied_total'\}]\}],Inventory:[\{Slot:0b,components:\{'minecraft:attribute_modifiers':[\{type:entity_interaction_range,amount:1.0d,operation:add_value\},\{type:'minecraft:block_interaction_range',slot:hand,amount:2.0d,operation:add_value\},\{type:movement_speed,slot:offhand,amount:1.0d,operation:add_value\}]\}\}]\}")
+    assert(l.reach == 6.0 and l.block_reach == 6.5 and l.speed == 0.1 and not l.odd)
 }

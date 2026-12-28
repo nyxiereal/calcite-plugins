@@ -698,14 +698,30 @@ fn fights(rig: mut Rig, boss: usize, c: usize, target: usize) {
         }
         clean(mut rig, boss, "four spear stabs at a sprint from {d}", 0)
     }
-    rig.console("item replace entity Steve weapon.mainhand with air")
-    // Spear to sword and a click in one client tick, from 4 blocks.
-    rig.console("item replace entity Steve hotbar.0 with diamond_spear")
     rig.console("item replace entity Steve hotbar.1 with diamond_sword")
+    for _ in 0..3 {
+        rig.send(c, packet(ServerboundSetCarriedItem { slot: 0i16 }, State.Play))
+        _ = put(mut rig, c, 100.5, -60.0, -2.85)
+        rig.console("summon oak_boat 100.5 -60 -2.85")
+        rig.console("ride Steve mount @e[type=oak_boat,limit=1,sort=nearest]")
+        rig.tick_n(30)
+        rig.accept_pending(c)
+        rig.send_fast(c, packet(ServerboundMoveVehicle { x: 100.5, y: -60.0, z: -2.25, y_rot: 0.0f32, x_rot: 0.0f32, on_ground: true }, State.Play))
+        rig.send_fast(c, packet(ServerboundSetCarriedItem { slot: 1i16 }, State.Play))
+        rig.send_fast(c, packet(ServerboundAttack { entity_id: id }, State.Play))
+        rig.send_fast(c, packet(ServerboundClientTickEnd {}, State.Play))
+        advance(mut rig, 3)
+        rig.console("ride Steve dismount")
+        rig.console("kill @e[type=oak_boat]")
+    }
+    clean(mut rig, boss, "spear to sword swap on a moving boat", 0)
+    // On foot, a known move lets the check use the spear's range before the swap.
     for _ in 0..4 {
         rig.send(c, packet(ServerboundSetCarriedItem { slot: 0i16 }, State.Play))
-        w = put(mut rig, c, 100.5, -60.0, -1.3)
+        w = put(mut rig, c, 100.5, -60.0, -1.4)
         rig.tick_n(30)
+        w.z += 0.1
+        _ = beat(mut rig, c, mut w)
         rig.send_fast(c, packet(ServerboundSetCarriedItem { slot: 1i16 }, State.Play))
         rig.send_fast(c, packet(ServerboundAttack { entity_id: id }, State.Play))
         rig.send_fast(c, packet(ServerboundClientTickEnd {}, State.Play))
@@ -714,6 +730,13 @@ fn fights(rig: mut Rig, boss: usize, c: usize, target: usize) {
     clean(mut rig, boss, "spear to sword swap at 4 blocks", 0)
     rig.send(c, packet(ServerboundSetCarriedItem { slot: 0i16 }, State.Play))
     rig.tick_n(2)
+    rig.console("item replace entity Steve weapon.mainhand with diamond_sword[attribute_modifiers=[\{type:entity_interaction_range,amount:2.0,operation:add_value,id:'a:b'\}]]")
+    _ = put(mut rig, c, 100.5, -60.0, -1.3)
+    for _ in 0..8 { hit(mut rig, c, id) }
+    clean(mut rig, boss, "a sword with two extra blocks of reach", 0)
+    _ = put(mut rig, c, 100.5, -60.0, -2.7)
+    for _ in 0..8 { hit(mut rig, c, id) }
+    caught(mut rig, boss, "hitting beyond the modified sword range", "reach")
     rig.console("item replace entity Steve weapon.mainhand with stick[attribute_modifiers=[\{type:luck,amount:1.0,operation:add_value,id:'a:b'\}]]")
     w = put(mut rig, c, 0.5, -60.0, 0.5)
     rig.tick_n(45)

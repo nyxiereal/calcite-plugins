@@ -29,7 +29,7 @@ Potions, enchantments, attributes, ice, water, slime, ladders, knockback, explos
 
 It doesn't catch everything. A cheat that stays inside vanilla's limits, such as aim assistance or a few percent of extra speed in the air after a hit, gets through. Other vehicle movement and elytra flight go unchecked. For x-ray, also turn on Calcite's own anti-xray, which hides the ore from the client.
 
-The combat and block checks try the previous and current look angles. When a turn arrives just after an action, Touchstone checks it against the original target and eye position. Reach accounts for the selected weapon, including spears.
+The combat and block checks try the previous and current look angles. When a turn arrives just after an action, Touchstone checks it against the original target and eye position. Reach accounts for the selected weapon and its attribute modifiers. Touchstone skips spear distance checks when it lacks a matching movement sample, such as when a mount carries the player.
 
 The `noslow` and `knockback` checks need `raw_packets` and a fresh login after installation. Touchstone reads the active hand from the server and checks how much the item slows the player. Knockback checks use the velocity sent to that player. Touchstone waits for a ping reply and three client ticks before judging the movement. It skips uncertain cases, including missing replies, obstacles and water.
 
