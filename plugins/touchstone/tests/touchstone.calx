@@ -402,6 +402,58 @@ fn fair(rig: mut Rig, boss: usize, c: usize) {
     rig.tick_n(45)
 }
 
+fn waterfall(rig: mut Rig, boss: usize, c: usize) {
+    // Before the first landing, the empty floor cache must not treat air as ground.
+    var w = put(mut rig, c, 5.5, 4.5, -24.5)
+    w.ground = false
+    for _ in 0..10 {
+        w.z += 0.02
+        _ = beat(mut rig, c, mut w)
+    }
+    caught(mut rig, boss, "hovering before landing", "fly")
+
+    w = put(mut rig, c, 5.5, -60.0, -24.5)
+    var back = run(mut rig, c, mut w, 15, true, true)
+    w = put(mut rig, c, 5.5, 4.5, -24.5)
+    rig.console("fill 4 8 -26 6 8 -24 stone")
+    rig.console("setblock 5 8 -25 water")
+    rig.console("fill 5 -59 -25 5 7 -25 water[level=8]")
+    w.ground = false
+    for _ in 0..20 {
+        for dy in [-0.29, -0.19, -0.37, -0.30, -0.13, -0.11] {
+            w.y += dy
+            if beat(mut rig, c, mut w) { back += 1 }
+        }
+    }
+    clean(mut rig, boss, "descending a waterfall", back)
+
+    // Each time the player leaves the column at x=6, the next drop is 0.301 blocks.
+    w = put(mut rig, c, 6.27, 4.5, -24.5)
+    w.ground = false
+    for _ in 0..4 {
+        var dy = -0.37
+        for x in [6.36, 6.42, 6.45, 6.45, 6.42, 6.36, 6.27] {
+            let wet = w.x < 6.3
+            w.x = x
+            w.y += dy
+            if beat(mut rig, c, mut w) { back += 1 }
+            dy = if wet { dy * 0.8 - 0.005 } else { (dy - 0.08) * 0.98 }
+        }
+    }
+    clean(mut rig, boss, "leaving a waterfall while descending", back)
+
+    rig.clients[boss].command_packets = some([])
+    for _ in 0..15 {
+        w.x = 6.42
+        w.y -= 0.11
+        _ = beat(mut rig, c, mut w)
+    }
+    rig.tick_n(3)
+    let said = chat(mut rig, boss)
+    assert(said.contains("fell 0.11 blocks"), "expected a slow fall alert: {said}")
+    caught(mut rig, boss, "slowing a fall beside the water", "fly")
+}
+
 fn spears(rig: mut Rig, boss: usize, c: usize) {
     rig.console("item replace entity Steve weapon.mainhand with diamond_spear[enchantments=\{lunge:3\}]")
     var w = put(mut rig, c, 0.5, -60.0, 0.5)
@@ -968,6 +1020,7 @@ pub fn main() {
         println("ok")
         return
     }
+    if not alerts { waterfall(mut rig, boss, c) }
     boats(mut rig, c, boss)
     if alerts {
         // Walk off the wind charge before testing flight with a kick threshold of one.

@@ -135,7 +135,7 @@ pub struct Motion {
     /// When they last moved, and how far their clock is ahead, in milliseconds.
     pub clock: i64 = 0
     pub ahead: i64 = 0
-    /// The block state they last stood on, so its name is read once.
+    /// The last solid floor. Zero marks an empty cache and is also the state ID for air.
     pub floor: u32 = 0
     pub thrust_at: i64 = 0
     pub spear_tick: i64 = -10
@@ -513,7 +513,7 @@ fn supported(ctx: RegionCtx, world: World, at: Vec, floor: u32) -> (bool, u32) !
     // The lower layer comes first. It counts only for what stands higher than its own cell.
     let half = states.len() / 2
     var i = half
-    while i < states.len() {
+    while floor != 0 and i < states.len() {
         if u32_le(states, i) == floor { return (true, floor) }
         i += 4
     }
@@ -653,6 +653,12 @@ fn unexplained(ctx: RegionCtx, player: Player, st: mut Motion, seen: Move, world
         }
         // Onto a stair or slab, which doesn't take a jump, or down onto the ground.
         if up > 0.0 and m.up <= l.step + SLACK and (try footing(ctx, world, mut st, m.to, m.from.x, m.from.z)) { up = 0.0 }
+        // A move that leaves water still applies drag to the next tick's velocity.
+        // A player can also jump out of the fluid at 0.3 blocks per tick.
+        if up > 0.0 and not m.ground and m.up <= 0.3 + SLACK {
+            let before = Vec { x: x, y: m.from.y - st.up, z: z }
+            if (try around(ctx, world, before, before)).wet { up = 0.0 }
+        }
         if side > 0.0 and side <= 0.15 and (try near_entity(ctx, world, m.to)) { side = 0.0 }
         // Lunge sets ten ticks of grace. Its expiry identifies the same impulse across moves.
         if side > 0.0 and l.impulse_ticks > 0 and l.impulse_ticks <= 10 {
@@ -790,7 +796,14 @@ fn judge(ctx: RegionCtx, player: Player, st: mut Motion, m: Move, strayed: bool)
     }
     if up > 0.0 and st.up_over >= TOO_FAR {
         st.up_over = TOO_FAR
-        if try flag(ctx, player, Check.Fly, "went {m.up:.2} blocks up in a tick, {up:.2} over the limit") { return true }
+        let detail = if m.up < 0.0 {
+            "fell {m.up.abs():.2} blocks in a tick, {up:.2} less than expected"
+        } else if m.up == 0.0 {
+            "stayed level for a tick, expected a drop of {up:.2} blocks"
+        } else {
+            "went {m.up:.2} blocks up in a tick, {up:.2} over the limit"
+        }
+        if try flag(ctx, player, Check.Fly, detail) { return true }
     }
     if st.fallen >= st.compare {
         // Every block after the first few, as reading what the server counts isn't free.
