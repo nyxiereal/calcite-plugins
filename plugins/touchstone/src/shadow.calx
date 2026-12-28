@@ -141,6 +141,14 @@ pub struct Visit {
 
 pub fn watch(ctx: GlobalCtx, enabled: bool, alerts_only: bool) ! AbiError {
     var realm = try Realm.of(ctx)
+    // Hot restarts keep session records but close dynamically opened worlds.
+    if enabled and realm.ready {
+        if let ok(loaded) = ctx.world_by_name(String(NAME)) {
+            if loaded.raw != realm.world { realm = Realm {} }
+        } else {
+            realm = Realm {}
+        }
+    }
     if enabled and not realm.ready and not realm.failed {
         if let err(reason) = prepare(ctx, mut realm) {
             realm.failed = true
