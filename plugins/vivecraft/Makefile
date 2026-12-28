@@ -4,12 +4,11 @@ include ../../common.mk
 # system it runs on. `make all` packs what's in build/native, where CI puts each system's build.
 SOURCES := vivecraft.calx wire.calx space.calx calx.toml $(wildcard $(SDK)/*.calx)
 LIBRARY := build/native/$(OS)-$(ARCH).$(EXT)
-LICENCES := LICENSE:assets/LICENSE COPYING:assets/COPYING
 
-pack: $(LIBRARY) $(PACKED) COPYING
-	$(call pack,$<:native/$(notdir $<) $(LICENCES))
-all: $(LIBRARY) $(PACKED) COPYING
-	$(call pack,$(foreach f,$(sort $(LIBRARY) $(wildcard build/native/*.so build/native/*.dll build/native/*.dylib)),$(f):native/$(notdir $(f))) $(LICENCES))
+pack: $(LIBRARY) $(PACKED)
+	$(call pack,$<:native/$(notdir $<))
+all: $(LIBRARY) $(PACKED)
+	$(call pack,$(foreach f,$(sort $(LIBRARY) $(wildcard build/native/*.so build/native/*.dll build/native/*.dylib)),$(f):native/$(notdir $(f))))
 
 .PHONY: library
 library: $(LIBRARY)

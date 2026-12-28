@@ -12,7 +12,7 @@ tags = ["anticheat", "moderation", "security", "survival"]
 homepage = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/touchstone"
 source = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/touchstone"
 issues = "https://github.com/nyxiereal/calcite-plugins/issues"
-license = "MIT"
+license = "GPL-3.0-only"
 notes = "First version in the store. It has never run on a public server, so start with refuse = false and read the alerts first."
 description_file = "assets/description.md"
 commands = ["/touchstone", "/touchstone player <name>", "/touchstone jail <name> <reason>", "/touchstone reset <name>", "/touchstone alerts"]

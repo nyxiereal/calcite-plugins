@@ -2,7 +2,7 @@
 name = "discord_bridge"
 version = "0.1.2"
 edition.workspace = true
-license.workspace = true
+license = "GPL-3.0-only"
 description = "Relays chat between a Calcite Minecraft server and Discord"
 repository.workspace = true
 publish.workspace = true

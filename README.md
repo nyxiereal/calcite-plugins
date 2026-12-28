@@ -36,6 +36,6 @@ The bundle is in `plugins/timber/build/`. Run `make` without a target to list th
 
 ## Licence
 
-[MIT](LICENSE), except Doublespar, which is [LGPL-3.0](plugins/vivecraft/LICENSE) like Vivecraft. The banners' lettering is Bricolage Grotesque, under the SIL Open Font License.
+All seven plugins use the [GNU GPL version 3 only](plugins/LICENSE). The shared library and build tools use the [MIT licence](LICENSE). Third-party code retains its own licences. The banners use Bricolage Grotesque under the SIL Open Font License.
 
 These plugins aren't made or endorsed by Mojang, Discord or the authors of the mods they work with.

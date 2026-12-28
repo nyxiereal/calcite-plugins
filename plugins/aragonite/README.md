@@ -89,4 +89,4 @@ The storage tests simulate power cuts, process exits, failed calls and bit flips
 
 ## Licence
 
-[MIT](LICENSE). zstd in `vendor/` has its own licence, [vendor/zstd-LICENSE](vendor/zstd-LICENSE), and the package holds both.
+[GPLv3](LICENSE). zstd in `vendor/` has its own licence, [vendor/zstd-LICENSE](vendor/zstd-LICENSE), and the package holds both.

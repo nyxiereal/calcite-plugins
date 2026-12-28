@@ -11,7 +11,7 @@ tags = ["distant-horizons", "voxy", "terrain", "lod", "view-distance"]
 homepage = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/ridgeline"
 source = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/ridgeline"
 issues = "https://github.com/nyxiereal/calcite-plugins/issues"
-license = "MIT"
+license = "GPL-3.0-only"
 notes = "Serves Voxy clients through LSS as well as Distant Horizons, keeps sessions when the plugin is replaced after a fault, and serves terrain when players are far apart."
 description_file = "assets/description.md"
 

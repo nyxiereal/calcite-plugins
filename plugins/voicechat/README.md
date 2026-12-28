@@ -102,6 +102,6 @@ What version 0.1.0 was tried with, on Calcite commit `5b0d4e606`:
 
 ## License
 
-[MIT](LICENSE). [THIRD_PARTY.md](THIRD_PARTY.md) has the licenses of the crates in it.
+[GPLv3](LICENSE). [THIRD_PARTY.md](THIRD_PARTY.md) has the licenses of the crates in it.
 
 This project isn't made by the author of Simple Voice Chat and has none of the mod's code. It speaks the mod's network protocol, written anew.

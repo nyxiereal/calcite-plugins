@@ -212,4 +212,4 @@ After you change dependencies, run `python3 tools/third_party.py` in the root fo
 
 ## Licence
 
-[MIT](LICENSE). The licences of the crates inside the plugin are in [THIRD_PARTY.md](THIRD_PARTY.md). This project isn't made or endorsed by Discord or Mojang.
+[GPLv3](LICENSE). The licences of the crates inside the plugin are in [THIRD_PARTY.md](THIRD_PARTY.md). This project isn't made or endorsed by Discord or Mojang.

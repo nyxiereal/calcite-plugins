@@ -33,12 +33,17 @@ rm -rf build/package
 mkdir -p build/package/assets
 cp plugin.toml build/package/
 cp LICENSE build/package/assets/LICENSE.txt
+cat ../NOTICE > build/package/assets/NOTICE.txt
+printf "\nSource and build scripts for this version\nhttps://github.com/nyxiereal/calcite-plugins/tree/$(shell git rev-parse HEAD 2>/dev/null || echo $(ID)-v$(VERSION))\n" >> build/package/assets/NOTICE.txt
+cp $(CALCITE)/plugins/LICENSE build/package/assets/Calcite-LICENSE.txt
+$(if $(wildcard $(CURDIR)/calx.toml $(CURDIR)/src/calx.toml),cp $(ROOT)/.toolchain/calx/LICENSE build/package/assets/Calx-LICENSE.txt)
+$(if $(wildcard $(CURDIR)/Cargo.toml),cp $(ROOT)/LICENSE build/package/assets/nbt-LICENSE.txt)
 cp assets/description.md build/package/assets/
 set -e; for f in $(1); do mkdir -p "build/package/$$(dirname "$${f#*:}")"; cp "$${f%%:*}" "build/package/$${f#*:}"; done
 "$(SERVER)" --pack-plugin build/package
 mv build/package.calcite $(BUNDLE)
 endef
-PACKED := plugin.toml LICENSE assets/description.md
+PACKED := plugin.toml LICENSE ../NOTICE assets/description.md
 
 .DEFAULT_GOAL := pack
 .DELETE_ON_ERROR:

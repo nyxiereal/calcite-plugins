@@ -11,7 +11,7 @@ tags = ["storage", "worlds", "compression", "zstd", "disk"]
 homepage = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/aragonite"
 source = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/aragonite"
 issues = "https://github.com/nyxiereal/calcite-plugins/issues"
-license = "MIT"
+license = "GPL-3.0-only"
 notes = "The plugin moved to the calcite-plugins repository. Nothing in it changed."
 description_file = "assets/description.md"
 

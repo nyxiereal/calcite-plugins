@@ -77,4 +77,4 @@ Version 0.1.0 was also tried with the real Vivecraft 1.3.19 client on Minecraft 
 
 ## License
 
-[LGPL-3.0](LICENSE), like Vivecraft, whose message format and behavior this plugin follows. This project isn't made by the Vivecraft team.
+[GPLv3](LICENSE). This project isn't made by the Vivecraft team.

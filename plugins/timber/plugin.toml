@@ -11,7 +11,7 @@ tags = ["timber", "treecapitator", "trees", "leaf-decay", "survival"]
 homepage = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/timber"
 source = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/timber"
 issues = "https://github.com/nyxiereal/calcite-plugins/issues"
-license = "MIT"
+license = "GPL-3.0-only"
 notes = "New name: Timber is now Timberline. Its ID, settings and data stay the same."
 description_file = "assets/description.md"
 
