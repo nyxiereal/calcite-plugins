@@ -1026,6 +1026,102 @@ const tests = {
     }
   },
 
+  'DH requests during login wait for the player directory and still honor cancellation'() {
+    const sim = new Sim('bake_on_demand = 1\n'), p = sim.join('Joining')
+    sim.chunks = () => empty
+    p.joining = true
+    config(sim, p)
+    ask(sim, p, 1, 0, 0)
+    ask(sim, p, 2, 1, 0)
+    sim.say(p, DH, cat(head(5), be(2)))
+    sim.run(3)
+    assert.equal(only(read(sim, p), 'error').length, 0)
+    assert(!sim.files.has('demand'))
+    p.joining = false
+    sim.run(100)
+    assert.equal(one(read(sim, p), 'response').future, 1)
+    assert.equal(sim.reads, 16)
+  },
+
+  'On-demand baking rejects stale, missing and mismatched replies and keeps edited sections live'() {
+    const source = new Sim('baked_overworld = 1\nslices_per_tick = 96\n'), a = source.join('A')
+    source.chunks = () => land
+    config(source, a)
+    source.run(2)
+    ask(source, a, 1, -1, 1)
+    source.run(80)
+    const file = 'baked/0000001fffffff06', sectionData = source.files.get(file)
+    assert(sectionData)
+    for (const mode of ['hit', 'slow', 'missing', 'order', 'time', 'short', 'pos', 'edit', 'audit', 'gap',
+      'loaded', 'cancel', 'moved', 'shared']) {
+      const files = new Map([[file, sectionData]])
+      const sim = new Sim('bake_on_demand = 1\nbaked_overworld = 1\nslices_per_tick = 96\nupdates = 0\n', { files })
+      const p = sim.join('A'), peer = mode === 'shared' && sim.join('B')
+      sim.chunks = () => empty
+      config(sim, p)
+      if (peer) config(sim, peer)
+      sim.run(2)
+      ask(sim, p, 1, -1, 1)
+      if (peer) ask(sim, peer, 3, -1, 1)
+      sim.run(3)
+      const batch = files.get('demand')
+      assert.equal(batch.length, 26)
+      assert.equal(batch[8], 1)
+      assert.deepEqual(batch.subarray(18), section(-1, 1))
+      const stamp = batch.readBigInt64BE()
+      const reply = cat(batch.subarray(0, 8), batch.subarray(10, 18), sectionData)
+      for (const n of [8, 16]) reply.writeBigInt64BE(stamp / 1000n * 1000n, reply.length - n)
+      if (mode === 'order') reply[15]++
+      if (mode === 'time') reply[7]--
+      if (mode === 'pos') reply[17]++
+      if (mode === 'slow') sim.now += 4000
+      if (mode !== 'missing') files.set('replies/' + batch.subarray(9, 10).toString('hex'),
+        mode === 'short' ? reply.subarray(0, 8) : reply)
+      if (mode === 'cancel') sim.say(p, DH, cat(head(5), be(1)))
+      if (mode === 'moved') p.x = 10000
+      if (mode === 'edit') sim.event(15, tag(4, 'player', be64(p.id)), tag(11, 'pos', be(3), be(-1), be(64), be(65)))
+      if (mode === 'audit') sim.edit(1n, -64, 64, 127)
+      if (mode === 'gap') sim.changes.set(1n, { rows: [], missed: 1 })
+      if (mode === 'loaded') sim.loaded = (_, x, z) => x === -1 && z === 7
+      sim.run(90)
+      const got = read(sim, p), hit = ['hit', 'slow', 'shared'].includes(mode), stopped = ['cancel', 'moved'].includes(mode)
+      assert.equal(only(got, 'response').length, stopped ? 0 : 1, mode)
+      assert.equal(sim.reads, hit || stopped ? 0 : 16, mode)
+      if (hit) {
+        assert.deepEqual(cat(...only(got, 'split').map(s => s.bytes)), reply.subarray(16))
+        if (peer) assert.equal(one(read(sim, peer), 'response').future, 3)
+        sim.edit(1n, -1, 64, 65)
+        sim.run(2)
+        ask(sim, p, 2, -1, 1)
+        sim.run(80)
+        assert.equal(sim.reads, 16)
+        assert.equal(one(read(sim, p), 'response').future, 2)
+      }
+      assert.equal(sim.operations.filter(([op, path]) => op === 1 && path === 'demand').length, 1)
+      assert(!sim.operations.some(([op, path]) => op !== 3 && path.startsWith('baked/')))
+    }
+  },
+
+  'On-demand baking needs a continuous watch, an unloaded Overworld and an eligible DH request'() {
+    for (const mode of ['audit', 'persistence', 'reload', 'fault', 'busy', 'other', 'folder', 'sync', 'mask', 'generation', 'off']) {
+      const sim = new Sim(`bake_on_demand = ${+(mode !== 'off')}\nanti_xray = ${+(mode === 'mask')}\ngeneration = ${+(mode !== 'generation')}\n`,
+        { audit: mode !== 'audit', saved: mode === 'persistence' ? null : new Map() })
+      if (mode === 'folder') sim.levelName = 'world2'
+      if (mode === 'busy') sim.loaded = () => 1
+      sim.run(2)
+      if (mode === 'reload' || mode === 'fault') sim[mode]()
+      const p = sim.join('A', { world: mode === 'other' ? 2n : 1n })
+      sim.chunks = () => empty
+      config(sim, p)
+      sim.run(2)
+      ask(sim, p, 1, 0, 0, { level: sim.worlds.get(p.world), time: mode === 'sync' ? 1 : undefined })
+      sim.run(100)
+      assert(!sim.files.has('demand'), mode)
+      assert.equal(one(read(sim, p), 'response').future, 1, mode)
+      assert.equal(sim.reads, 16, mode)
+    }
+  },
+
   'Many DH clients on prepared files share the queue and the bandwidth, and nothing is sampled live'() {
     const settings = 'baked_overworld = 1\nrequests_per_second = 40\nradius = 256\ntotal_bandwidth = 400\n', files = new Map()
     const first = new Sim(settings, { files }), a = first.join('A')

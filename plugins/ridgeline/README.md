@@ -77,6 +77,7 @@ Calcite creates `plugins/ridgeline/config.toml` on first load. Restart after edi
 | `far_player_markers` | 0 | 0 or 1 | Also allow markers for them |
 | `map_data` | 1 | 0 or 1 | Let LSS fill map mods with this terrain |
 | `baked_overworld` | 0 | 0 or 1 | Serve Overworld terrain from prepared files when anti-xray is off |
+| `bake_on_demand` | 0 | 0 or 1 | Ask local workers for saved Overworld sections requested by DH clients |
 | `flight_prefetch` | 0 | 0 or 1 | Ask the local helper to prepare Overworld sections around moving players |
 
 A config from 0.3 keeps working. Keys it lacks use these defaults, except `compression`, which stays off until you add it.
@@ -116,13 +117,40 @@ Calcite stops a plugin call after 10 ms of processor time or 20 million instruct
 
 Calcite lets plugins hold 16 terrain tickets for 100 ticks by default, which limits how fast new terrain can generate. Raise `plugin-terrain-tickets` and lower `plugin-terrain-ready-ticks` in `calcite.properties` to go faster. This affects every plugin that reads terrain.
 
-- One DH section spans 16 chunks. Ridgeline samples one section at a time and queues up to 256. While requests wait, growth, fluids and commands get one update every two seconds, the oldest first. A client's sections are sent in order, and one with three on the way waits before more are sampled for it. A section that is being sampled times out after 600 ticks.
+- One DH section spans 16 chunks. The live sampler reads one section at a time and queues up to 256. While requests wait, growth, fluids and commands get one update every two seconds, the oldest first. A client's sections are sent in order, and one with three on the way waits before more are sampled for it. A section that is being sampled times out after 600 ticks.
 - The memory caches hold 128 DH sections and 1,024 Voxy columns, in 16 MiB each.
 - Ridgeline remembers the last change of up to 32,768 chunks. The record is saved when the server stops cleanly. After a crash, clients check their terrain again.
 - Up to 256 players can have a session. A client may send 128 messages per tick.
 - A chunk snapshot must fit below 4 MiB and within 65,535 NBT tags. A DH section can contain 4,096 material and biome pairs and 512 runs per column, and must fit in 8 MiB.
 - Missing light arrays use zero block light and carry skylight down from above. Without a saved skylight layer above the terrain, the initial value is zero in the Nether and End and 15 elsewhere. Ridgeline reads up to 128 active beacons per section. It combines stained glass and pane colors into one tint per beam.
 - Dimension IDs can contain up to 150 bytes. DH level keys encode dots as uppercase `D` and slashes as uppercase `S`.
+
+## Bake DH sections on request
+
+On Linux, Ridgeline can read saved terrain in parallel while Calcite keeps ticking. Use the default `level-name=world` and grant `files`, `persistence`, `action_audit` and `whole_world` as shown above. Install Python 3, inotify-tools, Clang, zlib and libzstd on the server. Build the helper from the same checkout as the plugin.
+
+Set these options in `plugins/ridgeline/config.toml` before starting Calcite. Full caves expose buried blocks. Keep `anti_xray = 1` on servers that need it. Those servers use the live sampler.
+
+```toml
+bake_on_demand = 1
+generation = 1
+anti_xray = 0
+baked_overworld = 0
+flight_prefetch = 0
+```
+
+From `plugins/ridgeline` in the source checkout, run the following as the server user. Set `SERVER` to the server directory. Run the Python command alongside Calcite under your service manager.
+
+```sh
+make build/bake
+python3 -B demand.py "$SERVER"
+```
+
+The helper uses half the available CPUs, rounded down, with one to eight workers. Pass `--workers 2` to cap it at two. It pauses below 12 GiB free. To allow more requests, raise `requests_per_second` and DH's `generationRequestRateLimit` together, up to 64. Client and server bandwidth limits still apply.
+
+The helper reads Anvil or Aragonite files and follows the plugin's `caves` setting. It replaces up to 256 temporary replies in `plugins/ridgeline/files/replies`. Each holds at most 1 MiB of terrain plus a 16-byte request header. Ridgeline checks the request, position and timestamps and keeps accepted terrain in memory. In this mode DH skips the permanent `baked` cache. Voxy keeps its existing settings.
+
+Loaded chunks, sections edited since startup, missing terrain, a region that changes during the read and late or missing replies use live sampling. After a gap in Calcite's change log or a plugin reload, live sampling continues until the next full server restart. Stop the helper before replacing the world. To turn the feature off, set `bake_on_demand = 0` and restart Calcite. You can delete `replies` with both processes stopped.
 
 ## Prepare and reuse local terrain
 

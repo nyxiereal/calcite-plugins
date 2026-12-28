@@ -30,6 +30,7 @@ const missingCapability = -7
 let scheduled = 0
 const host = {
   log() {},
+  server_level_name(ctx, p, n) { return memory(p, n).write('world') },
   server_players() { return 0 },
   async_file() { return -1 },
   async_result() { return -1 },
@@ -44,6 +45,7 @@ const host = {
   data_read() { return missingCapability },
   data_write() { return missingCapability },
   data_remove() { return missingCapability },
+  chunk_loaded() { return 0 },
   world_changes_watch() { return missingCapability },
   world_changes_read() { return missingCapability },
   player_entity() { return -1 },

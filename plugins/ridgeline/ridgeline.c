@@ -323,14 +323,15 @@ static void receive(uint64_t ctx, const uint8_t *p, unsigned n, int64_t tick) {
             reject(ctx, CURRENT, j.future, LIMITED);
             return;
         }
-        if (calcite_v1_player_connection(ctx, j.player, &inbox[slot].connection)) {
-            reject(ctx, CURRENT, j.future, FAR_AWAY);
-            return;
-        }
         j.receipt = ++receipt;
         inbox[slot].job = j;
         inbox[slot].sent = tick;
         inbox[slot].expires = tick + 600;
+        // The network can receive DH requests one tick before the player directory catches up.
+        if (calcite_v1_player_connection(ctx, j.player, &inbox[slot].connection)) {
+            inbox[slot].connection = 0;
+            return;
+        }
         if (post(ctx, &j)) {
             // A player on the way to another dimension is in no region.
             inbox[slot].job.player = 0;
@@ -352,6 +353,7 @@ typedef struct {
     Beams beams;
     unsigned base, mask;
     uint64_t version;
+    uint8_t demand;
     uint8_t old; // The terrain changed since. Only a transfer that already began may still use it.
 } Entry;
 static Entry cache[CACHE];
@@ -393,7 +395,7 @@ typedef struct {
     Job job;
     uint64_t world, task, order, version, file;
     unsigned offset, started, prefetched, checked;
-    int64_t deadline, file_deadline, retry, last_run;
+    int64_t deadline, file_deadline, retry, last_run, bake;
 } Pending;
 static Pending queue[JOBS];
 static uint64_t serial;
@@ -772,7 +774,7 @@ static void enqueue(uint64_t ctx, Job *j, uint64_t world, int64_t tick) {
     }
     Pending *q = &queue[free_slot];
     q->job = *j;
-    q->retry = q->file = q->checked = 0;
+    q->bake = q->retry = q->file = q->checked = 0;
     q->started = q->prefetched = q->offset = q->version = 0;
     q->world = world;
     q->order = ++serial;
@@ -975,8 +977,12 @@ static void save_file(uint64_t ctx, uint64_t pos) {
     }
 }
 
+#include "demand.h"
+
 // Whether the section may still come from a file.
 static int on_disk(const Pending *q, Config c) {
+    if (c.demand)
+        return q->checked < NO_FILE && can_bake(q, c);
     return q->checked < NO_FILE && q->job.type == REQUEST && !needs_live(q->job.pos) &&
            disk_enabled(c, (Text){q->job.level, q->job.len});
 }
@@ -996,7 +1002,7 @@ static void lookup(uint64_t ctx, Pending *q, unsigned i, int64_t tick) {
     --*left;
     q->checked++;
     uint64_t op;
-    if (file_op(ctx, q->job.pos, CALCITE_V1_FILE_OP_READ, i, &op, 0))
+    if (q->bake ? read_bake(ctx, i, &op) : file_op(ctx, q->job.pos, CALCITE_V1_FILE_OP_READ, i, &op, 0))
         return;
     q->file = op;
     q->file_deadline = tick + 20;
@@ -1007,8 +1013,11 @@ static void recover_tasks(uint64_t ctx, int64_t tick) {
     // A one-shot task can be consumed before its player binds or its callback runs.
     for (unsigned i = 0; i < JOBS; i++) {
         Job *waiting = &inbox[i].job;
-        if (waiting->player && tick - inbox[i].sent > 8) {
-            if (tick > inbox[i].expires) {
+        if (waiting->player && (!inbox[i].connection || tick - inbox[i].sent > 8)) {
+            if (!inbox[i].connection && calcite_v1_player_connection(ctx, waiting->player, &inbox[i].connection)) {
+                if (tick > inbox[i].expires)
+                    waiting->player = 0;
+            } else if (tick > inbox[i].expires) {
                 reject(ctx, inbox[i].connection, waiting->future, LIMITED);
                 waiting->player = 0;
             } else {
@@ -1051,11 +1060,18 @@ static void loaded(uint64_t ctx, unsigned i, unsigned n, int64_t tick) {
         return;
     q->file = 0;
     q->checked = NO_FILE;
-    if (needs_live(q->job.pos))
+    Config c = config(ctx);
+    if (q->bake ? !can_bake(q, c) : c.demand || needs_live(q->job.pos))
         return;
-    static uint8_t result[FILE_LIMIT + 19];
+    static uint8_t result[FILE_LIMIT + 16 + 19];
     Text payload = file_result(ctx, op, result, sizeof result);
-    if (!valid_section(payload.p, payload.n))
+    if (q->bake) {
+        if (payload.n < 16 || read_be(payload.p, 8) != (uint64_t)q->bake || read_be(payload.p + 8, 8) != q->order)
+            return;
+        payload.p += 16;
+        payload.n -= 16;
+    }
+    if (payload.n > FILE_LIMIT || !valid_section(payload.p, payload.n))
         return;
     const uint8_t *data = payload.p;
     unsigned len = payload.n;
@@ -1073,17 +1089,20 @@ static void loaded(uint64_t ctx, unsigned i, unsigned n, int64_t tick) {
     int old = 0;
     for (unsigned k = 0; !old && k < 16; k++)
         old = known_change(w, x + k / 4, z + k % 4, timestamp / 1000);
-    Config c = config(ctx);
-    if (old && !c.updates)
+    if (q->bake && (timestamp != (uint64_t)(q->bake / 1000 * 1000) || now < q->bake))
+        return;
+    if (old && (!c.updates || q->bake))
         return;
     if (old)
         mark_stale(q->world, q->job.pos, q->job.player, tick + c.update_seconds * 20, 0);
     q->offset = 0;
     Entry *e = store(q->world, q->job.pos, data, len, timestamp, 0, NULL);
     e->cached_at = now;
+    e->demand = q->bake != 0;
     e->old = old;
     q->version = e->version;
-    q->checked = 0; // Read it again if the cache drops it before it is sent.
+    if (!q->bake)
+        q->checked = 0; // Read it again if the cache drops it before it is sent.
 }
 
 static int still_waiting(uint64_t ctx, unsigned i, int64_t tick) {
@@ -1152,7 +1171,7 @@ static void step(uint64_t ctx, unsigned i, Job *j, int64_t tick) {
         goto failed;
     }
 
-    int disk = disk_enabled(c, (Text){j->level, j->len});
+    int disk = !c.demand && disk_enabled(c, (Text){j->level, j->len});
     if (active != i) {
         Entry *ready = NULL;
         for (unsigned k = 0; k < CACHE; k++) {
@@ -1166,6 +1185,9 @@ static void step(uint64_t ctx, unsigned i, Job *j, int64_t tick) {
             if (!e->old && now - e->cached_at < c.ttl * 1000)
                 ready = e;
         }
+        if (ready && ready->demand && (!q->offset || q->version != ready->version) &&
+            (ready->old || !can_bake(q, c) || !unloaded(ctx, q)))
+            ready = NULL;
         if (q->version != (ready ? ready->version : 0)) {
             q->version = ready ? ready->version : 0;
             q->offset = 0;
@@ -1186,9 +1208,16 @@ static void step(uint64_t ctx, unsigned i, Job *j, int64_t tick) {
         int look = on_disk(q, c) || (retry && disk && j->type == REQUEST && !needs_live(j->pos));
         if (q->file || look) {
             int full = !q->file && read_ahead(q);
-            if (!q->file && !full)
-                lookup(ctx, q, i, tick);
-            if (schedule(ctx, i, full ? 3 : 1))
+            if (!q->file && !full) {
+                if (c.demand && !q->bake) {
+                    if (!q->retry)
+                        q->retry = tick + JOBS / BAKE_BATCH + 4;
+                    else if (tick >= q->retry)
+                        q->checked = NO_FILE;
+                } else if (!q->bake || tick >= q->retry)
+                    lookup(ctx, q, i, tick);
+            }
+            if (schedule(ctx, i, full && !c.demand ? 3 : 1))
                 goto failed;
             return;
         }
@@ -1347,6 +1376,10 @@ static void touch(uint64_t ctx, World *w, int x, int z, int64_t tick, int urgent
     uint64_t pos = section_of(x, z);
     if (!in_world(pos))
         return;
+    if (w->id == demand_world) {
+        unsigned bit = section_bit(pos);
+        changed_sections[bit / 32] |= 1u << (bit % 32);
+    }
     stamp(w, x, z, now_second(ctx));
     column_changed(w, x, z, tick + (urgent ? 20 : c.update_seconds * 20));
     if (active != JOBS && queue[active].world == w->id && queue[active].job.pos == pos) {
@@ -1380,12 +1413,15 @@ static void touch(uint64_t ctx, World *w, int x, int z, int64_t tick, int urgent
 // Reads every block change since the last tick, whatever made it.
 static void read_changes(uint64_t ctx, int64_t tick, Config c) {
     static uint8_t page[(1u << 20) + 64];
+    caught_up = 0;
     for (unsigned i = 0; i < 32; i++) {
         World *w = &worlds[i];
         if (!w->id || !w->watched)
             continue;
         int n = calcite_v1_world_changes_read(ctx, w->id, w->next, 4096, page, sizeof page);
         if (n == CALCITE_V1_STATUS_NOT_FOUND || n == CALCITE_V1_STATUS_STALE_HANDLE) {
+            if (w->id == demand_world)
+                demand_world = 0;
             w->id = 0;
             continue;
         }
@@ -1396,6 +1432,11 @@ static void read_changes(uint64_t ctx, int64_t tick, Config c) {
         memcpy(head_, page, 32);
         memcpy(&total, page + 32, 4);
         if (head_[2]) {
+            if (w->id == demand_world) {
+                demand_world = 0;
+                calcite_v1_log(ctx, CALCITE_V1_LOG_LEVEL_WARN,
+                               TEXT("Missed block changes. Sampling live until the server restarts"));
+            }
             // Nobody knows what changed in the gap.
             w->floor = now_second(ctx);
             for (unsigned k = 0; k < CACHE; k++)
@@ -1427,6 +1468,8 @@ static void read_changes(uint64_t ctx, int64_t tick, Config c) {
             last[known++ % 8].z = z;
             touch(ctx, w, x, z, tick, 0, c);
         }
+        if (w->id == demand_world && !head_[3] && w->next == head_[0] && total >= 0 && total <= (n - 40) / 56)
+            caught_up = 1;
     }
 }
 
@@ -1538,8 +1581,15 @@ static void tick_all(uint64_t ctx, int64_t tick) {
     static CalciteV1PlayerInfo online[SESSIONS];
     Config c = config(ctx);
     int size = calcite_v1_server_players(ctx, (uint8_t *)online, sizeof online);
+    int first_tick = !booted;
     if (!booted) {
         boot(ctx);
+        if (c.demand) {
+            start_demand(ctx);
+            if (!demand_world)
+                calcite_v1_log(ctx, CALCITE_V1_LOG_LEVEL_WARN,
+                               TEXT("On-demand baking needs a fresh start, level-name=world, persistence and action_audit"));
+        }
         resume(ctx, online, size > 0 && size <= (int)sizeof online ? size / sizeof *online : 0, tick);
     }
     if (fuel_limit < FUEL && tick >= raise_at) {
@@ -1547,7 +1597,8 @@ static void tick_all(uint64_t ctx, int64_t tick) {
         raise_at = tick + 6000;
         keep_work(ctx, NULL);
     }
-    if (audited)
+    // The host starts a new watch on the next tick. An earlier read can return NOT_FOUND.
+    if (audited && !first_tick)
         read_changes(ctx, tick, c);
     for (unsigned i = 0; size > 0 && size <= (int)sizeof online && i < size / sizeof *online; i++) {
         Session *s = session(online[i].player, 0, tick);
@@ -1556,6 +1607,8 @@ static void tick_all(uint64_t ctx, int64_t tick) {
         s->seen = tick;
         s->x = online[i].x;
         s->z = online[i].z;
+        if (s->dh == DH_READY && !s->conn)
+            calcite_v1_player_connection(ctx, s->player, &s->conn);
         if (s->unsaved)
             keep_session(ctx, s);
         if (s->world != online[i].world) {
@@ -1700,6 +1753,7 @@ int32_t ridgeline_call(uint64_t ctx, uint32_t kind, uint64_t target, uint32_t n)
         tick_all(ctx, tick);
         recover_tasks(ctx, tick);
         follow(ctx, tick);
+        demand(ctx, tick);
         return 0;
     }
     if (kind == CALCITE_V1_CALL_KIND_TASK && target == REFRESH) {

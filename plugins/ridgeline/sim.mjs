@@ -91,6 +91,7 @@ export class Sim {
     const player = id => this.players.get(id)
     return {
       log: (ctx, level, p, n) => { (this.log ??= []).push(this.text(p, n)) },
+      server_level_name: (ctx, p, n) => this.memory(p, n).write(this.levelName ?? 'world'),
       server_tick: (ctx, out) => u64(out, this.ticks),
       server_now_millis: (ctx, out) => u64(out, this.now),
       config_write_default: () => 0,
@@ -104,7 +105,7 @@ export class Sim {
       },
       custom_payload_channel: (ctx, p, cap) => this.memory(p, cap).write(this.channel),
       connection_player: (ctx, conn, out) => (assert.equal(conn, CURRENT), u64(out, this.sender)),
-      player_connection: (ctx, id, out) => player(id) ? u64(out, 100n + id) : NOT_FOUND,
+      player_connection: (ctx, id, out) => player(id) && !player(id).joining ? u64(out, 100n + id) : NOT_FOUND,
       custom_payload_send: (ctx, conn, p, n, data, size) => {
         if (this.unloading) return -1
         const to = player(conn === CURRENT ? this.sender : conn - 100n), name = this.text(p, n)
@@ -170,7 +171,7 @@ export class Sim {
       },
       data_read: (ctx, owner, key, life, p, n, out, cap) => {
         const v = life ? this.session.get(`${owner}:${key}:${this.text(p, n)}`) : this.saved?.get(this.text(p, n))
-        return !this.saved ? MISSING_CAPABILITY : v ? v.copy(this.memory(out, cap)) : NOT_FOUND
+        return !this.saved ? MISSING_CAPABILITY : v ? v.copy(this.memory(out, cap)) : 0
       },
       data_write: (ctx, owner, key, life, p, n, data, size) => {
         if (!this.saved) return MISSING_CAPABILITY
@@ -189,6 +190,7 @@ export class Sim {
         this.tickets.push([world, x >> 4, z >> 4])
         return 0
       },
+      chunk_loaded: (ctx, world, x, z) => this.loaded?.(world, x, z) ?? 0,
       chunk_at: (ctx, world, x, z, out) => { if (this.elsewhere?.(x, z)) return OUT_OF_REGION; this.reading = [world, x, z]; return u64(out, 8) },
       chunk_nbt_read: (ctx, handle, out) => {
         this.data = this.chunks(...this.reading)

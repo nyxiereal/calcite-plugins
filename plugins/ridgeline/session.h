@@ -1,6 +1,6 @@
 // Settings, and what each player's client has agreed to.
 typedef struct {
-    unsigned default_bandwidth, caves, radius, rate, ttl, generation, updates, slices, mask, baked, flight;
+    unsigned default_bandwidth, caves, radius, rate, ttl, generation, updates, slices, mask, baked, flight, demand;
     unsigned dh, voxy, columns, update_seconds, compress, bandwidth, total_bandwidth;
     unsigned bounds, far, far_distance, markers, maps;
     int center_x, center_z;
@@ -9,7 +9,7 @@ typedef struct {
 
 static const char defaults[] =
     "radius = 64\nrequests_per_second = 2\ncache_seconds = 120\ngeneration = 1\nupdates = 1\n"
-    "slices_per_tick = 24\nanti_xray = 0\nbaked_overworld = 0\nflight_prefetch = 0\n"
+    "slices_per_tick = 24\nanti_xray = 0\nbaked_overworld = 0\nflight_prefetch = 0\nbake_on_demand = 0\n"
     "caves = 1\ndistant_horizons = 1\nvoxy = 1\ncolumns_per_tick = 4\nupdate_seconds = 10\ncompression = 1\n"
     "bandwidth = 0\ndefault_bandwidth = 0\ntotal_bandwidth = 0\ngeneration_radius = 0\ngeneration_center_x = 0\n"
     "generation_center_z = 0\nlevel_prefix = \"\"\nserver_key = \"\"\nfar_players = 0\n"
@@ -89,6 +89,7 @@ static Config config(uint64_t ctx) {
                  .mask = OPT("anti_xray", 0, 0, 1),
                  .baked = OPT("baked_overworld", 0, 0, 1),
                  .flight = OPT("flight_prefetch", 0, 0, 1),
+                 .demand = OPT("bake_on_demand", 0, 0, 1),
                  .dh = OPT("distant_horizons", 1, 0, 1),
                  .voxy = OPT("voxy", 1, 0, 1),
                  .columns = OPT("columns_per_tick", 4, 1, 16),
