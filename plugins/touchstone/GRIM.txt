@@ -1,0 +1,26 @@
+Touchstone adapts the Reach, RotationPlace, RotationBreak, NoSlow and
+KnockbackHandler checks by the GrimAC contributors.
+https://github.com/GrimAnticheat/Grim/tree/b4d7a31d276de6ec4be9ed0999de556f8352aab6
+
+On 28 December 2026 nyxiereal adapted these checks to Calx, Calcite's
+events and Minecraft protocol 779. Touchstone uses its own motion limits,
+packet tracking, hitbox history and enforcement. The combined plugin is
+distributed under GPL version 3. See LICENSE.txt in the bundle.
+
+Original notice from GrimAC's Reach.java
+
+This file was designed and is an original check for GrimAC
+Copyright (C) 2021 DefineOutside
+
+This program is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with this program.  If not, see <http://www.gnu.org/licenses/>.

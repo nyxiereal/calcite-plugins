@@ -1,0 +1,161 @@
+// Adapted from GrimAC on 2026-12-28. See GRIM.txt for credits and licence terms.
+// Protocol 779. Observe what the server actually told this player, including the result
+// of shield, resistance and cooldown calculations that run after entity_damage.
+module packets
+
+import calcite.{AbiError, STATUS_STALE_HANDLE, CALL_KIND_PACKET, CAP_RAW_PACKETS, Connection, DIRECTION_CLIENTBOUND, DIRECTION_SERVERBOUND, FEATURE_RAW_PACKETS, GlobalCtx, LOG_LEVEL_WARN, MESSAGE_TARGET_PLAYER, NetCtx, PRIORITY_OBSERVE, PROTOCOL_STATE_PLAY}
+import calcite.kit.{Part, PartTargets}
+import std.bytes.{put_u64_le, i32_be, put_i32_be, put_f64_le, u32_be}
+
+const LOGIN: u32 = 51
+const DATA: u32 = 102
+const MOTION: u32 = 104
+const POSITION: u32 = 74
+const RESPAWN: u32 = 85
+const PING: u32 = 63
+const PONG: u32 = 45
+const ACTION: u32 = 41
+const END: u32 = 13
+pub const CHANNEL: u32 = 0x5453434b
+pub const HAND: u8 = 1
+pub const IMPULSE: u8 = 2
+pub const VERIFY: u8 = 3
+pub const CLEAR: u8 = 4
+
+pub struct Packets {}
+
+impl Part for Packets {
+    fn part_target(ctx: GlobalCtx, targets: mut LinkedMap<String, u64>) ! AbiError {
+        if not (try ctx.has_feature(FEATURE_RAW_PACKETS)) or not (try ctx.has_capability(CAP_RAW_PACKETS)) {
+            try ctx.log(LOG_LEVEL_WARN, "Touchstone needs raw_packets for noslow and knockback.")
+            return
+        }
+        for id in [LOGIN, DATA, MOTION, POSITION, RESPAWN, PONG, ACTION, END] {
+            let dir = if id == PONG or id == ACTION or id == END { DIRECTION_SERVERBOUND } else { DIRECTION_CLIENTBOUND }
+            let sub = try ctx.packet_intercept(PROTOCOL_STATE_PLAY, dir, id, PRIORITY_OBSERVE)
+            targets.insert("wire{id}", sub.raw)
+        }
+    }
+
+    fn part_route(token: u64, kind: u32, target: u64, data: List<u8>, part_targets: mut PartTargets) -> i32? {
+        if kind != CALL_KIND_PACKET { return none }
+        for id in [END, DATA, MOTION, ACTION, PONG, POSITION, RESPAWN, LOGIN] {
+            if part_targets.matches("wire{id}", target) {
+                if let err(e) = observe(NetCtx { token: token }, id, data) { return some(e.code) }
+                return some(0)
+            }
+        }
+        return none
+    }
+}
+
+fn varint(data: List<u8>, at: mut usize) -> i32? {
+    var value = 0
+    for i in 0..5 {
+        if at >= data.len() { return none }
+        let b = data[at]
+        at += 1
+        value |= i32(b & 127) << u32.wrap(7 * i)
+        if b < 128 { return some(value) }
+    }
+    return none
+}
+
+// Only the first nine metadata fields matter. Stop at any unfamiliar serializer.
+fn hand(data: List<u8>, start: usize) -> u8? {
+    var at = start
+    while at + 2 < data.len() {
+        let field = data[at]
+        let kind = data[at + 1]
+        at += 2
+        if field == 8 and kind == 0 { return some(data[at] & 3) }
+        if field >= 8 { return none }
+        if kind == 0 or kind == 8 or (kind == 6 and data[at] == 0) { at += 1 }
+        else if kind == 1 or kind == 20 {
+            if varint(data, mut at) == none { return none }
+        } else { return none }
+    }
+    return none
+}
+
+// LpVec3 stores three 15-bit fractions after the scale. Large launches are outside
+// the range of ordinary combat knockback.
+fn velocity(data: List<u8>, at: usize) -> (f64, f64, f64)? {
+    if at + 6 != data.len() or data[at] & 7 != 1 { return none }
+    let bits = u64(data[at]) | (u64(data[at + 1]) << 8) | (u64(u32_be(data, at + 2)) << 16)
+    let x = f64(u32.wrap((bits >> 3) & 32767)) / 16383.0 - 1.0
+    let y = f64(u32.wrap((bits >> 18) & 32767)) / 16383.0 - 1.0
+    let z = f64(u32.wrap(bits >> 33)) / 16383.0 - 1.0
+    if y < 0.18 and x * x + z * z < 0.0625 { return none }
+    return some((x, y, z))
+}
+
+fn notify(ctx: NetCtx, con: Connection, bytes: List<u8>) ! AbiError {
+    let ok(player) = ctx.connection_player(con) else return
+    var msg = List<u8>()
+    put_u64_le(mut msg, player.raw)
+    msg.extend(bytes)
+    // Position packets can precede the player joining their region.
+    if let err(e) = ctx.message_send(MESSAGE_TARGET_PLAYER, player.raw, CHANNEL, msg, 0) {
+        if e.code != STATUS_STALE_HANDLE { fail e }
+    }
+}
+
+// Connection state is the login entity ID, ping sequence, and remaining client ticks.
+// A new velocity supersedes the last. Silence or a missing reply never counts as refusal.
+fn observe(ctx: NetCtx, id: u32, data: List<u8>) ! AbiError {
+    let con = Connection { raw: 0x0900000000000000 }
+    if id == LOGIN {
+        if data.len() < 4 { return }
+        var state = data[..4].copy()
+        put_i32_be(mut state, 0x54530000)
+        state.push(0)
+        try ctx.connection_state_write(con, state)
+        return
+    }
+    if id == ACTION {
+        if not data.is_empty() and data[0] == 5 { try notify(ctx, con, [HAND, 0]) }
+        return
+    }
+    var state = try ctx.connection_state_read(con)
+    if state.len() != 9 { return }
+    if id == END {
+        if state[8] == 0 or state[8] == 255 { return }
+        state[8] -= 1
+        if state[8] == 0 { try notify(ctx, con, [VERIFY]) }
+    } else if id == PONG {
+        if state[8] != 255 or data.len() != 4 or i32_be(data, 0) != i32_be(state, 4) { return }
+        state[8] = 3
+    } else if id == POSITION or id == RESPAWN {
+        state[8] = 0
+        try notify(ctx, con, [CLEAR])
+    } else {
+        var at: usize = 0
+        if varint(data, mut at) != some(i32_be(state, 0)) { return }
+        if id == DATA {
+            if let bits = hand(data, at) { try notify(ctx, con, [HAND, bits]) }
+            return
+        }
+        state[8] = 0
+        if let (x, y, z) = velocity(data, at) {
+            var bytes: List<u8> = [IMPULSE]
+            for v in [x, y, z] { put_f64_le(mut bytes, v) }
+            try notify(ctx, con, bytes)
+            let seq = 0x54530000 | ((i32_be(state, 4) + 1) & 65535)
+            state = state[..4].copy()
+            put_i32_be(mut state, seq)
+            state.push(255)
+            try ctx.packet_send(con, PROTOCOL_STATE_PLAY, PING, state[4..8].copy())
+        } else { try notify(ctx, con, [IMPULSE]) }
+    }
+    try ctx.connection_state_write(con, state)
+}
+
+@test
+fn motion_and_metadata() {
+    assert(hand([0, 0, 8, 6, 20, 1, 8, 0, 3, 255], 0) == some(3u8))
+    assert(hand([8, 0], 0) == none)
+    assert(velocity([0], 0) == none)
+    var at: usize = 0
+    assert(varint([128, 128], mut at) == none)
+}

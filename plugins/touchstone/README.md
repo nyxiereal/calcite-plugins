@@ -16,7 +16,9 @@ Calcite already refuses what vanilla refuses: moves of more than ten blocks, wal
 | `fly` | Rising, hovering, stepping up a whole block, walking on air or water | Move refused |
 | `ground` | Falling while claiming to stand, which avoids fall damage | Move refused |
 | `timer` | A client whose clock runs more than 300 ms ahead | Move refused |
-| `reach` | Hits from too far away | Hit refused |
+| `reach` | Hits beyond the weapon's reach along the line of sight | Hit refused |
+| `noslow` | Moving at full speed while eating, drawing a bow or blocking | Move refused |
+| `knockback` | Repeatedly ignoring a push the client acknowledged | Push reapplied |
 | `aim` | Hits on something the player isn't looking at | Hit refused |
 | `build` | Placing blocks without looking at them | Block refused |
 | `dig` | Breaking blocks without looking at them | Break refused |
@@ -26,6 +28,10 @@ Calcite already refuses what vanilla refuses: moves of more than ten blocks, wal
 Potions, enchantments, attributes, ice, water, slime, ladders, knockback, explosions, tridents, spears and fishing rods are allowed for. When something can't be read, the move is allowed.
 
 It doesn't catch everything. A cheat that stays inside vanilla's limits, such as aim assistance or a few percent of extra speed in the air after a hit, gets through. Other vehicle movement and elytra flight go unchecked. For x-ray, also turn on Calcite's own anti-xray, which hides the ore from the client.
+
+The combat and block checks try the previous and current look angles. When a turn arrives just after an action, Touchstone checks it against the original target and eye position. Reach accounts for the selected weapon, including spears.
+
+The `noslow` and `knockback` checks need `raw_packets` and a fresh login after installation. Touchstone reads the active hand from the server and checks how much the item slows the player. Knockback checks use the velocity sent to that player. Touchstone waits for a ping reply and three client ticks before judging the movement. It skips uncertain cases, including missing replies, obstacles and water.
 
 The boat check follows a boat or raft for 32 ticks after a wind charge launches it over land or water. One charge can lift a stationary boat about 18 blocks. Touchstone checks every four ticks and stops its motion if it has risen more than 21 blocks. If the boat rises more than half a block in the next four ticks, Touchstone returns it and its riders to the last position it saw within the limit. Another blast can add a real boost, so it ends the check. With `refuse = false`, Touchstone only logs the coordinates and rise.
 
@@ -99,9 +105,9 @@ Give `touchstone.bypass` to players in VR. Their hands move apart from their vie
 
 Touchstone fires the event `touchstone:violation` with `player`, `check` and `detail` before it acts. Cancel it to excuse the player, for example after your plugin launches them.
 
-## Speed
+## Licence
 
-A move takes the server 21.1 µs with Touchstone and 20.2 µs without it. That is the WebAssembly build on a 32-thread desktop, measured on 26 December 2026 with `make bench`. The time includes the simulated client's own work.
+Touchstone uses [GPLv3](LICENSE). See [GRIM.txt](GRIM.txt) for the checks adapted from GrimAC and the original Reach notice.
 
 ## Build
 

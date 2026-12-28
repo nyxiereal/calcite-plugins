@@ -16,6 +16,8 @@ pub struct Limits {
     pub lift: f64 = 0.0
     pub step: f64 = 0.6
     pub reach: f64 = 3.0
+    pub margin: f64 = 0.0
+    pub block_reach: f64 = 4.5
     /// Gliding, or able to fly: neither walks by the rules of `motion`.
     pub flies: bool = false
     /// Faster in water than on land's terms: Depth Strider or Dolphin's Grace.
@@ -41,7 +43,7 @@ fn get(m: LinkedMap<String, Tag>, key: str) -> LinkedMap<String, Tag> {
     }
 }
 
-fn number(m: LinkedMap<String, Tag>, key: str) -> f64? {
+pub fn number(m: LinkedMap<String, Tag>, key: str) -> f64? {
     let tag = m.find(key) else return none
     return match tag {
         Tag.Byte(v) => some(f64(v)),
@@ -118,6 +120,7 @@ pub fn limits_of(data: LinkedMap<String, Tag>) -> Limits {
     out.jump = attribute(attributes, "minecraft:jump_strength", 0.42)
     out.gravity = attribute(attributes, "minecraft:gravity", 0.08)
     out.step = attribute(attributes, "minecraft:step_height", 0.6)
+    out.block_reach = attribute(attributes, "minecraft:block_interaction_range", 4.5)
     out.reach = attribute(attributes, "minecraft:entity_interaction_range", 3.0)
     for (name, plain) in [("minecraft:scale", 1.0), ("minecraft:friction_modifier", 1.0), ("minecraft:air_drag_modifier", 1.0), ("minecraft:bounciness", 0.0)] {
         if attribute(attributes, name, plain) != plain { out.odd = true }
@@ -146,12 +149,21 @@ pub fn limits_of(data: LinkedMap<String, Tag>) -> Limits {
     for stack in rows(data, "Inventory") {
         if number(stack, "Slot") == some(selected) {
             hands.push(stack.copy())
+            let parts = get(stack, "components")
+            if parts.contains("minecraft:attack_range") {
+                let range = get(parts, "minecraft:attack_range")
+                out.reach = number(range, "max_reach") ?? 3.0
+                out.margin = number(range, "hitbox_margin") ?? 0.3
+            } else if text(stack, "id").ends_with("_spear") and not parts.contains("!minecraft:attack_range") {
+                out.reach = 4.5
+                out.margin = 0.125
+            }
+            if parts.contains("minecraft:attribute_modifiers") { out.odd = true }
             if out.impulse_ticks > 0 { out.lunge = lunge_of(stack) }
             break
         }
     }
     for held in hands {
-        if custom(held) or text(held, "id").ends_with("_spear") { out.reach = 64.0 }
         let riptide = enchanted(held, "minecraft:riptide")
         if riptide > 0.0 { out.riptide = out.riptide.max(1.0 + riptide) }
     }
@@ -237,4 +249,12 @@ fn blocks_have_their_kinds() {
     assert(block_of("minecraft:oak_fence[waterlogged=false]") == Block.Tall)
     assert(block_of("minecraft:stone") == Block.Solid)
     assert(prized("minecraft:deepslate_diamond_ore") and not prized("minecraft:diamond_block"))
+}
+
+@test
+fn the_selected_weapon_sets_the_attack_range() {
+    let spear = sample("\{SelectedItemSlot:0,Inventory:[\{Slot:0b,id:\"minecraft:iron_spear\"\}]\}")
+    assert(spear.reach == 4.5 and spear.margin == 0.125)
+    let changed = sample("\{SelectedItemSlot:1,Inventory:[\{Slot:0b,id:\"minecraft:iron_spear\"\},\{Slot:1b,id:\"minecraft:stick\",components:\{\"minecraft:attack_range\":\{max_reach:5.0f\}\}\}]\}")
+    assert(changed.reach == 5.0 and changed.margin == 0.3)
 }

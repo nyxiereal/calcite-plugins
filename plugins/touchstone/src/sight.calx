@@ -1,14 +1,18 @@
+// Adapted from GrimAC on 2026-12-28. See GRIM.txt for credits and licence terms.
 // Where a player's eyes are and what they look at.
 module sight
 
 import std.math
+import calcite.attrs.{nbt}
 
+@nbt
 pub struct Vec {
     pub x: f64 = 0.0
     pub y: f64 = 0.0
     pub z: f64 = 0.0
 }
 
+@nbt
 pub struct Hull {
     pub min: Vec
     pub max: Vec
@@ -48,31 +52,46 @@ pub fn reach_to(feet: Vec, box: Hull) -> f64 {
     return (dx * dx + dy * dy + dz * dz).sqrt()
 }
 
-/// Whether a player at `feet` turned to `yaw` and `pitch` looks at `box`, however far it is. Their
-/// eyes are tried at each height, standing, sneaking and swimming, as which it was isn't known.
-pub fn looks_at(feet: Vec, yaw: f64, pitch: f64, box: Hull) -> bool {
-    let (y, p) = (yaw * math.PI / 180.0, pitch * math.PI / 180.0)
-    let look = Vec { x: -math.sin(y) * math.cos(p), y: -math.sin(p), z: math.cos(y) * math.cos(p) }
-    for eye in [1.62, 1.27, 0.4] {
-        if meets(Vec { x: feet.x, y: feet.y + eye, z: feet.z }, look, box) { return true }
-    }
-    return false
+/// Unit vectors for the rotations that could have accompanied an action.
+pub struct View {
+    pub feet: Vec
+    pub rays: List<Vec> = []
 }
 
+impl View {
+    pub fn turn(mut self, yaw: f64, pitch: f64) {
+        let (y, p) = (yaw * math.PI / 180.0, pitch * math.PI / 180.0)
+        self.rays.push(Vec { x: -math.sin(y) * math.cos(p), y: -math.sin(p), z: math.cos(y) * math.cos(p) })
+    }
+
+    /// Distance along the sight line. The server may not yet know about a pose change.
+    pub fn distance(self, box: Hull) -> f64 {
+        var best = MISS
+        for ray in self.rays {
+            for eye in [1.62, 1.27, 0.4] {
+                best = best.min(intercept(Vec { x: self.feet.x, y: self.feet.y + eye, z: self.feet.z }, ray, box))
+            }
+        }
+        return best
+    }
+}
+
+pub const MISS: f64 = 1.0e9
+
 // Whether the ray from `a` along `d` meets `box`, by the slabs it's between on each axis.
-fn meets(a: Vec, d: Vec, box: Hull) -> bool {
+fn intercept(a: Vec, d: Vec, box: Hull) -> f64 {
     var near = 0.0
     var far = 1.0e9
     for (from, step, lo, hi) in [(a.x, d.x, box.min.x, box.max.x), (a.y, d.y, box.min.y, box.max.y), (a.z, d.z, box.min.z, box.max.z)] {
         if step.abs() < 1.0e-9 {
-            if from < lo or from > hi { return false }
+            if from < lo or from > hi { return MISS }
             continue
         }
         let (p, q) = ((lo - from) / step, (hi - from) / step)
         near = near.max(p.min(q))
         far = far.min(p.max(q))
     }
-    return near <= far
+    return if near <= far { near } else { MISS }
 }
 
 /// The width and height of an entity type, or none for one whose size varies or isn't listed.
@@ -103,6 +122,25 @@ pub fn size_of(kind: String) -> (f64, f64)? {
 fn reach_is_to_the_nearest_side() {
     let far = reach_to(Vec {}, Hull.standing(Vec { x: 0.0, y: 0.0, z: 4.3 }, 0.6, 1.8))
     assert((far - 4.0).abs() < 1.0e-9, "{far}")
+}
+
+fn looks_at(feet: Vec, yaw: f64, pitch: f64, box: Hull) -> bool {
+    var view = View { feet: feet }
+    view.turn(yaw, pitch)
+    return view.distance(box) < MISS
+}
+
+@test
+fn a_glancing_hit_is_further_than_the_nearest_face() {
+    var view = View { feet: Vec {} }
+    view.turn(-45.0, 0.0)
+    let target = Hull.standing(Vec { x: 2.55, z: 2.25 }, 0.8, 1.8)
+    assert(reach_to(view.feet, target) < 3.0)
+    assert(view.distance(target) > 3.03 and view.distance(target) < 3.05)
+    assert(view.distance(Hull.standing(Vec {}, 0.6, 1.8)) == 0.0)
+    assert(view.distance(Hull.cell(0, 1, 4)) == MISS)
+    view.turn(0.0, 0.0)
+    assert(view.distance(Hull.cell(0, 1, 4)) == 4.0)
 }
 
 @test

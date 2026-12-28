@@ -1,3 +1,4 @@
+// Adapted from GrimAC on 2026-12-28. See GRIM.txt for credits and licence terms.
 // Touchstone: an anti-cheat for survival servers.
 //
 // The server already refuses what vanilla refuses: moves of ten blocks, walking through walls,
@@ -10,17 +11,22 @@
 // record of them and, as they jump, the blocks under them. Everything that could excuse a move,
 // such as their effects, the water they're in or the hit they just took, is looked up only once a
 // move is over the plain limits. A lookup that fails excuses the move.
-import calcite.{AbiError, BlockBox, BlockPos, Entity, EntitySnapshot, GAME_MODE_SURVIVAL, GlobalCtx, LOG_LEVEL_WARN, Location, Player, RegionCtx, RegistryEntry, Uuid, Vec3, World}
-import calcite.attrs.{Access, Owner, Priority, command, config, event, every, message, on, permission, plugin, save, session, task}
-import calcite.kit.{Argument, Delivery, Event, Greedy, Nbt, Source, Stored, TaskOn, Text, To, compound, decode_record, encode_record, field, from_bytes, now_millis, str_required, tell, to_bytes}
-import gear.{Block, Limits, block_of, limits_of, lunge_of, prized, rock, wet}
+import calcite.{AbiError, CALL_KIND_MESSAGE, BlockBox, BlockPos, Entity, EntitySnapshot, GAME_MODE_SURVIVAL, GlobalCtx, LOG_LEVEL_WARN, Location, Player, RegionCtx, RegistryEntry, Uuid, Vec3, World}
+import calcite.attrs.{Access, nbt, Owner, Priority, command, config, event, every, message, on, permission, plugin, save, session, task}
+import calcite.kit.{Argument, Part, Delivery, Event, Greedy, Nbt, Source, Stored, TaskOn, Text, To, compound, decode_record, encode_record, field, from_bytes, now_millis, str_required, tell, to_bytes}
+import gear.{Block, number, Limits, block_of, limits_of, lunge_of, prized, rock, wet}
 import motion.{AIR_DRAG, Body, PLAIN, REST, SLACK, ahead_after, side_limit, slip_of, up_limit}
 import shadow.{Cell, Gate, Lighting, Portal, Realm, Relight, Respawn, Sentence, Visit, imprison, rejoin, watch}
-import sight.{Hull, Vec, looks_at, reach_to, size_of}
-import std.bytes.{u32_le}
+import sight.{Hull, Vec, View, MISS, reach_to, size_of}
+import std.bytes.{f64_le, u32_le, u64_le}
+import std.nbt.{Tag}
+import calcite.items.{edit_item}
+import packets.{CHANNEL, HAND, CLEAR, IMPULSE, VERIFY, Packets}
 
 @plugin(id: "touchstone", name: "Touchstone", version: "0.1.1")
 pub struct Touchstone {
+    packets: Packets
+    feedback: Feedback
     config: Config
     admin: Admin
     alerts: Alerts
@@ -28,6 +34,8 @@ pub struct Touchstone {
     motion: Motion
     push: Push
     worn: Worn
+    next_look: NextLook
+    turn: Turn
     fight: Fight
     score: Score
     quiet: Quiet
@@ -63,7 +71,7 @@ pub struct Touchstone {
 
 @config
 pub struct Config {
-    /// Checks to leave out, any of: speed, fly, ground, timer, reach, aim, build, dig, ore, boat.
+    /// Checks to leave out, any of: speed, fly, ground, timer, reach, aim, build, dig, ore, boat, noslow, knockback.
     /// Leave out timer while you use /tick rate, which changes how often clients move.
     pub off: List<String> = []
     /// Refuse violations. Set this to false to alert staff without taking action.
@@ -142,8 +150,19 @@ pub struct Motion {
     pub spear_boost: f64 = 0.0
     pub lunge_until: i64 = 0
     pub lunge_left: f64 = 0.0
-    /// While somebody fights them, where they've been, for judging a hit by what a slow
-    /// connection still showed.
+    pub use_slot: i32 = -1
+    pub use_start: i64 = 0
+    pub slow_over: f64 = 0.0
+    pub force: Vec = Vec {}
+    pub origin: Vec = Vec {}
+    pub force_world: u64 = 0
+    pub force_until: i64 = 0
+    pub best_side: f64 = 0.0
+    pub best_up: f64 = 0.0
+    pub misses: i32 = 0
+    pub missed_at: i64 = 0
+    /// Keep a short history while another player is attacking.
+    pub last_seen: i64 = -100
     pub watched: i64 = 0
     pub trail: List<f64> = []
 }
@@ -161,6 +180,26 @@ pub struct Worn {
     pub tick: i64 = -1000000
     pub exempt: bool = false
     pub limits: Limits = Limits {}
+}
+
+@session(per: Owner.Player)
+pub struct Turn {
+    pub tick: i64 = -10
+    pub yaw: f64 = 0.0
+    pub pitch: f64 = 0.0
+    pub next_yaw: f64 = 0.0
+    pub next_pitch: f64 = 0.0
+}
+
+fn looking(ctx: RegionCtx, player: Player, at: Location, tick: i64) -> View ! AbiError {
+    var view = View { feet: Vec { x: at.x, y: at.y, z: at.z } }
+    view.turn(f64(at.yaw), f64(at.pitch))
+    let turn = try Turn.of(ctx, player)
+    if tick - turn.tick <= 1 and turn.next_yaw == f64(at.yaw) and turn.next_pitch == f64(at.pitch) {
+        view.turn(turn.yaw, turn.pitch)
+        if turn.pitch != turn.next_pitch { view.turn(turn.yaw, turn.next_pitch) }
+    }
+    return view
 }
 
 @session(per: Owner.Player)
@@ -212,9 +251,11 @@ pub enum Check {
     Build
     Dig
     Ore
+    NoSlow
+    Knockback
 }
 
-const NAMES: str = "speed fly ground timer reach aim build dig ore"
+const NAMES: str = "speed fly ground timer reach aim build dig ore noslow knockback"
 
 fn index(check: Check) -> usize {
     return match check {
@@ -227,6 +268,8 @@ fn index(check: Check) -> usize {
         Check.Build => 6,
         Check.Dig => 7,
         Check.Ore => 8,
+        Check.NoSlow => 9,
+        Check.Knockback => 10,
     }
 }
 
@@ -255,14 +298,21 @@ fn flag(ctx: RegionCtx, player: Player, check: Check, detail: String) -> bool ! 
     if (try (Violation { player: player.raw, check: name.copy(), detail: detail.copy() }).fire(ctx)).cancelled { return false }
     let tick = try ctx.server_tick()
     var score = try Score.of(ctx, player)
+    // Keep the first nine entries in their original order across upgrades and live reloads.
+    while score.levels.len() <= at {
+        score.levels.push(0.0)
+        score.ticks.push(0)
+        score.told.push(-1000000)
+    }
     let faded = f64.nearest(tick - score.ticks[at]) / FADE
-    score.levels[at] = (score.levels[at] - faded).max(0.0) + (if check == Check.Speed or check == Check.Fly or check == Check.Timer { 1.0 } else { 2.0 })
+    score.levels[at] = (score.levels[at] - faded).max(0.0) + (if check == Check.Speed or check == Check.Fly or check == Check.Timer or check == Check.NoSlow or check == Check.Knockback { 1.0 } else { 2.0 })
     score.ticks[at] = tick
     let enforce = cfg.refuse and not cfg.player_alerts_only and check != Check.Ore
     let punish = enforce and cfg.kick_level > 0 and score.levels[at] >= f64(cfg.kick_level)
     let kick = punish and not cfg.shadow_realm
     let jailed = punish and cfg.shadow_realm and (try imprison(ctx, player))
     var history = try History.of(ctx, player)
+    while history.counts.len() <= at { history.counts.push(0) }
     history.counts[at] += 1
     if kick { history.kicks += 1 }
     try history.put(ctx, player)
@@ -361,12 +411,16 @@ fn worn(ctx: RegionCtx, player: Player, tick: i64, age: i64) -> Worn ! AbiError 
 pub fn switched(ctx: RegionCtx, e: Event) ! AbiError {
     let player = e.player("player") else return
     let old = e.get<i32>("old_slot") else return
+    var st = try Motion.of(ctx, player)
+    if st.use_slot == old {
+        st.use_slot = -1
+        try st.put(ctx, player)
+    }
     let item = try ctx.inventory_get(try ctx.player_inventory(player), u32.wrap(old))
     if item.is_empty() { return }
     let ok(stack) = compound(try from_bytes(item)) else return
     let boost = lunge_of(stack)
     if boost <= 0.0 { return }
-    var st = try Motion.of(ctx, player)
     st.spear_tick = try ctx.server_tick()
     st.spear_boost = boost
     try st.put(ctx, player)
@@ -502,6 +556,121 @@ pub fn hooked(ctx: RegionCtx, e: Event) ! AbiError {
 }
 
 // --- blocks --------------------------------------------------------------------------------------
+
+pub struct Feedback {}
+
+impl Part for Feedback {
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if kind != CALL_KIND_MESSAGE or target != u64(CHANNEL) { return none }
+        if data.len() < 9 { return some(0) }
+        let player = Player { raw: u64_le(data, 0) }
+        if let err(e) = feedback(RegionCtx { token: token }, player, data) { return some(e.code) }
+        return some(0)
+    }
+}
+
+fn feedback(ctx: RegionCtx, player: Player, data: List<u8>) ! AbiError {
+    var st = try Motion.of(ctx, player)
+    let tick = try ctx.server_tick()
+    if data[8] == HAND or data[8] == CLEAR {
+        st.use_slot = -1
+        st.slow_over = 0.0
+        if data[8] == CLEAR { st.force_until = 0 }
+        if data.len() == 10 and data[9] & 1 != 0 {
+            st.use_slot = if data[9] & 2 != 0 { 40 } else { i32.wrap(try ctx.player_selected_slot(player)) }
+            st.use_start = tick
+        }
+    } else if data[8] == IMPULSE {
+        st.force_until = 0
+        if data.len() == 33 and not (try spared(ctx, player)) {
+            let at = try ctx.player_location(player)
+            st.force = Vec { x: f64_le(data, 9), y: f64_le(data, 17), z: f64_le(data, 25) }
+            st.origin = Vec { x: at.x, y: at.y, z: at.z }
+            st.force_world = at.world
+            st.force_until = tick + 40
+            st.best_side = 0.0
+            st.best_up = 0.0
+            if not (try clear_path(ctx, World { raw: at.world }, st.origin, st.force)) { st.force_until = 0 }
+        }
+    } else if data[8] == VERIFY and st.force_until > 0 {
+        let valid = tick <= st.force_until
+        st.force_until = 0
+        if valid { try knockback(ctx, player, mut st, tick) }
+    }
+    try st.put(ctx, player)
+}
+
+// Require open space all along the push. Even a partial block can stop one axis.
+fn clear_path(ctx: RegionCtx, world: World, at: Vec, v: Vec) -> bool ! AbiError {
+    let end = Vec { x: at.x + v.x, y: at.y + v.y.max(0.0), z: at.z + v.z }
+    let body = Hull.standing(at, 0.61, 1.8).with(Hull.standing(end, 0.61, 1.8))
+    let box = BlockBox { min_x: low(body.min.x), min_y: low(at.y), min_z: low(body.min.z), max_x: low(body.max.x), max_y: low(body.max.y), max_z: low(body.max.z) }
+    let ok(blocks) = ctx.blocks_read(world, box) else return false
+    var i: usize = 0
+    while i < blocks.len() {
+        if u32_le(blocks, i) != 0 { return false }
+        i += 4
+    }
+    let near = try around(ctx, world, at, end)
+    return not near.unknown and not near.wet and not near.special and not (try near_entity(ctx, world, at))
+}
+
+fn knockback(ctx: RegionCtx, player: Player, st: mut Motion, tick: i64) ! AbiError {
+    let at = try ctx.player_location(player)
+    let world = World { raw: at.world }
+    if at.world != st.force_world or (try ctx.entity_snapshot(try ctx.player_entity(player))).health <= 0.0 { return }
+    let gear = try worn(ctx, player, tick, 0)
+    if gear.exempt or gear.limits.odd or gear.limits.flies or gear.limits.lift > 0.0 { return }
+    let v = st.force
+    let side = (v.x * v.x + v.z * v.z).sqrt()
+    // A player can steer against the hit, and an attack can slow them by 40 percent.
+    let needed = (side * 0.6 - gear.limits.speed * 1.3 - SLACK).max(0.0)
+    let missed = st.best_up + 0.04 < v.y or st.best_side + 0.01 < needed
+    if not missed {
+        st.misses = 0
+        return
+    }
+    if not (try clear_path(ctx, world, st.origin, v)) { return }
+    st.misses = if tick - st.missed_at > 200 { 1 } else { st.misses + 1 }
+    st.missed_at = tick
+    if st.misses >= 2 and (try flag(ctx, player, Check.Knockback, "moved {st.best_side:.2} along the hit and {st.best_up:.2} up after knockback of {side:.2}, {v.y:.2}")) {
+        try ctx.entity_set_velocity(try ctx.player_entity(player), Vec3 { x: v.x, y: v.y, z: v.z })
+        st.misses = 0
+    }
+}
+
+fn too_fast_using(ctx: RegionCtx, player: Player, st: mut Motion, m: Move) -> bool ! AbiError {
+    let tick = try ctx.server_tick()
+    if tick <= st.use_start + 2 or tick > st.use_start + 72000 { return false }
+    let slot = u32.wrap(st.use_slot)
+    if slot != 40 and slot != (try ctx.player_selected_slot(player)) {
+        st.use_slot = -1
+        return false
+    }
+    let stack = try ctx.inventory_get(try ctx.player_inventory(player), slot)
+    if stack.is_empty() {
+        st.use_slot = -1
+        return false
+    }
+    let item = try edit_item(ctx, stack)
+    let Tag.Compound(effects) = try item.component(ctx, "minecraft:use_effects") else return false
+    let scale = number(effects, "speed_multiplier") ?? 0.2
+    let world = try world_of(ctx, player)
+    let near = try around(ctx, world, m.from, m.to)
+    let gear = try worn(ctx, player, tick, 0)
+    let l = gear.limits
+    if scale >= 1.0 or gear.exempt or l.flies or l.odd or near.wet or near.special or near.unknown or l.impulse_ticks > 0 or (try Push.of(ctx, player)).until >= tick or (try near_entity(ctx, world, m.to)) {
+        st.slow_over = 0.0
+        return false
+    }
+    let (x, z) = (st.from_x, st.from_z)
+    let ground = m.ground or (try footing(ctx, world, mut st, m.from, x, z))
+    let drag = if near.slip > PLAIN { AIR_DRAG * near.slip } else { st.drag }
+    let accel = if ground { l.speed * 1.3 } else { 0.026 }
+    let excess = m.side - st.side * drag - accel * scale - SLACK - (if ground and m.up > 0.0 { 0.2 } else { 0.0 })
+    st.slow_over = if excess > 0.0 { (st.slow_over + excess).min(0.18) } else { (st.slow_over - 0.03).max(0.0) }
+    return st.slow_over >= 0.18 and (try flag(ctx, player, Check.NoSlow, "moved {m.side:.2} blocks while using {item.item_id()}"))
+}
 
 fn low(v: f64) -> i32 { return i32.saturate(v.floor()) }
 
@@ -697,6 +866,13 @@ pub fn moved(ctx: RegionCtx, e: Event) ! AbiError {
     let player = e.player("player") else return
     let a = e.get<Vec3>("from") else return
     let b = e.get<Vec3>("to") else return
+    let yaw = e.get<f32>("from_yaw") ?? 0.0f32
+    let pitch = e.get<f32>("from_pitch") ?? 0.0f32
+    let next_yaw = e.get<f32>("to_yaw") ?? yaw
+    let next_pitch = e.get<f32>("to_pitch") ?? pitch
+    if yaw != next_yaw or pitch != next_pitch {
+        try (Turn { tick: try ctx.server_tick(), yaw: f64(yaw), pitch: f64(pitch), next_yaw: f64(next_yaw), next_pitch: f64(next_pitch) }).put(ctx, player)
+    }
     let (dx, dy, dz) = (b.x - a.x, b.y - a.y, b.z - a.z)
     if dx == 0.0 and dy == 0.0 and dz == 0.0 { return }
     var st = try Motion.of(ctx, player)
@@ -708,12 +884,14 @@ pub fn moved(ctx: RegionCtx, e: Event) ! AbiError {
     // Teleported, dismounted or just joined: the next move is the first to be judged.
     let known = st.known and (st.x - a.x).abs() + (st.y - a.y).abs() + (st.z - a.z).abs() < 0.0001
     if not known {
+        st.trail.clear()
         st.fallen = 0.0
         st.compare = DEEP
     }
     var m = Move { from: Vec { x: a.x, y: a.y, z: a.z }, to: Vec { x: b.x, y: b.y, z: b.z }, side: (dx * dx + dz * dz).sqrt(), up: dy, ground: me.flags & 1 != 0 }
     var refused = false
     if known {
+        if st.use_slot >= 0 { refused = try too_fast_using(ctx, player, mut st, m) }
         // The flag is the server's own finding, unless several moves came in one tick. Then it's
         // the client's word, which mustn't let it jump off nothing.
         let (x, z) = (st.from_x, st.from_z)
@@ -726,7 +904,7 @@ pub fn moved(ctx: RegionCtx, e: Event) ! AbiError {
             st.compare = DEEP
         }
         if side > 0.0 or up > 0.0 or st.fallen >= st.compare or st.ahead > TOO_EARLY {
-            refused = try judge(ctx, player, mut st, m, side > 0.0 or up > 0.0)
+            refused = refused or (try judge(ctx, player, mut st, m, side > 0.0 or up > 0.0))
         } else {
             calm(mut st)
         }
@@ -741,6 +919,12 @@ pub fn moved(ctx: RegionCtx, e: Event) ! AbiError {
         st.up = REST
         st.drag = AIR_DRAG
     } else {
+        if st.force_until > 0 {
+            let v = st.force
+            let side = (v.x * v.x + v.z * v.z).sqrt()
+            if side > 0.0 { st.best_side = st.best_side.max((dx * v.x + dz * v.z) / side) }
+            st.best_up = st.best_up.max(dy)
+        }
         st.x = b.x
         st.y = b.y
         st.z = b.z
@@ -836,13 +1020,16 @@ fn uncounted(ctx: RegionCtx, player: Player, world: World, fallen: f64, m: Move)
 const TRAIL: usize = 20
 
 fn follow(ctx: RegionCtx, st: mut Motion) ! AbiError {
-    if st.watched < try ctx.server_tick() {
+    let tick = try ctx.server_tick()
+    if st.watched < tick {
         st.watched = 0
         st.trail.clear()
         return
     }
-    if st.trail.len() >= TRAIL * 3 { st.trail = st.trail[3..].copy() }
-    let at = [st.x, st.y, st.z]
+    if tick - st.last_seen > i64.wrap(TRAIL) { st.trail.clear() }
+    st.last_seen = tick
+    if st.trail.len() >= TRAIL * 4 { st.trail = st.trail[4..].copy() }
+    let at = [st.x, st.y, st.z, f64.nearest(tick)]
     st.trail.extend(at)
 }
 
@@ -863,22 +1050,64 @@ fn seen_at(ctx: RegionCtx, target: EntitySnapshot, width: f64, height: f64, tick
     var st = try Motion.of(ctx, player)
     let followed = st.watched >= tick
     if st.watched < tick + WATCH / 2 {
-        if not followed { st.trail = [st.x, st.y, st.z] }
+        if not followed { st.trail.clear() }
         st.watched = tick + WATCH
         try st.put(ctx, player)
     }
-    if not followed or st.trail.len() < TRAIL * 3 { return ([now], 0.3 + (st.side * 10.0).min(2.0)) }
+    if not followed or tick - st.last_seen > i64.wrap(TRAIL) or st.trail.len() % 4 != 0 {
+        return ([now], 0.03 + (st.side * 10.0).min(2.0))
+    }
     var out: List<Hull> = [now]
     var last = now
     var i = st.trail.len()
-    while i >= 3 {
-        i -= 3
+    while i >= 4 {
+        i -= 4
+        if tick - i64.saturate(st.trail[i + 3]) > i64.wrap(TRAIL) { break }
         // The client draws them on the way from one place to the next.
         let one = Hull.standing(Vec { x: st.trail[i], y: st.trail[i + 1], z: st.trail[i + 2] }, width, height)
         out.push(one.with(last))
         last = one
     }
-    return (out, 0.15)
+    return (out, 0.03)
+}
+
+// A client can send an action just before the turn that aimed it. Keep the original
+// eye position and targets so a later move cannot carry the player into range.
+@nbt
+pub struct PendingLook {
+    pub player: u64
+    pub world: u64
+    pub feet: Vec
+    pub boxes: List<Hull>
+    pub limit: f64
+    pub check: u32
+    pub tick: i64
+}
+
+fn recheck(ctx: RegionCtx, player: Player, check: Check, boxes: own List<Hull>, limit: f64) ! AbiError {
+    let at = try ctx.player_location(player)
+    let pending = PendingLook { player: player.raw, world: at.world, feet: Vec { x: at.x, y: at.y, z: at.z }, boxes: boxes, limit: limit, check: u32.wrap(index(check)), tick: try ctx.server_tick() }
+    _ = try NextLook.after(ctx, TaskOn.Player(player), 2, 0, to_bytes(pending.to_nbt()))
+}
+
+@task
+pub fn next_look(ctx: RegionCtx, captures: List<u8>) ! AbiError {
+    let ok(pending) = PendingLook.from_nbt(try from_bytes(captures)) else return
+    let player = Player { raw: pending.player }
+    let turn = try Turn.of(ctx, player)
+    if turn.tick < pending.tick or turn.tick > pending.tick + 1 or (try world_of(ctx, player)).raw != pending.world { return }
+    var view = View { feet: pending.feet }
+    view.turn(turn.next_yaw, turn.next_pitch)
+    for box in pending.boxes {
+        if view.distance(box) > pending.limit { continue }
+        var fight = try Fight.of(ctx, player)
+        if usize(pending.check) == index(Check.Aim) { fight.aim = (fight.aim - 1.0).max(0.0) }
+        if usize(pending.check) == index(Check.Reach) { fight.reach = (fight.reach - 1.0).max(0.0) }
+        if usize(pending.check) == index(Check.Build) { fight.build = (fight.build - 1.0).max(0.0) }
+        if usize(pending.check) == index(Check.Dig) { fight.dig = (fight.dig - 1.0).max(0.0) }
+        try fight.put(ctx, player)
+        return
+    }
 }
 
 @on("player_attack_entity", priority: Priority.Late)
@@ -893,22 +1122,30 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
     let aimed = fight.tick != tick
     fight.tick = tick
     let me = try ctx.player_location(player)
-    let feet = Vec { x: me.x, y: me.y, z: me.z }
+    let view = try looking(ctx, player, me, tick)
     let (hulls, slack) = try seen_at(ctx, target, width, height, tick)
-    var far = 1.0e9
-    var looked = false
+    let gear = try worn(ctx, player, tick, 0)
+    if gear.exempt or gear.limits.odd { return }
+    let margin = slack + gear.limits.margin
+    var nearest = MISS
+    var ray = MISS
     for hull in hulls {
-        far = far.min(reach_to(feet, hull) - slack)
-        looked = looked or looks_at(feet, f64(me.yaw), f64(me.pitch), hull.grown(0.4 + slack))
+        nearest = nearest.min(reach_to(view.feet, hull.grown(margin)))
+        if aimed { ray = ray.min(view.distance(hull.grown(margin))) }
     }
-    let stretched = far > 3.0
+    // A sweep reaches neighbours that the crosshair never crossed.
+    let looked = ray < MISS
+    let far = if looked { ray } else { nearest }
+    let stretched = far > gear.limits.reach
     let blind = aimed and not looked
     if stretched or blind {
-        let gear = try worn(ctx, player, tick, 0)
         // A player whose size was changed isn't as big as `size_of` has them.
         let odd_target = target.flags & 128 != 0 and (try worn(ctx, try ctx.player_by_uuid(Uuid { most: target.uuid_most, least: target.uuid_least }), tick, 0)).limits.odd
-        if gear.exempt or gear.limits.odd or odd_target { return }
-        if far > gear.limits.reach {
+        if odd_target { return }
+        if stretched {
+            if nearest <= gear.limits.reach and fight.reach < 1.0 {
+                try recheck(ctx, player, Check.Reach, hulls.map(|h| h.grown(margin)), gear.limits.reach)
+            }
             fight.reach += 1.0
             if fight.reach >= 2.0 {
                 fight.reach = 2.0
@@ -916,6 +1153,7 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
             }
         }
         if blind {
+            if fight.aim < 4.0 { try recheck(ctx, player, Check.Aim, hulls.map(|h| h.grown(margin)), gear.limits.reach) }
             fight.aim += 1.0
             if fight.aim >= 5.0 {
                 fight.aim = 5.0
@@ -932,11 +1170,13 @@ pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
 
 /// Whether a player looks at one of the cells, give or take what turning for one tick changes.
 fn faces(ctx: RegionCtx, player: Player, cells: List<BlockPos>) -> bool ! AbiError {
-    let me = try ctx.player_location(player)
-    for c in cells {
-        if looks_at(Vec { x: me.x, y: me.y, z: me.z }, f64(me.yaw), f64(me.pitch), Hull.cell(c.x, c.y, c.z).grown(0.5)) { return true }
-    }
-    return false
+    let tick = try ctx.server_tick()
+    let view = try looking(ctx, player, try ctx.player_location(player), tick)
+    var distance = MISS
+    for c in cells { distance = distance.min(view.distance(Hull.cell(c.x, c.y, c.z).grown(SLACK))) }
+    if distance <= 4.5 { return true }
+    let gear = try worn(ctx, player, tick, 0)
+    return gear.exempt or gear.limits.odd or distance <= gear.limits.block_reach
 }
 
 // What a look at or away from a block leaves of the count, and whether that's a violation.
@@ -950,10 +1190,16 @@ pub fn placed(ctx: RegionCtx, e: Event) ! AbiError {
     let player = e.player("player") else return
     let at = e.get<BlockPos>("pos") else return
     let against = e.get<BlockPos>("against") else return
+    if let state = e.get<u32>("state") {
+        if (try ctx.block_state_name(state)).starts_with("minecraft:scaffolding") { return }
+    }
     let faced = try faces(ctx, player, [at, against])
     var fight = try Fight.of(ctx, player)
     if faced and fight.build == 0.0 { return }
     if not faced and (try spared(ctx, player)) { return }
+    if not faced and fight.build < 4.0 {
+        try recheck(ctx, player, Check.Build, [Hull.cell(at.x, at.y, at.z).grown(SLACK), Hull.cell(against.x, against.y, against.z).grown(SLACK)], (try Worn.of(ctx, player)).limits.block_reach)
+    }
     let (left, bad) = count(fight.build, faced)
     fight.build = left
     try fight.put(ctx, player)
@@ -968,6 +1214,9 @@ pub fn broken(ctx: RegionCtx, e: Event) ! AbiError {
     var fight = try Fight.of(ctx, player)
     if faced and fight.dig == 0.0 { return }
     if not faced and (try spared(ctx, player)) { return }
+    if not faced and fight.dig < 4.0 {
+        try recheck(ctx, player, Check.Dig, [Hull.cell(at.x, at.y, at.z).grown(SLACK)], (try Worn.of(ctx, player)).limits.block_reach)
+    }
     let (left, bad) = count(fight.dig, faced)
     fight.dig = left
     try fight.put(ctx, player)

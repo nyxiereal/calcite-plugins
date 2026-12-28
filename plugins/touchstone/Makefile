@@ -4,8 +4,8 @@ include ../../common.mk
 LAB := build/lab
 SOURCES := $(wildcard src/*.calx) src/calx.toml $(wildcard $(SDK)/*.calx)
 
-pack all: build/plugin/touchstone.wasm $(PACKED)
-	$(call pack,$<:plugin.wasm)
+pack all: build/plugin/touchstone.wasm $(PACKED) GRIM.txt
+	$(call pack,$<:plugin.wasm GRIM.txt:assets/GRIM.txt)
 
 build/plugin/touchstone.wasm: $(SOURCES)
 	@mkdir -p build/plugin
@@ -20,7 +20,7 @@ build/plugin/touchstone.toml: plugin.toml
 	cp $< $@
 
 unit:
-	cd src && for f in motion sight gear; do calx test $$f.calx || exit 1; done
+	cd src && for f in motion sight gear packets; do calx test $$f.calx || exit 1; done
 
 # The rig's modules only import from their own tree, so the test is built in a copy of it made of
 # links, which leaves the checkout alone.
@@ -35,7 +35,7 @@ $(LAB)/touchstone: tests/touchstone.calx
 READY := $(LAB)/touchstone build/plugin/touchstone.wasm build/plugin/touchstone.$(EXT) build/plugin/touchstone.toml
 test: unit $(READY)
 	cd $(LAB) && failed=0; jobs=; \
-	for r in native wasm; do for c in play timer alerts shadow; do \
+	for r in native wasm; do for c in play timer alerts shadow combat; do \
 		TOUCHSTONE=$(abspath build/plugin) RUNTIME=$$r CASE=$$c timeout 600 ./touchstone > $$r-$$c.log 2>&1 & jobs="$$jobs $$!"; \
 	done; done; \
 	for j in $$jobs; do wait $$j || failed=1; done; \

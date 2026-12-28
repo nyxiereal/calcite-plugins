@@ -6,8 +6,9 @@ import plugin.bundle.{native_ext}
 import plugin.capabilities.{Budgets}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.wasm.{WasmConfig}
+import protocol.common.{ServerboundPong}
 import protocol.chat.{ServerboundChatCommand}
-import protocol.play.{ClientboundLightUpdate, ClientboundSystemChat, ClientboundTeleportEntity, LightData, ServerboundAttack, ServerboundClientCommand, ServerboundClientTickEnd, ServerboundMovePlayerPosRot, ServerboundMoveVehicle, ServerboundPlayerAction, ServerboundSetCarriedItem}
+import protocol.play.{ServerboundUseItem, ClientboundLightUpdate, ClientboundSystemChat, ClientboundTeleportEntity, LightData, ServerboundAttack, ServerboundClientCommand, ServerboundClientTickEnd, ServerboundMovePlayerPosRot, ServerboundMoveVehicle, ServerboundPlayerAction, ServerboundSetCarriedItem}
 import protocol.ids.{packet_names}
 import protocol.state.{Bound, State}
 import protocol.wire.{Reader}
@@ -200,14 +201,14 @@ fn faults(rig: mut Rig) {
     }
 }
 
-fn clean(rig: mut Rig, boss: usize, what: str, sent_back: i32) {
+fn clean(rig: mut Rig, boss: usize, what: String, sent_back: i32) {
     faults(mut rig)
     let held = ever(mut rig, boss, "Steve")
     assert(held == "nothing" and sent_back == 0, "{what} was held against a fair player: {held}, put back {sent_back} times")
     println("  fair   {what}")
 }
 
-fn caught(rig: mut Rig, boss: usize, what: str, check: str) {
+fn caught(rig: mut Rig, boss: usize, what: String, check: str) {
     faults(mut rig)
     let held = ever(mut rig, boss, "Steve")
     assert(held.contains(check), "{what} wasn't caught by {check}: {held}")
@@ -554,6 +555,74 @@ fn hit(rig: mut Rig, c: usize, target: i32) {
     rig.tick()
 }
 
+fn using_items(rig: mut Rig, boss: usize, c: usize, alerts: bool) {
+    rig.console("item replace entity Steve hotbar.5 with arrow 64")
+    var seq = 0
+    for (name, hand) in [("shield", 0), ("bow", 0), ("golden_apple", 0), ("shield", 1)] {
+        let slot = if hand == 1 { "offhand" } else { "mainhand" }
+        var w = put(mut rig, c, 32.5, -60.0, 0.5)
+        rig.console("item replace entity Steve weapon.{slot} with {name}")
+        rig.tick_n(3)
+        seq += 1
+        rig.send(c, packet(ServerboundUseItem { hand: hand, sequence: seq, y_rot: 0.0f32, x_rot: 0.0f32 }, State.Play))
+        rig.tick_n(3)
+        for _ in 0..8 {
+            w.step(0.2, false, false)
+            assert(not beat(mut rig, c, mut w))
+        }
+        clean(mut rig, boss, "walking slowly with {name} in the {slot}", 0)
+        let refused = run(mut rig, c, mut w, 10, false, false)
+        caught(mut rig, boss, "full speed with {name} in the {slot}", "noslow")
+        assert((refused == 0) == alerts, "noslow refused {refused}, alerts {alerts}")
+        seq += 1
+        rig.send(c, packet(ServerboundPlayerAction { action: 5, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: seq }, State.Play))
+        rig.tick_n(2)
+        let back = run(mut rig, c, mut w, 15, true, false)
+        clean(mut rig, boss, "sprinting after releasing {name}", back)
+        rig.console("item replace entity Steve weapon.{slot} with air")
+    }
+}
+
+fn blows(rig: mut Rig, boss: usize, c: usize) {
+    let names = packet_names(State.Play, Bound.Clientbound)
+    rig.console("summon zombie 16.5 -60 3.5 \{NoAI:1b,Tags:[\"foe\"]\}")
+    for mode in ["take", "wall", "unconfirmed", "ignore"] {
+        if mode == "wall" { rig.console("fill 16 -60 -1 16 -58 -1 stone") }
+        for _ in 0..2 {
+            var w = put(mut rig, c, 16.5, -60.0, 0.35)
+            rig.tick_n(15)
+            rig.clients[c].play_bytes = some([])
+            rig.console("damage Steve 1 minecraft:mob_attack by @e[tag=foe,limit=1]")
+            rig.tick_n(3)
+            var seen = false
+            for (id, payload) in rig.clients[c].play_bytes.take()! {
+                if names[usize.wrap(id)] != "ping" { continue }
+                var r = Reader.new(payload.copy())
+                let token = r.i32()!
+                if mode != "unconfirmed" { rig.send(c, packet(ServerboundPong { token: token }, State.Play)) }
+                seen = true
+            }
+            faults(mut rig)
+            assert(seen, "no knockback ping")
+            if mode == "take" {
+                w.vz = -0.4
+                w.vy = 0.4
+                w.ground = false
+                _ = run(mut rig, c, mut w, 12, false, false)
+            } else {
+                for _ in 0..6 {
+                    rig.send(c, packet(ServerboundClientTickEnd {}, State.Play))
+                    rig.tick()
+                }
+            }
+        }
+        if mode == "ignore" { caught(mut rig, boss, "ignoring knockback", "knockback") }
+        else { clean(mut rig, boss, mode, 0) }
+        rig.console("fill 16 -60 -1 16 -58 -1 air")
+    }
+    rig.console("kill @e[tag=foe]")
+}
+
 fn fights(rig: mut Rig, boss: usize, c: usize, target: usize) {
     let id = rig.clients[target].id
     let name = rig.clients[target].name.copy()
@@ -565,6 +634,14 @@ fn fights(rig: mut Rig, boss: usize, c: usize, target: usize) {
     for _ in 0..25 { hit(mut rig, c, id) }
     clean(mut rig, boss, "hitting what they look at", 0)
 
+    for _ in 0..8 {
+        look(mut rig, c, mut w, 180.0, 0.0)
+        rig.tick_n(3)
+        rig.send(c, packet(ServerboundAttack { entity_id: id }, State.Play))
+        look(mut rig, c, mut w, 0.0, 0.0)
+        rig.tick_n(3)
+    }
+    clean(mut rig, boss, "attacking immediately before turning", 0)
     look(mut rig, c, mut w, 180.0, 0.0)
     for _ in 0..12 { hit(mut rig, c, id) }
     caught(mut rig, boss, "hitting what's behind them", "aim")
@@ -581,6 +658,14 @@ fn builds(rig: mut Rig, boss: usize, c: usize) {
     var w = put(mut rig, c, 200.5, -60.0, 0.5)
     // Up a wall of their own in front of them, then the same with their back to it.
     rig.console("setblock 200 -60 3 stone")
+    for _ in 0..8 {
+        look(mut rig, c, mut w, 0.0, 30.0)
+        look(mut rig, c, mut w, 180.0, 30.0)
+        rig.send(c, packet_on(BlockPos { x: 200, y: -60, z: 3 }))
+        rig.tick()
+        rig.console("setblock 200 -59 3 air")
+    }
+    clean(mut rig, boss, "turning while building", 0)
     for (what, yaw) in [("building where they look", 0.0), ("building behind their back", 180.0)] {
         look(mut rig, c, mut w, yaw, 30.0)
         for _ in 0..10 {
@@ -1014,13 +1099,21 @@ pub fn main() {
     rig.console("kill @e[type=!player]")
     let c = rig.join("Steve")
     rig.console("gamemode survival Steve")
+    if variable("CASE") == some(String("combat")) {
+        using_items(mut rig, boss, c, false)
+        blows(mut rig, boss, c)
+        stopped(mut rig)
+        if let d = mut rig.server.driver.value { d.host.shutdown() }
+        println("ok")
+        return
+    }
     if variable("CASE") == some(String("rough")) {
         rig.console("effect give Steve resistance infinite 4 true")
         rough(mut rig, boss, c, u32.parse(variable("SEED") ?? String("1"))!)
         println("ok")
         return
     }
-    if not alerts { waterfall(mut rig, boss, c) }
+    if alerts { using_items(mut rig, boss, c, true) } else { waterfall(mut rig, boss, c) }
     boats(mut rig, c, boss)
     if alerts {
         // Walk off the wind charge before testing flight with a kick threshold of one.
