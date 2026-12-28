@@ -236,6 +236,8 @@ class PluginsTest(unittest.TestCase):
     def test_affected(self):
         every = sorted(plugins.manifests())
         self.assertEqual(plugins.affected(["versions.env"]), every)
+        self.assertEqual(plugins.affected(["plugins/LICENSE"]), every)
+        self.assertEqual(plugins.affected(["plugins/NOTICE"]), every)
         self.assertEqual(plugins.affected(["crates/nbt/src/lib.rs"]), ["discord_bridge", "voicechat"])
         self.assertEqual(plugins.affected(["testing/mc.py"]), ["discord_bridge", "hitch", "voicechat"])
         self.assertEqual(plugins.affected(["plugins/aragonite/src/store.c"]), ["aragonite", "ridgeline"])

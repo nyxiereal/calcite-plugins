@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 REPO = "https://github.com/nyxiereal/calcite-plugins"
 # A change to one of these can change every plugin's build. The tools that only draw or publish,
 # the workflows and the documentation can't.
-SHARED = ("common.mk", "versions.env", "tools/setup.sh")
+SHARED = ("common.mk", "plugins/LICENSE", "plugins/NOTICE", "versions.env", "tools/setup.sh")
 RUST = ("Cargo.toml", "Cargo.lock", ".cargo/", "crates/")
 CATEGORIES = {"admin", "chat", "economy", "gameplay", "library", "minigames", "protection", "utility", "world", "other"}
 
