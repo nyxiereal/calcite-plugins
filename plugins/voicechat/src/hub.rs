@@ -15,7 +15,12 @@ use subtle::ConstantTimeEq;
 
 use calcite_nbt::Tag;
 
+mod routing;
+pub(crate) use routing::{Access, Scope};
+use routing::Frame;
+
 use crate::{
+    plasmo::{self, Line}, sculk,
     config::Config,
     wire::{self, Cipher, GroupKind, Heard, Protocol, Request, Said, State},
 };
@@ -39,10 +44,25 @@ const TEST_PINGS: u32 = 100;
 const TEST_EVERY: Duration = Duration::from_millis(50);
 const TEST_WAIT: Duration = Duration::from_secs(1);
 
+#[derive(Clone)]
+pub enum Transport {
+    Simple(Arc<Cipher>),
+    Plasmo { id: u128, key: [u8; 16] },
+}
+
+impl Transport {
+    pub fn datagram(&self, text: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Simple(cipher) => cipher.datagram(text),
+            Self::Plasmo { id, key } => plasmo::datagram(*id, key, text),
+        }
+    }
+}
+
 /// A datagram to send, not encrypted yet, as that's done without the lock.
 pub struct Outgoing {
     pub to: SocketAddr,
-    pub cipher: Arc<Cipher>,
+    pub cipher: Transport,
     pub text: Arc<[u8]>,
 }
 
@@ -82,7 +102,7 @@ impl Limiter {
 struct Session {
     id: u128,
     key: [u8; 16],
-    cipher: Arc<Cipher>,
+    cipher: Transport,
     /// Whether the client has used the key, so it has it.
     used: bool,
     /// How often the client was welcomed again, and when it's next.
@@ -98,12 +118,28 @@ struct Link {
     limiter: Limiter,
 }
 
+struct Source {
+    at: Option<[f64; 3]>,
+    info: Arc<[u8]>,
+}
+
 struct Person {
     handle: u64,
     name: String,
     place: Place,
     /// What the player's client speaks, once it has asked for a session.
     protocol: Option<Protocol>,
+    plasmo: Option<plasmo::Keys>,
+    probe: Option<(Instant, u32)>,
+    access: Access,
+    scope: Option<Scope>,
+    priority: Option<i16>,
+    proximity: i16,
+    preview: Option<i16>,
+    sources: [u128; 5],
+    heard: HashMap<u128, Source>,
+    svc_number: i64,
+    sculk: sculk::Activation,
     muted: bool,
     disabled: bool,
     may_speak: bool,
@@ -116,6 +152,10 @@ struct Person {
 }
 
 impl Person {
+    fn has_mod(&self) -> bool {
+        self.protocol.is_some() || self.plasmo.is_some()
+    }
+
     fn state(&self, player: u128) -> State {
         State {
             player,
@@ -134,8 +174,14 @@ impl Person {
         // Clients of protocol 20 name themselves by their player's UUID.
         let id = if self.protocol == Some(Protocol::V20) { player } else { rand::random() };
         let key = rand::random();
-        self.session = Some(Session { id, key, cipher: Arc::new(Cipher::new(&key)), used: false, again: 0, next: None });
+        let cipher = match &self.plasmo {
+            Some(keys) => Transport::Plasmo { id, key: keys.aes },
+            None => Transport::Simple(Arc::new(Cipher::new(&key))),
+        };
+        self.session = Some(Session { id, key, cipher, used: false, again: 0, next: None });
         self.link = None;
+        self.heard.clear();
+        self.preview = None;
         id
     }
 }
@@ -144,6 +190,12 @@ pub struct Group {
     pub name: String,
     pub password: Option<String>,
     pub kind: GroupKind,
+    pub persistent: bool,
+    pub permissions: Vec<String>,
+    pub owner: Option<(u128, String)>,
+    pub members: BTreeMap<u128, String>,
+    pub banned: BTreeMap<u128, String>,
+    pub(crate) invites: BTreeMap<u128, String>,
 }
 
 /// Something to tell the client of one player or of everyone, in order.
@@ -163,6 +215,7 @@ pub enum Notice {
     MayNotSpeak,
     MayNotListen,
     MayNotGroup,
+    Group(String),
 }
 
 /// How a connection test went.
@@ -192,7 +245,7 @@ type Written = (&'static str, Arc<[u8]>);
 
 /// What a player had before the plugin was loaded again.
 struct Remembered {
-    protocol: Protocol,
+    protocol: Option<Protocol>,
     muted: bool,
     disabled: bool,
     group: Option<u128>,
@@ -200,6 +253,10 @@ struct Remembered {
 
 pub struct Hub {
     pub config: Config,
+    pub(crate) server_id: u128,
+    pending: Vec<Outgoing>,
+    pv_payloads: Vec<Payload>,
+    pub(crate) vibrations: Vec<u64>,
     people: HashMap<u128, Person>,
     handles: HashMap<u64, u128>,
     /// The player of each session.
@@ -210,6 +267,7 @@ pub struct Hub {
     tests: HashMap<u128, Test>,
     nonce_key: [u8; 32],
     next_keep_alive: Option<Instant>,
+    next_pv_ping: Option<Instant>,
     pub notices: Vec<(u64, Notice)>,
     /// Finished tests: who asked, or none for the console, who was tested, and how it went.
     pub tested: Vec<(Option<u64>, String, Tested)>,
@@ -221,6 +279,10 @@ impl Hub {
     pub fn new(config: Config) -> Hub {
         Hub {
             config,
+            server_id: rand::random(),
+            pending: Vec::new(),
+            pv_payloads: Vec::new(),
+            vibrations: Vec::new(),
             people: HashMap::new(),
             handles: HashMap::new(),
             sessions: HashMap::new(),
@@ -230,6 +292,7 @@ impl Hub {
             tests: HashMap::new(),
             nonce_key: rand::random(),
             next_keep_alive: None,
+            next_pv_ping: None,
             notices: Vec::new(),
             tested: Vec::new(),
             log: Vec::new(),
@@ -247,6 +310,7 @@ impl Hub {
             self.forget(player, &old);
         }
         let old = self.remembered.remove(&player);
+        let group = self.restore_membership(player, &name, old.as_ref().and_then(|old| old.group));
         self.handles.insert(handle, player);
         self.people.insert(
             player,
@@ -254,12 +318,23 @@ impl Hub {
                 handle,
                 name,
                 place: Place::default(),
-                protocol: old.as_ref().map(|old| old.protocol),
+                protocol: old.as_ref().and_then(|old| old.protocol),
+                plasmo: None,
+                probe: self.config.enable_plasmo.then_some((now, 0)),
+                access: Access { whisper: true, groups: true, ..Access::default() },
+                scope: None,
+                priority: None,
+                proximity: self.config.max_voice_distance as i16,
+                preview: None,
+                sources: rand::random(),
+                heard: Default::default(),
+                svc_number: 0,
+                sculk: sculk::Activation::default(),
                 muted: old.as_ref().is_some_and(|old| old.muted),
                 disabled: old.as_ref().is_some_and(|old| old.disabled),
                 may_speak: true,
                 may_listen: true,
-                group: old.as_ref().and_then(|old| old.group).filter(|group| self.groups.contains_key(group)),
+                group,
                 session: None,
                 link: None,
                 payloads: Limiter::new(PAYLOADS, now),
@@ -267,7 +342,7 @@ impl Hub {
             },
         );
         self.letters.push((None, Letter::State(player)));
-        if old.is_some() {
+        if self.people[&player].protocol.is_some() {
             self.welcome(player);
         }
     }
@@ -283,6 +358,11 @@ impl Hub {
 
     fn forget(&mut self, player: u128, person: &Person) {
         self.handles.remove(&person.handle);
+        self.forget_sources(person.sources);
+        self.roster(person.group);
+        if let Some(group) = person.group.and_then(|id| self.groups.get_mut(&id)) && !group.persistent {
+            group.remove_member(player);
+        }
         if let Some(session) = &person.session {
             self.sessions.remove(&session.id);
         }
@@ -295,20 +375,32 @@ impl Hub {
 
     /// Whether the player's client has the mod, in a version the plugin speaks with.
     pub fn has_mod(&self, handle: u64) -> bool {
-        self.person(handle).is_some_and(|person| person.protocol.is_some())
+        self.person(handle).is_some_and(Person::has_mod)
     }
 
     fn person(&self, handle: u64) -> Option<&Person> {
         self.people.get(self.handles.get(&handle)?)
     }
 
-    pub fn handles(&self) -> Vec<u64> {
-        self.handles.keys().copied().collect()
+    pub fn memberships(&self) -> Vec<(u64, Option<u128>)> {
+        self.people.values().map(|p| (p.handle, p.group)).collect()
     }
 
     pub fn place(&mut self, handle: u64, place: Place) {
-        if let Some(person) = self.handles.get(&handle).and_then(|player| self.people.get_mut(player)) {
-            person.place = place;
+        let Some(id) = self.player(handle) else {return};
+        let person = self.people.get_mut(&id).unwrap();
+        let changed = person.place.spectator != place.spectator;
+        person.place = place;
+        if changed {
+            // A Plasmo source cannot change between a player and a fixed position in place.
+            let previous = std::mem::replace(&mut person.sources, rand::random());
+            self.forget_sources(previous);
+        }
+    }
+
+    fn forget_sources(&mut self, sources: [u128; 5]) {
+        for listener in self.people.values_mut().filter(|p| p.plasmo.is_some()) {
+            for source in sources { listener.heard.remove(&source); }
         }
     }
 
@@ -331,10 +423,10 @@ impl Hub {
     pub fn greet(&mut self, handle: u64, version: i32) -> bool {
         let Some(player) = self.player(handle) else { return true };
         let Some(person) = self.people.get_mut(&player) else { return true };
-        person.protocol = Protocol::of(version);
-        if person.protocol.is_none() {
-            return false;
-        }
+        let Some(protocol) = Protocol::of(version) else { return false };
+        if person.plasmo.is_some() { return true; }
+        person.protocol = Some(protocol);
+        person.probe = None;
         self.welcome(player);
         true
     }
@@ -346,8 +438,11 @@ impl Hub {
     }
 
     fn inform(&mut self, player: u128) {
+        if self.people[&player].plasmo.is_some() { return; }
         self.letters.push((Some(player), Letter::States));
-        self.letters.extend(self.groups.keys().map(|&group| (Some(player), Letter::Group(group))));
+        if self.config.enable_groups {
+            self.letters.extend(self.groups.keys().map(|&group| (Some(player), Letter::Group(group))));
+        }
     }
 
     /// Welcomes clients again that haven't used their key. The mod asks for it before Fabric has
@@ -380,6 +475,8 @@ impl Hub {
         self.sessions.insert(id, player);
         self.letters.push((Some(player), Letter::Secret));
         if connected {
+            let group = person.group;
+            self.roster(group);
             self.letters.push((None, Letter::State(player)));
         }
     }
@@ -404,10 +501,7 @@ impl Hub {
                 if !name_fits(&name) || password.as_deref().is_some_and(|word| !password_fits(word)) {
                     return;
                 }
-                let id = rand::random();
-                self.groups.insert(id, Group { name, password, kind });
-                self.letters.push((None, Letter::Group(id)));
-                self.set_group(player, Some(id));
+                self.create_group(Some(player), Group::new(name, password, kind));
             }
             Request::Join { group, password } => {
                 self.join_group(handle, group, password.as_deref());
@@ -415,33 +509,92 @@ impl Hub {
         }
     }
 
-    /// Gives false where the group isn't there or the password is wrong.
+    pub fn create_group(&mut self, player: Option<u128>, mut group: Group) -> u128 {
+        let id = rand::random();
+        group.owner = player.and_then(|id| Some((id, self.people.get(&id)?.name.clone())));
+        self.groups.insert(id, group);
+        self.letters.push((None, Letter::Group(id)));
+        if let Some(player) = player {
+            self.set_group(player, Some(id), true);
+        }
+        id
+    }
+
+    /// Click commands are visible to the client. Give only the invited player a one-use code.
+    pub fn invite(&mut self, id: u128, handle: u64) -> Result<Option<String>, Tag> {
+        let player = self.player(handle).ok_or_else(|| Tag::str("Player not found"))?;
+        let group = self.groups.get_mut(&id).ok_or_else(|| Tag::str("Group not found"))?;
+        if group.members.contains_key(&player) {
+            return Err(Tag::str("That player is already in your group"));
+        }
+        if group.banned.contains_key(&player) {
+            return Err(Tag::str("That player is banned from your group"));
+        }
+        Ok(group.password.as_ref().map(|_| {
+            let code = format!("{:032x}", rand::random::<u128>());
+            group.invites.insert(player, code.clone());
+            code
+        }))
+    }
+
+    /// The game thread checks the host's permission nodes before calling this.
     pub fn join_group(&mut self, handle: u64, id: u128, password: Option<&str>) -> bool {
         let (Some(player), Some(group)) = (self.player(handle), self.groups.get(&id)) else { return false };
+        if group.banned.contains_key(&player) {
+            self.notices.push((handle, Notice::MayNotGroup));
+            return false;
+        }
         if self.people.get(&player).is_some_and(|person| person.group == Some(id)) {
             return true;
         }
-        if let Some(want) = &group.password
-            && !bool::from(want.as_bytes().ct_eq(password.unwrap_or_default().as_bytes()))
-        {
+        let matches = |want: &String| bool::from(want.as_bytes().ct_eq(password.unwrap_or_default().as_bytes()));
+        if !group.password.as_ref().is_none_or(matches) && !group.invites.get(&player).is_some_and(matches) {
             self.letters.push((Some(player), Letter::Joined { group: None, wrong_password: true }));
             return false;
         }
-        self.set_group(player, Some(id));
+        self.set_group(player, Some(id), true);
         true
     }
 
     pub fn leave_group(&mut self, handle: u64) {
         if let Some(player) = self.player(handle) {
-            self.set_group(player, None);
+            self.set_group(player, None, true);
         }
     }
 
-    fn set_group(&mut self, player: u128, group: Option<u128>) {
+    fn set_group(&mut self, player: u128, group: Option<u128>, announce: bool) {
         let Some(person) = self.people.get_mut(&player) else { return };
         if person.group != group {
+            let previous = person.group;
+            if let Some(old) = person.group.and_then(|id| self.groups.get_mut(&id)) {
+                old.remove_member(player);
+            }
+            if let Some(new) = group.and_then(|id| self.groups.get_mut(&id)) {
+                // SVC uses the same microphone for group chat and announcements.
+                if person.protocol.is_some() {
+                    person.scope = None;
+                    person.priority = None;
+                }
+                new.invites.remove(&player);
+                new.members.insert(player, person.name.clone());
+            }
             person.group = group;
+            let (handle, name) = (person.handle, person.name.clone());
+            if group.is_none() && person.plasmo.is_some() && person.link.is_some() {
+                self.pv_payloads.push(Payload::pv(handle, plasmo::roster(std::iter::empty())));
+            }
+            self.roster(previous);
+            self.roster(group);
             self.letters.push((None, Letter::State(player)));
+            if announce {
+                for (id, action) in [(previous, "left"), (group, "joined")] {
+                    if let Some(id) = id {
+                        for member in self.group_players(id).filter(|&member| member != handle).collect::<Vec<_>>() {
+                            self.notices.push((member, Notice::Group(format!("{name} {action} your voice group"))));
+                        }
+                    }
+                }
+            }
         }
         self.letters.push((Some(player), Letter::Joined { group, wrong_password: false }));
         self.drop_empty_groups();
@@ -449,7 +602,7 @@ impl Hub {
 
     fn drop_empty_groups(&mut self) {
         let used = |id: &u128| self.people.values().any(|person| person.group == Some(*id)) || self.remembered.values().any(|old| old.group == Some(*id));
-        let empty: Vec<u128> = self.groups.keys().copied().filter(|id| !used(id)).collect();
+        let empty: Vec<u128> = self.groups().filter_map(|(id, group)| (!group.persistent && !used(&id)).then_some(id)).collect();
         for id in empty {
             self.groups.remove(&id);
             self.letters.push((None, Letter::GroupRemoved(id)));
@@ -465,18 +618,116 @@ impl Hub {
         self.groups.iter().map(|(&id, group)| (id, group))
     }
 
+    fn restore_membership(&mut self, player: u128, name: &str, old: Option<u128>) -> Option<u128> {
+        let id = old.or_else(|| self.groups().find(|(_, g)| g.members.contains_key(&player)).map(|(id, _)| id))?;
+        let group = self.groups.get_mut(&id)?;
+        if !self.config.enable_groups || group.banned.contains_key(&player) {
+            return None;
+        }
+        group.members.insert(player, name.to_owned());
+        if group.owner.is_none() && !group.persistent || group.owns(player) {
+            group.owner = Some((player, name.to_owned()));
+        }
+        Some(id)
+    }
+
+    pub fn group(&self, id: u128) -> Option<&Group> {
+        self.groups.get(&id)
+    }
+
+    pub fn group_players(&self, id: u128) -> impl Iterator<Item = u64> + '_ {
+        self.groups.get(&id).into_iter().flat_map(|g| g.members.keys())
+            .filter_map(move |uuid| self.people.get(uuid).filter(|p| p.group == Some(id)).map(|p| p.handle))
+    }
+
+    fn group_target(&self, id: u128, name: &str) -> Option<(u128, String)> {
+        let group = self.group(id)?;
+        self.player_names().chain(group.members.iter().map(|(&id, name)| (id, name.as_str())))
+            .find(|(_, n)| n.eq_ignore_ascii_case(name)).map(|(id, name)| (id, name.to_owned()))
+    }
+
+    pub fn player_names(&self) -> impl Iterator<Item = (u128, &str)> {
+        self.people.iter().map(|(&id, person)| (id, person.name.as_str()))
+    }
+
+    pub fn moderate(&mut self, id: u128, me: u128, action: &str, name: &str) -> Result<String, Tag> {
+        let target = self.group_target(id, name);
+        let group = self.groups.get_mut(&id).ok_or_else(|| Tag::str("Group not found"))?;
+        if action == "unban" {
+            let (&player, _) = group.banned.iter().find(|(_, n)| n.eq_ignore_ascii_case(name)).ok_or_else(|| Tag::str("That player isn't banned"))?;
+            group.banned.remove(&player);
+            return Ok(format!("Unbanned {name}"));
+        }
+        let (player, name) = target.ok_or_else(|| Tag::str("Player not found"))?;
+        if action != "ban" && !group.members.contains_key(&player) {
+            return Err(Tag::str("That player isn't in this group"));
+        }
+        if group.owns(player) {
+            return Err(Tag::str("That player owns the group"));
+        }
+        if action == "transfer" {
+            group.owner = Some((player, name.clone()));
+            return Ok(format!("{name} now owns the group"));
+        }
+        if player == me {
+            return Err(Tag::str("Use /groups leave to leave the group"));
+        }
+        if action == "ban" {
+            if group.banned.contains_key(&player) {
+                return Err(Tag::str("That player is already banned"));
+            }
+            group.banned.insert(player, name.clone());
+            group.invites.remove(&player);
+        }
+        self.remove_member(id, player);
+        Ok(format!("{} {name}", if action == "ban" { "Banned" } else { "Kicked" }))
+    }
+
+    pub fn update_group(&mut self, id: u128, update: impl FnOnce(&mut Group) -> Result<(), Tag>) -> Result<(), Tag> {
+        update(self.groups.get_mut(&id).ok_or_else(|| Tag::str("Group not found"))?)?;
+        self.letters.push((None, Letter::Group(id)));
+        Ok(())
+    }
+
+    fn remove_member(&mut self, id: u128, player: u128) {
+        if self.people.get(&player).is_some_and(|p| p.group == Some(id)) {
+            self.set_group(player, None, false);
+        } else if let Some(group) = self.groups.get_mut(&id) {
+            group.remove_member(player);
+            if let Some(old) = self.remembered.get_mut(&player).filter(|old| old.group == Some(id)) {
+                old.group = None;
+            }
+        }
+    }
+
+    pub fn delete_group(&mut self, id: u128) {
+        let Some(group) = self.groups.remove(&id) else { return };
+        for player in group.members.into_keys() {
+            self.remove_member(id, player);
+        }
+        self.letters.push((None, Letter::GroupRemoved(id)));
+    }
+
     // ---- payloads ----
 
     /// The payloads that are due, in order.
     pub fn payloads(&mut self) -> Vec<Payload> {
-        let mut out = Vec::new();
+        let mut out = std::mem::take(&mut self.pv_payloads);
         for (to, letter) in std::mem::take(&mut self.letters) {
             // Those to everyone are the same bytes for each client of one protocol.
             let mut made: [Option<Option<Written>>; 2] = [None, None];
+            let mut pv = None;
             let one = to.and_then(|player| Some((player, self.people.get(&player)?)));
             let all = self.people.iter().filter(|_| to.is_none()).map(|(&player, person)| (player, person));
             for (player, person) in one.into_iter().chain(all) {
-                let Some(protocol) = person.protocol else { continue };
+                let Some(protocol) = person.protocol else {
+                    if person.plasmo.is_some() && (person.link.is_some() || matches!(letter, Letter::Secret))
+                        && let Some(data) = pv.get_or_insert_with(|| self.pv_letter(&letter, player))
+                    {
+                        out.push(Payload { player: person.handle, channel: plasmo::CHANNEL, data: data.clone() });
+                    }
+                    continue;
+                };
                 let made = &mut made[usize::from(protocol == Protocol::V21)];
                 if let Some((channel, data)) = made.get_or_insert_with(|| self.write(&letter, player, protocol)) {
                     out.push(Payload { player: person.handle, channel, data: data.clone() });
@@ -500,7 +751,7 @@ impl Hub {
             Letter::Removed(player) => ("voicechat:remove_state", player.to_be_bytes().to_vec()),
             Letter::Group(id) => {
                 let group = self.groups.get(&id)?;
-                ("voicechat:add_group", wire::group(id, &group.name, group.password.is_some(), group.kind))
+                ("voicechat:add_group", wire::group(id, &group.name, group.password.is_some(), group.persistent, !group.permissions.is_empty(), group.kind))
             }
             Letter::GroupRemoved(id) => ("voicechat:remove_group", id.to_be_bytes().to_vec()),
             Letter::Joined { group, wrong_password } => ("voicechat:joined_group", wire::joined(group, wrong_password)),
@@ -517,7 +768,10 @@ impl Hub {
     /// The key of the client that names itself `session`.
     pub fn cipher(&self, session: u128) -> Option<Arc<Cipher>> {
         let player = self.sessions.get(&session)?;
-        Some(self.people.get(player)?.session.as_ref()?.cipher.clone())
+        match &self.people.get(player)?.session.as_ref()?.cipher {
+            Transport::Simple(cipher) => Some(cipher.clone()),
+            Transport::Plasmo { .. } => None,
+        }
     }
 
     /// Takes what `cipher` opened, and gives what it makes the server send.
@@ -527,26 +781,26 @@ impl Hub {
         let nonce = if matches!(said, Said::Authenticate | Said::Check(_)) { self.nonce(session, from) } else { [0; 16] };
         let Some(person) = self.people.get_mut(&player) else { return Vec::new() };
         // The session may have been replaced while the lock was free.
-        let Some(session) = person.session.as_mut().filter(|session| Arc::ptr_eq(&session.cipher, cipher)) else { return Vec::new() };
+        let Some(session) = person.session.as_mut().filter(|session| matches!(&session.cipher, Transport::Simple(current) if Arc::ptr_eq(current, cipher))) else { return Vec::new() };
         session.used = true;
         let old = person.protocol == Some(Protocol::V20);
-        let answer = |text: Vec<u8>| vec![Outgoing { to: from, cipher: cipher.clone(), text: text.into() }];
+        let answer = |text: Vec<u8>| vec![Outgoing { to: from, cipher: session.cipher.clone(), text: text.into() }];
         match said {
             Said::Authenticate => return answer(wire::authenticated(if old { &[] } else { &nonce })),
             Said::Check(given) => {
                 if !old && !bool::from(given.ct_eq(&nonce)) {
                     return Vec::new();
                 }
-                match &person.link {
-                    Some(link) if link.address != from => return Vec::new(),
-                    Some(_) => {}
-                    None => {
-                        person.link = Some(Link { address: from, alive: now, limiter: Limiter::new(DATAGRAMS, now) });
-                        self.log.push((false, format!("{} is connected to voice chat", person.name)));
-                        self.letters.push((None, Letter::State(player)));
-                    }
+                if let Some(link) = &person.link {
+                    return if link.address == from { answer(wire::CHECKED.to_vec()) } else { Vec::new() };
                 }
-                return answer(wire::CHECKED.to_vec());
+                person.link = Some(Link { address: from, alive: now, limiter: Limiter::new(DATAGRAMS, now) });
+                self.log.push((false, format!("{} is connected to voice chat", person.name)));
+                self.letters.push((None, Letter::State(player)));
+                let group = person.group;
+                let reply = answer(wire::CHECKED.to_vec());
+                self.roster(group);
+                return reply;
             }
             _ => {}
         }
@@ -573,7 +827,10 @@ impl Hub {
                 if !person.may_speak {
                     self.remind(player, Notice::MayNotSpeak, now);
                 } else if person.may_listen {
-                    return self.speak(player, audio, number, whispering);
+                    let line = if whispering { Line::Whisper } else if person.scope.is_some() { Line::Broadcast }
+                        else if person.priority.is_some() { Line::Priority } else { Line::Proximity };
+                    let distance = person.priority.unwrap_or(person.proximity);
+                    return self.speak(player, Frame { audio, number, line, distance }, now);
                 }
             }
             Said::Authenticate | Said::Check(_) => {}
@@ -599,62 +856,31 @@ impl Hub {
         mac.finalize().into_bytes()[..16].try_into().expect("SHA-256 gives 32 bytes")
     }
 
-    /// Passes on what a player says to everyone who hears it.
-    fn speak(&self, speaker: u128, audio: &[u8], number: i64, whispering: bool) -> Vec<Outgoing> {
-        let Some(from) = self.people.get(&speaker) else { return Vec::new() };
-        let mut out = Vec::new();
-        let mut send = |person: &Person, text: &Arc<[u8]>| {
-            if let (Some(link), Some(session)) = (&person.link, &person.session)
-                && !person.disabled
-                && person.may_listen
-            {
-                out.push(Outgoing { to: link.address, cipher: session.cipher.clone(), text: text.clone() });
-            }
-        };
-        if from.group.is_some() {
-            let text: Arc<[u8]> = wire::sound(speaker, audio, number, Heard::Group).into();
-            self.people.iter().filter(|&(&player, person)| player != speaker && person.group == from.group).for_each(|(_, person)| send(person, &text));
-            if from.group.and_then(|id| self.groups.get(&id)).is_some_and(|group| group.kind != GroupKind::Open) {
-                return out;
-            }
-        }
-        let place = from.place;
-        let distance = if whispering { self.config.whisper_distance } else { self.config.max_voice_distance };
-        let heard = if place.spectator && self.config.spectator_interaction {
-            Heard::Place { at: [place.at[0], place.at[1] + 1.62, place.at[2]], distance: distance as f32 }
-        } else {
-            Heard::Player { distance: distance as f32, whispering }
-        };
-        let text: Arc<[u8]> = wire::sound(speaker, audio, number, heard).into();
-        let range = self.config.range(distance);
-        for (&player, person) in &self.people {
-            let near = person.place.world == place.world && (0..3).map(|axis| (person.place.at[axis] - place.at[axis]).powi(2)).sum::<f64>() <= range * range;
-            let member = from.group.is_some() && person.group == from.group;
-            let apart = person.group.and_then(|id| self.groups.get(&id)).is_some_and(|group| group.kind == GroupKind::Isolated);
-            let unseen = place.spectator && !person.place.spectator && !self.config.spectator_interaction;
-            if player != speaker && near && !member && !apart && !unseen {
-                send(person, &text);
-            }
-        }
-        out
-    }
-
     /// What's due by the clock: welcomes, keep-alives, clients that are gone and connection tests.
     pub fn tick(&mut self, now: Instant) -> Vec<Outgoing> {
         self.welcome_again(now);
         let mut out = self.test(now);
-        if self.next_keep_alive.is_some_and(|next| now < next) {
+        out.append(&mut self.pending);
+        self.probe(now);
+        let svc_due = self.next_keep_alive.is_none_or(|next| now >= next);
+        let pv_due = self.next_pv_ping.is_none_or(|next| now >= next);
+        if !svc_due && !pv_due {
             return out;
         }
         let every = Duration::from_millis(self.config.keep_alive as u64);
-        self.next_keep_alive = Some(now + every);
+        let pv_every = every.min(Duration::from_secs(3));
+        if svc_due { self.next_keep_alive = Some(now + every); }
+        if pv_due { self.next_pv_ping = Some(now + pv_every); }
+        let ping: Arc<[u8]> = [plasmo::PING].into();
         let text: Arc<[u8]> = wire::KEEP_ALIVE.as_slice().into();
         let mut gone = Vec::new();
         for (&player, person) in &self.people {
             let (Some(link), Some(session)) = (&person.link, &person.session) else { continue };
-            if now.saturating_duration_since(link.alive) >= every * MISSED {
+            let (due, interval, text) = if person.plasmo.is_some() { (pv_due, pv_every, &ping) } else { (svc_due, every, &text) };
+            if !due { continue; }
+            if now.saturating_duration_since(link.alive) >= interval * MISSED {
                 gone.push(player);
-            } else {
+            } else if person.plasmo.is_none() || !self.tests.contains_key(&player) {
                 out.push(Outgoing { to: link.address, cipher: session.cipher.clone(), text: text.clone() });
             }
         }
@@ -708,7 +934,7 @@ impl Hub {
                     test.waiting.insert(id, now);
                     test.last = Some(now);
                     test.sent += 1;
-                    out.push(Outgoing { to: link.address, cipher: session.cipher.clone(), text: wire::ping(id, 0).into() });
+                    out.push(Outgoing { to: link.address, cipher: session.cipher.clone(), text: if person.plasmo.is_some() { [plasmo::PING].into() } else { wire::ping(id, 0).into() } });
                 }
             } else if test.waiting.is_empty() || since >= TEST_WAIT {
                 let average = test.total.checked_div(test.received).unwrap_or_default();
@@ -729,19 +955,19 @@ impl Hub {
         let players = self.people.iter().filter_map(|(&player, person)| {
             let mut entry = vec![
                 ("player".to_owned(), id(player)),
-                ("protocol".to_owned(), Tag::Int(person.protocol?.number())),
+                ("protocol".to_owned(), Tag::Int(if person.plasmo.is_some() { 2 } else { person.protocol?.number() })),
                 ("muted".to_owned(), Tag::Byte(person.muted.into())),
                 ("disabled".to_owned(), Tag::Byte(person.disabled.into())),
             ];
             entry.extend(person.group.map(|group| ("group".to_owned(), id(group))));
             Some(Tag::Map(entry))
         });
-        let groups = self.groups.iter().map(|(&group, value)| {
-            let mut entry = vec![("id".to_owned(), id(group)), ("name".to_owned(), Tag::str(&value.name)), ("kind".to_owned(), Tag::Int(value.kind.number().into()))];
-            entry.extend(value.password.as_ref().map(|word| ("password".to_owned(), Tag::str(word))));
-            Tag::Map(entry)
-        });
+        let groups = self.groups().map(|(group, value)| value.save(group));
         Tag::map([("players", Tag::List(players.collect())), ("groups", Tag::List(groups.collect()))])
+    }
+
+    pub fn persistent_groups(&self) -> Tag {
+        Tag::map([("groups", Tag::List(self.groups().filter(|(_, group)| group.persistent).map(|(id, group)| group.save(id)).collect()))])
     }
 
     /// Takes up what [`Hub::save`] gave, for the players who are there when they next join.
@@ -752,13 +978,14 @@ impl Hub {
             _ => None,
         };
         for entry in list("groups") {
-            if let (Some(group), Some(name)) = (id(entry, "id"), entry.text("name")) {
-                let kind = GroupKind::of(entry.int("kind").unwrap_or(0) as i16);
-                self.groups.insert(group, Group { name: name.to_owned(), password: entry.text("password").map(str::to_owned), kind });
+            if let (Some(group), Some(value)) = (id(entry, "id"), Group::restore(entry)) {
+                self.groups.insert(group, value);
             }
         }
         for entry in list("players") {
-            if let (Some(player), Some(protocol)) = (id(entry, "player"), entry.int("protocol").and_then(|version| Protocol::of(version as i32))) {
+            if let (Some(player), Some(version)) = (id(entry, "player"), entry.int("protocol")) {
+                let protocol = Protocol::of(version as i32);
+                if protocol.is_none() && (version != 2 || !self.config.enable_plasmo) { continue; }
                 let on = |name| entry.int(name) == Some(1);
                 self.remembered.insert(player, Remembered { protocol, muted: on("muted"), disabled: on("disabled"), group: id(entry, "group") });
             }
@@ -779,12 +1006,12 @@ fn is_hidden(c: char) -> bool {
             | '\u{2060}'..='\u{206F}' | '\u{E000}'..='\u{F8FF}' | '\u{FEFF}' | '\u{FFF0}'..='\u{FFFB}' | '\u{E0000}'..='\u{10FFFF}')
 }
 
-fn name_fits(name: &str) -> bool {
-    name.chars().next().is_some_and(|first| !first.is_whitespace()) && !name.contains(is_hidden)
+pub(crate) fn name_fits(name: &str) -> bool {
+    name.encode_utf16().count() <= wire::MAX_GROUP_NAME && name.chars().next().is_some_and(|first| !first.is_whitespace()) && !name.contains(is_hidden)
 }
 
-fn password_fits(password: &str) -> bool {
-    !password.is_empty() && !password.contains(is_hidden)
+pub(crate) fn password_fits(password: &str) -> bool {
+    !password.is_empty() && password.encode_utf16().count() <= wire::MAX_PASSWORD && !password.contains(is_hidden)
 }
 
 #[cfg(test)]

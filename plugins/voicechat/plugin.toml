@@ -5,16 +5,16 @@ api_version = "1.22"
 capabilities = ["live", "modded_clients", "commands", "persistence"]
 
 [directory]
-summary = "Proximity voice chat and groups for players with the Simple Voice Chat mod"
+summary = "Shared proximity chat and groups for Simple Voice Chat and Plasmo Voice"
 category = "chat"
-tags = ["voice-chat", "voice", "proximity", "simple-voice-chat"]
+tags = ["voice-chat", "voice", "proximity", "simple-voice-chat", "plasmo-voice"]
 homepage = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/voicechat"
 source = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/voicechat"
 issues = "https://github.com/nyxiereal/calcite-plugins/issues"
 license = "GPL-3.0-only"
-notes = "New name: Simple Voice Chat for Calcite is now Phonolite. Its ID, settings and data stay the same."
+notes = "Players with either voice mod can talk on the same server. Enable sculk reactions and spectator speech in config.toml."
 description_file = "assets/description.md"
-commands = ["/voicechat help", "/voicechat test <player>", "/voicechat invite <player>", "/voicechat join <group> [<password>]", "/voicechat leave"]
+commands = ["/voicechat help", "/voicechat test <player>", "/voicechat invite <player>", "/voicechat join <group> [<password>]", "/voicechat leave", "/groups", "/groups create", "/voicechat priority", "/voicechat normal", "/vbc", "/vbroadcast"]
 
 [[directory.compatibility]]
 mc_version = "26.4.1"

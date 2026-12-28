@@ -1,5 +1,4 @@
-//! Simple Voice Chat for Calcite: what the mod's clients need from a server, spoken over the
-//! game's connection and a UDP port of its own.
+//! Phonolite connects Simple Voice Chat and Plasmo Voice on a single UDP port.
 //!
 //! These are the functions the host calls. They hand its calls to a [`game::Game`], which is there
 //! from the live instance's `start` to its `stop`.
@@ -8,7 +7,10 @@ pub mod abi;
 pub mod calx;
 pub mod config;
 pub mod game;
+mod groups;
 pub mod hub;
+mod plasmo;
+mod sculk;
 pub mod voice;
 pub mod wire;
 
@@ -18,7 +20,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
-use abi::{CALL_COMMAND, CALL_LIVE, Ctx, LIVE_PAYLOAD, LIVE_PLAYER_JOIN, LIVE_PLAYER_LEAVE, LIVE_SAVE, LIVE_START, LIVE_STOP, LIVE_TICK_END, WARN};
+use abi::{CALL_COMMAND, CALL_LIVE, CALL_MESSAGE, Ctx, LIVE_PAYLOAD, LIVE_PLAYER_JOIN, LIVE_PLAYER_LEAVE, LIVE_SAVE, LIVE_START, LIVE_STOP, LIVE_TICK_END, WARN};
 use game::Game;
 
 /// Each call takes its own reference, so the lock isn't held while the host is called: the host may
@@ -94,6 +96,14 @@ pub extern "C" fn calcite_v1_on_call(ctx: u64, kind: u32, target: u64, input_len
             return 0;
         }
         let Some(current) = game().clone() else { return 0 };
+        // Calcite sends only voicechat:* to the live payload callback. Defer replies from
+        // Plasmo's network callback to the next live call, where the host permits player I/O.
+        if kind == CALL_MESSAGE {
+            if input_len <= 4096 && let Some(player) = ctx.payload_sender(plasmo::CHANNEL) {
+                current.plasmo(player, &ctx.input(input_len as usize));
+            }
+            return 0;
+        }
         let input = ctx.input(input_len as usize);
         let handle = || input.get(..8).and_then(|bytes| bytes.try_into().ok()).map(u64::from_le_bytes);
         match (kind, target) {

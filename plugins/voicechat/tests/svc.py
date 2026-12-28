@@ -20,6 +20,7 @@ class Voice(Bot):
     def __init__(self, port, name, version=20, answers=True, early=True, silent=0):
         self.version, self.answers = version, answers
         self.payloads, self.states, self.groups = [], {}, {}
+        self.persistent = set()
         self.group, self.joined, self.wrong = None, 0, 0
         self.secret = self.address = None
         self.secrets = 0
@@ -69,9 +70,14 @@ class Voice(Bot):
             group = uuid.UUID(bytes=body.read(16))
             name, password, lasting, hidden = bytes_of(body).decode(), *struct.unpack("???", body.read(3))
             self.groups[group] = (name, password, struct.unpack(">h", body.read(2))[0])
-            assert not lasting and not hidden
+            if lasting:
+                self.persistent.add(group)
+            else:
+                self.persistent.discard(group)
         elif channel == "remove_group":
-            del self.groups[uuid.UUID(bytes=body.read(16))]
+            group = uuid.UUID(bytes=body.read(16))
+            self.persistent.discard(group)
+            del self.groups[group]
         elif channel == "joined_group":
             self.group = uuid.UUID(bytes=body.read(16)) if body.read(1) == b"\1" else None
             self.wrong += body.read(1) == b"\1"
@@ -110,7 +116,12 @@ class Voice(Bot):
 
     def say(self, text):
         sealed = seal(self.key, text)
-        self.udp.sendto(b"\xff" + self.session + varint(len(sealed)) + sealed, self.address)
+        try:
+            self.udp.sendto(b"\xff" + self.session + varint(len(sealed)) + sealed, self.address)
+        except OSError:
+            # The receive thread may still be replying as the test closes its socket.
+            if self.udp.fileno() != -1:
+                raise
 
     def listen(self):
         while True:

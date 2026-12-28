@@ -141,6 +141,13 @@ fn carry(socket: &UdpSocket, hub: &Mutex<Hub>, stop: &AtomicBool) {
 }
 
 fn receive(socket: &UdpSocket, hub: &Mutex<Hub>, datagram: &[u8], from: SocketAddr, now: Instant) {
+    if datagram.starts_with(&crate::plasmo::MAGIC) {
+        if let Some((id, packet)) = crate::plasmo::read_udp(datagram) {
+            let out = lock(hub).hear_plasmo(id, from, packet, now);
+            send(socket, out);
+        }
+        return;
+    }
     let Some((session, sealed)) = wire::open_envelope(datagram) else { return };
     if session == OUTSIDE_PING {
         // An ID and a time, which go back as they came: less than was sent, so it's of no use to

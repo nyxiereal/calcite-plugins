@@ -187,7 +187,7 @@ pub enum Request {
 pub fn read_request(channel: &str, data: &[u8]) -> Option<Request> {
     let mut r = Reader(data);
     let password = |r: &mut Reader| Some(if r.bool()? { Some(r.text(MAX_PASSWORD)?.to_owned()) } else { None });
-    Some(match channel {
+    let request = match channel {
         "voicechat:request_secret" => Request::Secret(r.i32()?),
         "voicechat:update_state" => Request::State { muted: false, disabled: r.bool()? },
         "voicechat:client_state" => Request::State { muted: r.bool()?, disabled: r.bool()? },
@@ -195,7 +195,8 @@ pub fn read_request(channel: &str, data: &[u8]) -> Option<Request> {
         "voicechat:set_group" => Request::Join { group: r.uuid()?, password: password(&mut r)? },
         "voicechat:leave_group" => Request::Leave,
         _ => return None,
-    })
+    };
+    r.0.is_empty().then_some(request)
 }
 
 /// A player as others see them in the voice chat.
@@ -235,11 +236,11 @@ pub fn states(all: &[State], protocol: Protocol) -> Vec<u8> {
     out
 }
 
-pub fn group(id: u128, name: &str, password: bool, kind: GroupKind) -> Vec<u8> {
+pub fn group(id: u128, name: &str, password: bool, persistent: bool, hidden: bool, kind: GroupKind) -> Vec<u8> {
     let mut out = id.to_be_bytes().to_vec();
     put_bytes(&mut out, name.as_bytes());
     // The last two: it stays when it's empty, and it's kept out of the list.
-    out.extend([password.into(), 0, 0]);
+    out.extend([password, persistent, hidden].map(u8::from));
     out.extend(kind.number().to_be_bytes());
     out
 }
@@ -418,6 +419,8 @@ mod tests {
         assert_eq!(read_request("voicechat:request_secret", &[0, 0, 0, 20]), Some(Request::Secret(20)));
         assert_eq!(read_request("voicechat:client_state", &[1, 0]), Some(Request::State { muted: true, disabled: false }));
         assert_eq!(read_request("voicechat:update_state", &[1]), Some(Request::State { muted: false, disabled: true }));
+        assert_eq!(read_request("voicechat:client_state", &[1, 0, 0]), None);
+        assert_eq!(read_request("voicechat:update_state", &[1, 0]), None);
         assert_eq!(read_request("voicechat:nothing", &[]), None);
     }
 

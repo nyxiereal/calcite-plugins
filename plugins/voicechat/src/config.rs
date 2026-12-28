@@ -1,4 +1,4 @@
-//! The plugin's settings, under the names Simple Voice Chat's own server config has.
+//! Shared voice settings and server add-ons.
 
 use std::net::IpAddr;
 
@@ -25,6 +25,19 @@ pub struct Config {
     pub max_voice_distance: f64,
     pub whisper_distance: f64,
     pub broadcast_range: f64,
+    pub enable_plasmo: bool,
+    pub enable_sculk: bool,
+    pub sculk_threshold_db: f64,
+    pub sculk_sneaking: bool,
+    pub sculk_event: String,
+    pub sculk_activations: Vec<String>,
+    pub spectator_icon: bool,
+    pub enable_broadcast: bool,
+    pub enable_whisper: bool,
+    pub whisper_percent: u8,
+    pub enable_priority: bool,
+    pub priority_distance: i16,
+    pub priority_default_distance: i16,
     pub enable_groups: bool,
     pub allow_recording: bool,
     pub spectator_interaction: bool,
@@ -43,6 +56,19 @@ impl Default for Config {
             max_voice_distance: 48.0,
             whisper_distance: 24.0,
             broadcast_range: -1.0,
+            enable_plasmo: true,
+            enable_sculk: false,
+            sculk_threshold_db: -30.0,
+            sculk_sneaking: true,
+            sculk_event: "minecraft:eat".into(),
+            sculk_activations: ["proximity", "priority", "whisper"].map(String::from).into(),
+            spectator_icon: true,
+            enable_broadcast: true,
+            enable_whisper: true,
+            whisper_percent: 50,
+            enable_priority: true,
+            priority_distance: 128,
+            priority_default_distance: 48,
             enable_groups: true,
             allow_recording: true,
             spectator_interaction: false,
@@ -68,6 +94,18 @@ impl Config {
         config.whisper_distance = config.whisper_distance.clamp(1.0, 1_000_000.0);
         config.mtu_size = config.mtu_size.clamp(512, 2048);
         config.keep_alive = config.keep_alive.clamp(1000, 60_000);
+        if !(1..=100).contains(&config.whisper_percent) || !(1..=1024).contains(&config.priority_distance) {
+            return Err("whisper_percent must be 1 to 100 and priority_distance 1 to 1024".into());
+        }
+        config.priority_default_distance = config.priority_default_distance.clamp(1, config.priority_distance);
+        if !(-60.0..=0.0).contains(&config.sculk_threshold_db) || config.sculk_event.trim().is_empty() {
+            return Err("sculk_threshold_db must be -60 to 0 and sculk_event must name a game event".into());
+        }
+        for name in &config.sculk_activations {
+            if !crate::plasmo::LINES.iter().any(|line| line.name() == name) {
+                return Err(format!("Unknown sculk activation {name:?}"));
+            }
+        }
         config.address()?;
         Ok(config)
     }
@@ -106,7 +144,7 @@ mod tests {
 
     #[test]
     fn what_makes_no_sense_is_refused() {
-        for bad in ["port = 0", "port = 70000", "codec = \"MP3\"", "bind_address = \"here\"", "max_voice_distance = nan", "port = "] {
+        for bad in ["sculk_threshold_db = nan", "sculk_activations = ['none']", "priority_distance = 0", "whisper_percent = 101", "port = 0", "port = 70000", "codec = \"MP3\"", "bind_address = \"here\"", "max_voice_distance = nan", "port = "] {
             assert!(Config::read(bad).is_err(), "{bad}");
         }
     }

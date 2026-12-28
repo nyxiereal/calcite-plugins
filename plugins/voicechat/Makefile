@@ -1,7 +1,7 @@
 # `make load` measures how much voice the server carries.
 include ../../common.mk
 
-SOURCES := $(wildcard src/*.rs) assets/config.toml Cargo.toml $(ROOT)/Cargo.toml $(ROOT)/Cargo.lock $(ROOT)/.cargo/config.toml $(ROOT)/crates/nbt/src/lib.rs
+SOURCES := $(wildcard src/*.rs src/hub/*.rs) assets/config.toml Cargo.toml $(ROOT)/Cargo.toml $(ROOT)/Cargo.lock $(ROOT)/.cargo/config.toml $(ROOT)/crates/nbt/src/lib.rs
 TARGET := $(ROOT)/target
 X64 := $(TARGET)/x86_64-unknown-linux-gnu/release/libvoicechat.so
 ARM64 := $(TARGET)/aarch64-unknown-linux-gnu/release/libvoicechat.so
@@ -16,14 +16,17 @@ pack: $(if $(filter arm64,$(ARCH)),$(ARM64),$(X64)) $(PACKED) THIRD_PARTY.md
 all: $(X64) $(ARM64) $(WINDOWS) $(PACKED) THIRD_PARTY.md
 	$(call pack,$(X64):native/linux-x64.so $(ARM64):native/linux-arm64.so $(WINDOWS):native/windows-x64.dll $(THIRD))
 
-$(TARGET)/%/release/libvoicechat.so $(TARGET)/%/release/voicechat.dll: $(SOURCES)
+$(X64) $(ARM64): $(TARGET)/%/release/libvoicechat.so: $(SOURCES)
+	cargo build --release --locked --target $*
+
+$(WINDOWS): $(TARGET)/%/release/voicechat.dll: $(SOURCES)
 	cargo build --release --locked --target $*
 
 unit:
 	cargo test --locked -p voicechat -p calcite_nbt
 
-# Each scenario has a server and ports of its own, from 26100 to 26210, so they run side by side.
-SCENARIOS := talking spectators groups commands versions late_channels timeouts reloads restart fresh port_in_use hostile
+# Each scenario has a server and ports of its own, from 26100 to 26261, so they run side by side.
+SCENARIOS := vibrations persistent switches mixed activations talking spectators groups commands versions late_channels timeouts reloads restart fresh port_in_use hostile
 JOBS ?= 6
 test: unit
 	$(MAKE) pack

@@ -28,3 +28,24 @@ mtu_size = 1275
 keep_alive = 1000
 # Answer pings from outside the game, such as those of server lists.
 allow_pings = true
+
+# Accept Plasmo Voice 2.x on the same UDP port as Simple Voice Chat.
+enable_plasmo = true
+# Let audible proximity speech trigger sculk sensors and wardens.
+enable_sculk = false
+sculk_threshold_db = -30.0
+sculk_sneaking = true
+sculk_event = "minecraft:eat"
+# Add "groups" or "broadcast" to let private or distant speech reveal a player's position.
+sculk_activations = ["proximity", "priority", "whisper"]
+# Show an icon where a spectator speaks on Plasmo Voice.
+spectator_icon = true
+# Allow whispers. Plasmo uses this percentage of the selected proximity distance.
+# Simple Voice Chat uses whisper_distance above.
+enable_whisper = true
+whisper_percent = 50
+# Operators can speak farther away or broadcast to a radius, world or server.
+enable_priority = true
+priority_distance = 128
+priority_default_distance = 48
+enable_broadcast = true

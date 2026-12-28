@@ -1,12 +1,10 @@
-With Phonolite, players who have the [Simple Voice Chat](https://modrinth.com/plugin/simple-voice-chat) mod can talk to each other on your server. Players without it can join and play as before.
+Players with [Simple Voice Chat](https://modrinth.com/plugin/simple-voice-chat) or [Plasmo Voice](https://modrinth.com/mod/plasmo-voice) can talk to each other on one Calcite server. Each player needs just one of the mods. Players without a voice mod can still join.
 
-- Players hear each other by distance, and whispers carry less far.
-- Players can make groups, with a password if they like, and talk to each other from anywhere.
-- Voice is encrypted between each player and the server.
-- `/voicechat test` measures a player's connection.
+- Hear nearby players by distance and direction, or whisper to someone close.
+- Use `/groups` to talk across worlds. Invite players, add a password or restrict a group to a permission.
+- Operators can extend their speaking range or broadcast to a radius, a world or the whole server.
+- Enable spectator speech and sculk reactions in `plugins/voicechat/config.toml`.
 
-The plugin takes clients with Simple Voice Chat 2.6 and 2.7.
+Both mods use UDP port 24454 by default. Open it in your firewall. Behind a proxy or tunnel, set `voice_host` to an address that reaches the server's UDP port. Phonolite encrypts voice between each player and the server.
 
-Voice needs a UDP port of its own, 24454 by default. Open it in your firewall. Behind a proxy or a tunnel, set `voice_host` in `plugins/voicechat/config.toml` to an address that reaches the server itself.
-
-This is a native plugin. It isn't made by the author of Simple Voice Chat.
+This native plugin is independent of the Simple Voice Chat and Plasmo Voice projects.

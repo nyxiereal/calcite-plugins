@@ -3,7 +3,7 @@ name = "voicechat"
 version = "0.1.1"
 edition.workspace = true
 license = "GPL-3.0-only"
-description = "Simple Voice Chat support for Calcite Minecraft servers"
+description = "Simple Voice Chat and Plasmo Voice for Calcite"
 repository.workspace = true
 publish.workspace = true
 
@@ -12,9 +12,13 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 calcite_nbt = { path = "../../crates/nbt" }
+aes = "0.8"
 aes-gcm = "0.10"
+cbc = "0.1"
 hmac = "0.12"
+opus-decoder = "0.1.1"
 rand = "0.9"
+rsa = { version = "0.9", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 socket2 = { version = "0.6", features = ["all"] }

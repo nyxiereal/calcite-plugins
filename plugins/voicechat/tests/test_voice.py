@@ -12,11 +12,14 @@ import uuid
 from pathlib import Path
 
 from mc import Bot, Server, nbt, varint, wait
+from plasmo import Plasmo
 from svc import ALIVE, AUTHENTICATE, GROUP, MIC, PLACE, PLAYER, Voice, hears
 
 ROOT = Path(__file__).resolve().parent.parent
 LAB = Path(os.environ.get("LAB", ROOT / "build" / "lab"))
 BUNDLE = Path(os.environ["BUNDLE"])
+# One 20 ms Opus frame of a 440 Hz tone.
+TONE = bytes.fromhex("08 84 e4 75 be cb a7 82 e9 c9 9e 01 b4 a3 be e2 f5 9f e0 14 9c 17 b3 ea 48")
 PING = uuid.UUID("58bc9ae9-c7a8-45e4-a11c-efbb67199425")
 
 
@@ -39,6 +42,11 @@ class Lab:
         bot = Voice(self.port, name, version, **how)
         self.bots.append(bot)
         return bot.up() if up else bot
+
+    def plasmo(self, name):
+        bot = Plasmo(self.port, name)
+        self.bots.append(bot)
+        return bot.up()
 
     def plain(self, name):
         bot = Bot(self.port, name)
@@ -361,6 +369,8 @@ def hostile():
             for _ in range(60):
                 b.payload(f"voicechat:{channel}", rng.randbytes(rng.randrange(0, 60)))
         time.sleep(1)
+        # Random state packets can be valid. Turn the microphone back on before speaking.
+        b.set_state(False)
         assert not b.kicked, b.kicked
         floods = lab.bot("Flood")
         lab.place(Flood=0)
@@ -374,7 +384,190 @@ def hostile():
         assert a.connected.is_set()
 
 
-SCENARIOS = [talking, spectators, groups, commands, versions, late_channels, timeouts, reloads, restart, fresh, port_in_use, hostile]
+def mixed():
+    with Lab("mixed", 26220) as lab:
+        a, b = lab.bot("Ann"), lab.bot("Bob", 21)
+        c, d = lab.plasmo("Cid"), lab.plasmo("Dan")
+        assert c.key != d.key and c.server_id == d.server_id
+        assert c.activations == {"proximity", "whisper", "groups"}, c.activations
+        lab.place(Ann=0, Bob=8, Cid=10, Dan=16)
+        for speaker in [a, b, c, d]:
+            heard = hears(speaker, a, b, c, d)
+            assert len(heard) == 3, (speaker.name, heard)
+            for listener in [c, d]:
+                if listener != speaker:
+                    source = heard[listener.name]["source"]
+                    wait(lambda: source in listener.sources)
+                    assert listener.sources[source][:2] == ("PLAYER", speaker.uuid)
+
+        def state():
+            return b.states[uuid.UUID(bytes=c.uuid)]
+
+        c.payload("plasmo:voice/v2", bytes([11, 0, 1]))
+        wait(lambda: state()["muted"])
+        assert not hears(c, a, b, d) and hears(a, c)
+        c.payload("plasmo:voice/v2", bytes([11, 1, 0]))
+        wait(lambda: state()["disabled"])
+        assert not hears(c, a, b, d) and not hears(a, c)
+        c.payload("plasmo:voice/v2", bytes([11, 0, 0]))
+        wait(lambda: not state()["disabled"])
+        a.speak(TONE)
+        wait(lambda: any(sound["audio"] == TONE for sound in c.sounds))
+        full = os.urandom(1275)
+        c.speak(full)
+        wait(lambda: all(any(sound["audio"] == full for sound in bot.sounds) for bot in [a, b, d]))
+        a.speak(b"")
+        wait(lambda: c.ends)
+        c.speak(b"")
+        wait(lambda: any(sound["audio"] == b"" for sound in a.sounds))
+        lab.place(Bob=70, Dan=80)
+        assert not hears(c, a, b, d, distance=5)
+        assert not hears(c, a, b, d, line="whisper")
+        c.speak(b"update", distance=32)
+        wait(lambda: any(sound["audio"] == b"update" for sound in a.sounds))
+        assert hears(c, a, b, d, line="whisper")["Ann"]["distance"] == 16
+        wait(lambda: c.preview == 16)
+        assert not hears(c, a, b, d, line="priority", distance=128)
+        assert not hears(c, a, b, d, line="broadcast")
+        assert hears(a, c, whispering=True)["Cid"]["distance"] == 24
+        c.command("groups create name: Miners password: rock")
+        said(c, "Created voice group")
+        group = wait(lambda: next(iter(a.groups), None))
+        b.join(group, "no")
+        wait(lambda: b.wrong)
+        b.join(group, "rock")
+        wait(lambda: b.group == group)
+        wait(lambda: c.members == {"Bob", "Cid"})
+        assert not d.members
+        assert list(hears(c, a, b, d, line="groups")) == ["Bob"]
+        sound = hears(b, a, c, d)["Cid"]
+        wait(lambda: sound["source"] in c.sources)
+        assert c.sources[sound["source"]][:2] == ("DIRECT", b.uuid)
+        old = c.key
+        lab.server.run("plugin reload voicechat")
+        wait(lambda: c.configs == 2 and b.secrets == 2 and b.connected.is_set(), 12)
+        assert old != c.key and list(hears(c, a, b, d, line="groups")) == ["Bob"]
+        wait(lambda: c.members == {"Bob", "Cid"})
+        c.command("groups ban Bob")
+        wait(lambda: b.group is None and c.members == {"Cid"})
+        assert not hears(c, a, b, d, line="groups")
+
+
+def activations():
+    with Lab("activations", 26230, "spectator_interaction = true\nenable_sculk = true") as lab:
+        a, b, c = lab.bot("Ann"), lab.plasmo("Bob"), lab.bot("Cid", 21)
+        lab.place(Ann=0, Bob=10, Cid=100)
+        lab.server.run("op Bob")
+        lab.server.run("op Ann")
+        wait(lambda: b.packets.count(19) == 2)
+        assert sorted(hears(b, a, c, line="priority", distance=500)) == ["Ann", "Cid"]
+        a.command("voicechat priority 120")
+        said(a, "uses priority")
+        assert hears(a, b, c)["Bob"]["distance"] == 120
+        a.command("voicechat normal")
+        said(a, "priority are off")
+        a.command("vbc server")
+        said(a, "microphone now broadcasts")
+        assert hears(a, b, c)["Cid"]["kind"] == GROUP
+        a.command("vbc off")
+        said(a, "Broadcast and priority are off")
+        a.command("vbc server")
+        wait(lambda: sum("microphone now broadcasts" in str(m) for m in a.system) == 2)
+        a.create("Private")
+        wait(lambda: a.group)
+        assert not hears(a, b, c)
+        a.command("voicechat priority")
+        said(a, "Leave your voice group")
+        a.leave()
+        wait(lambda: not a.group)
+        assert list(hears(a, b, c)) == ["Bob"]
+        b.command("vbc range 12")
+        said(b, "Broadcast activation")
+        assert list(hears(b, a, c, line="broadcast")) == ["Ann"]
+        lab.server.run("execute in minecraft:the_nether run tp Cid 0 90 0", "Teleported Cid")
+        b.command("vbroadcast world minecraft:the_nether")
+        wait(lambda: sum("Broadcast activation" in str(m) for m in b.system) == 2, why=lambda: str(b.system))
+        assert list(hears(b, a, c, line="broadcast")) == ["Cid"]
+        b.command("vbc server")
+        wait(lambda: sum("Broadcast activation" in str(m) for m in b.system) == 3)
+        assert sorted(hears(b, a, c, line="broadcast")) == ["Ann", "Cid"]
+        a.command("groups create name: Staff permissions: voicechat.admin")
+        wait(lambda: a.group)
+        b.command("groups join Staff")
+        wait(lambda: b.members == {"Ann", "Bob"})
+        lab.server.run("deop Bob")
+        wait(lambda: b.packets.count(20) == 2 and not b.members)
+        assert not hears(a, b, c)
+        a.leave()
+        wait(lambda: not a.group)
+        assert not hears(b, a, c, line="broadcast")
+        lab.server.run("gamemode spectator Ann", "Spectator")
+        time.sleep(0.2)
+        source = hears(a, b)["Bob"]["source"]
+        wait(lambda: b.sources.get(source, [None])[0] == "STATIC")
+        lab.server.run("spectate Bob Ann")
+        lab.place(Bob=100)
+        assert hears(a, b)["Bob"]["source"] == source
+        wait(lambda: b.positions[source][0] == 100.5)
+
+
+def vibrations():
+    with Lab("vibrations", 26240, "enable_sculk = true") as lab:
+        a, b = lab.bot("Ann"), lab.plasmo("Bob")
+        lab.server.run("fill -10 -1 -10 10 -1 10 stone")
+        lab.place(Ann=0, Bob=1)
+        lab.server.run("setblock 2 0 0 minecraft:sculk_sensor")
+        lab.server.run("summon minecraft:warden 4 0 2")
+        time.sleep(2)
+        a.create("Quiet")
+        wait(lambda: a.group)
+        a.speak(TONE)
+        time.sleep(0.35)
+        lab.server.run("execute if block 2 0 0 minecraft:sculk_sensor[sculk_sensor_phase=inactive] run say resting", "resting")
+        b.speak(TONE)
+        wait(lambda: any(sound["audio"] == TONE for sound in a.sounds))
+        time.sleep(0.4)
+        lab.server.run("execute if block 2 0 0 minecraft:sculk_sensor[sculk_sensor_phase=active] run say shaking", "shaking")
+        suspects = lab.server.run("data get entity @e[type=warden,limit=1] anger", "suspects")
+        assert ", ".join(map(str, struct.unpack(">4i", b.uuid))) in suspects, suspects
+
+
+def persistent():
+    lab = Lab("persistent", 26250)
+    with lab:
+        a, b = lab.bot("Ann"), lab.plasmo("Bob")
+        server_id = b.server_id
+        lab.server.run("groups create name: Hikers persistent: true password: rock", "Created voice group")
+        group = wait(lambda: next(iter(a.persistent), None))
+        b.command("groups join Hikers rock")
+        said(b, "join_successful")
+        a.join(group, "rock")
+        wait(lambda: a.group)
+    lab.bots.clear()
+    with lab:
+        a, b = lab.bot("Ann"), lab.plasmo("Bob")
+        assert b.server_id == server_id and group in a.persistent
+        lab.place(Ann=0, Bob=500)
+        assert list(hears(b, a, line="groups")) == ["Ann"]
+        assert list(hears(a, b)) == ["Bob"]
+
+
+def switches():
+    with Lab("switches", 26260, "enable_whisper = false\nenable_groups = false\nenable_priority = false\nenable_broadcast = false") as lab:
+        a, b = lab.bot("Ann"), lab.plasmo("Bob")
+        lab.place(Ann=0, Bob=1)
+        assert b.activations == b.lines == {"proximity"}
+        assert not hears(a, b, whispering=True)
+        for line in ["broadcast", "priority", "whisper", "groups"]:
+            assert not hears(b, a, line=line)
+        assert list(hears(b, a)) == ["Ann"]
+        lab.settings.write_text(lab.settings.read_text().replace("enable_plasmo = true", "enable_plasmo = false"))
+        lab.server.run("plugin reload voicechat")
+        wait(lambda: a.secrets == 2 and a.connected.is_set())
+        assert not hears(b, a) and not hears(a, b)
+
+
+SCENARIOS = [vibrations, persistent, switches, mixed, activations, talking, spectators, groups, commands, versions, late_channels, timeouts, reloads, restart, fresh, port_in_use, hostile]
 
 if __name__ == "__main__":
     failed = []
