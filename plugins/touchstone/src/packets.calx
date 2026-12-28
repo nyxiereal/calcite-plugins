@@ -39,7 +39,13 @@ impl Part for Packets {
 
     fn part_route(token: u64, kind: u32, target: u64, data: List<u8>, part_targets: mut PartTargets) -> i32? {
         if kind != CALL_KIND_PACKET { return none }
-        for id in [END, DATA, MOTION, ACTION, PONG, POSITION, RESPAWN, LOGIN] {
+        // Only client_tick_end has an empty body. Avoid decoding the subscription
+        // table on every tick for every player.
+        if data.is_empty() {
+            if let err(e) = observe(NetCtx { token: token }, END, data) { return some(e.code) }
+            return some(0)
+        }
+        for id in [DATA, MOTION, ACTION, PONG, POSITION, RESPAWN, LOGIN] {
             if part_targets.matches("wire{id}", target) {
                 if let err(e) = observe(NetCtx { token: token }, id, data) { return some(e.code) }
                 return some(0)
@@ -129,6 +135,7 @@ fn observe(ctx: NetCtx, id: u32, data: List<u8>) ! AbiError {
     } else if id == POSITION or id == RESPAWN {
         state[8] = 0
         try notify(ctx, con, [CLEAR])
+        if id == RESPAWN { try notify(ctx, con, [HAND, 0]) }
     } else {
         var at: usize = 0
         if varint(data, mut at) != some(i32_be(state, 0)) { return }

@@ -571,8 +571,9 @@ fn using_items(rig: mut Rig, boss: usize, c: usize, alerts: bool) {
             assert(not beat(mut rig, c, mut w))
         }
         clean(mut rig, boss, "walking slowly with {name} in the {slot}", 0)
-        let refused = run(mut rig, c, mut w, 10, false, false)
+        let refused = run(mut rig, c, mut w, if name == "shield" { 80 } else { 10 }, false, false)
         caught(mut rig, boss, "full speed with {name} in the {slot}", "noslow")
+        if not alerts and name == "shield" { assert(refused >= 10, "only {refused} refusals in 80 ticks") }
         assert((refused == 0) == alerts, "noslow refused {refused}, alerts {alerts}")
         seq += 1
         rig.send(c, packet(ServerboundPlayerAction { action: 5, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: seq }, State.Play))
@@ -581,12 +582,25 @@ fn using_items(rig: mut Rig, boss: usize, c: usize, alerts: bool) {
         clean(mut rig, boss, "sprinting after releasing {name}", back)
         rig.console("item replace entity Steve weapon.{slot} with air")
     }
+    var swapped = put(mut rig, c, 32.5, -60.0, 0.5)
+    rig.console("item replace entity Steve hotbar.1 with stick")
+    rig.console("item replace entity Steve weapon.mainhand with shield")
+    rig.send(c, use_item(seq + 1, 0.0f32, 0.0f32))
+    rig.tick_n(4)
+    rig.send(c, packet(ServerboundSetCarriedItem { slot: 1i16 }, State.Play))
+    rig.tick_n(2)
+    let back = run(mut rig, c, mut swapped, 15, false, false)
+    clean(mut rig, boss, "walking after changing slots", back)
+    rig.send(c, packet(ServerboundSetCarriedItem { slot: 0i16 }, State.Play))
+    rig.tick_n(2)
+    rig.console("item replace entity Steve weapon.mainhand with air")
 }
 
 fn blows(rig: mut Rig, boss: usize, c: usize) {
     let names = packet_names(State.Play, Bound.Clientbound)
     rig.console("summon zombie 16.5 -60 3.5 \{NoAI:1b,Tags:[\"foe\"]\}")
     for mode in ["take", "wall", "unconfirmed", "ignore"] {
+        var reapplied = false
         if mode == "wall" { rig.console("fill 16 -60 -1 16 -58 -1 stone") }
         for _ in 0..2 {
             var w = put(mut rig, c, 16.5, -60.0, 0.35)
@@ -604,6 +618,7 @@ fn blows(rig: mut Rig, boss: usize, c: usize) {
             }
             faults(mut rig)
             assert(seen, "no knockback ping")
+            rig.clients[c].play_bytes = some([])
             if mode == "take" {
                 w.vz = -0.4
                 w.vy = 0.4
@@ -615,7 +630,13 @@ fn blows(rig: mut Rig, boss: usize, c: usize) {
                     rig.tick()
                 }
             }
+            for (id, payload) in rig.clients[c].play_bytes.take()! {
+                if names[usize.wrap(id)] != "set_entity_motion" { continue }
+                var r = Reader.new(payload.copy())
+                if r.varint()! == rig.clients[c].id and r.rest().len() == 6 { reapplied = true }
+            }
         }
+        assert(reapplied == (mode == "ignore"), "unexpected velocity response for {mode}")
         if mode == "ignore" { caught(mut rig, boss, "ignoring knockback", "knockback") }
         else { clean(mut rig, boss, mode, 0) }
         rig.console("fill 16 -60 -1 16 -58 -1 air")
@@ -635,10 +656,11 @@ fn fights(rig: mut Rig, boss: usize, c: usize, target: usize) {
     clean(mut rig, boss, "hitting what they look at", 0)
 
     for _ in 0..8 {
-        look(mut rig, c, mut w, 180.0, 0.0)
-        rig.tick_n(3)
+        look(mut rig, c, mut w, -120.0, 0.0)
+        look(mut rig, c, mut w, -60.0, 0.0)
         rig.send(c, packet(ServerboundAttack { entity_id: id }, State.Play))
         look(mut rig, c, mut w, 0.0, 0.0)
+        for i in 1..4 { look(mut rig, c, mut w, f64(i) * 50.0, 0.0) }
         rig.tick_n(3)
     }
     clean(mut rig, boss, "attacking immediately before turning", 0)
@@ -646,10 +668,62 @@ fn fights(rig: mut Rig, boss: usize, c: usize, target: usize) {
     for _ in 0..12 { hit(mut rig, c, id) }
     caught(mut rig, boss, "hitting what's behind them", "aim")
 
+    // The nearest corner is in range, but the diagonal ray enters beyond three blocks.
+    _ = put(mut rig, target, 103.05, -60.0, 2.75)
+    look(mut rig, c, mut w, -45.0, 0.0)
+    for _ in 0..8 { hit(mut rig, c, id) }
+    caught(mut rig, boss, "hitting a far side past three blocks", "reach")
+
     _ = put(mut rig, target, 100.5, -60.0, 5.6)
     look(mut rig, c, mut w, 0.0, 0.0)
     for _ in 0..12 { hit(mut rig, c, id) }
     caught(mut rig, boss, "hitting from 4.8 blocks", "reach")
+
+    _ = put(mut rig, target, 100.5, -60.0, 3.0)
+    rig.console("item replace entity Steve weapon.mainhand with diamond_spear")
+    for d in [4.75, 4.85] {
+        for _ in 0..4 {
+            // The near side of the target is at 2.7.
+            w = put(mut rig, c, 100.5, -60.0, 2.7 - d - 0.28 * 6.0)
+            rig.tick_n(30)
+            for _ in 0..5 {
+                w.z += 0.28
+                _ = beat(mut rig, c, mut w)
+            }
+            w.z += 0.28
+            rig.send_fast(c, packet(ServerboundMovePlayerPosRot { x: w.x, y: w.y, z: w.z, y_rot: 0.0f32, x_rot: 0.0f32, flags: 1u8 }, State.Play))
+            rig.send_fast(c, packet(ServerboundPlayerAction { action: STAB, pos: BlockPos { x: 0, y: 0, z: 0 }, direction: 0u8, sequence: 0 }, State.Play))
+            rig.send_fast(c, packet(ServerboundClientTickEnd {}, State.Play))
+            advance(mut rig, 2)
+        }
+        clean(mut rig, boss, "four spear stabs at a sprint from {d}", 0)
+    }
+    rig.console("item replace entity Steve weapon.mainhand with air")
+    // Spear to sword and a click in one client tick, from 4 blocks.
+    rig.console("item replace entity Steve hotbar.0 with diamond_spear")
+    rig.console("item replace entity Steve hotbar.1 with diamond_sword")
+    for _ in 0..4 {
+        rig.send(c, packet(ServerboundSetCarriedItem { slot: 0i16 }, State.Play))
+        w = put(mut rig, c, 100.5, -60.0, -1.3)
+        rig.tick_n(30)
+        rig.send_fast(c, packet(ServerboundSetCarriedItem { slot: 1i16 }, State.Play))
+        rig.send_fast(c, packet(ServerboundAttack { entity_id: id }, State.Play))
+        rig.send_fast(c, packet(ServerboundClientTickEnd {}, State.Play))
+        advance(mut rig, 3)
+    }
+    clean(mut rig, boss, "spear to sword swap at 4 blocks", 0)
+    rig.send(c, packet(ServerboundSetCarriedItem { slot: 0i16 }, State.Play))
+    rig.tick_n(2)
+    rig.console("item replace entity Steve weapon.mainhand with stick[attribute_modifiers=[\{type:luck,amount:1.0,operation:add_value,id:'a:b'\}]]")
+    w = put(mut rig, c, 0.5, -60.0, 0.5)
+    rig.tick_n(45)
+    for _ in 0..30 {
+        w.y += 0.3
+        w.ground = false
+        _ = beat(mut rig, c, mut w)
+    }
+    caught(mut rig, boss, "flying with a luck modifier in hand", "fly")
+    rig.console("item replace entity Steve weapon.mainhand with air")
 }
 
 fn builds(rig: mut Rig, boss: usize, c: usize) {

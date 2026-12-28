@@ -2,7 +2,7 @@ Touchstone catches players who fly, speed, reach too far, hit without looking, o
 
 Calcite already refuses what vanilla refuses. Touchstone checks what vanilla lets through. It works out how far vanilla's own client could have moved in each tick, with the player's effects, gear and surroundings counted in. A move past that is refused, and staff see an alert in chat.
 
-- **Movement.** Speed, flight, walking on water or air, falls without damage and moving too fast while using an item and a client clock that runs too fast.
+- **Movement.** Touchstone checks for speed, flight, walking on water or air, falls without damage and clients that run too fast. It also checks for full-speed movement while using items.
 - **Boats.** Stops a boat or raft that rises too high after one wind charge. Neither rider gets a penalty.
 - **Fighting.** Hits beyond weapon reach, attacks without looking and repeated failures to take knockback.
 - **Blocks.** Placing and breaking without looking.

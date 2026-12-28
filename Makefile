@@ -1,6 +1,6 @@
 # `make setup` once, then `make test-timber` or `make test` for every plugin. Each plugin's folder
 # has a Makefile of its own with the same targets.
-PLUGINS := $(notdir $(wildcard plugins/*))
+PLUGINS := $(patsubst plugins/%/plugin.toml,%,$(wildcard plugins/*/plugin.toml))
 
 JOBS ?= $(shell nproc 2>/dev/null || sysctl -n hw.ncpu)
 

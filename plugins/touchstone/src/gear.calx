@@ -16,6 +16,7 @@ pub struct Limits {
     pub lift: f64 = 0.0
     pub step: f64 = 0.6
     pub reach: f64 = 3.0
+    pub ranged: bool = false
     pub margin: f64 = 0.0
     pub block_reach: f64 = 4.5
     /// Gliding, or able to fly: neither walks by the rules of `motion`.
@@ -107,6 +108,16 @@ fn custom(item: LinkedMap<String, Tag>) -> bool {
     return c.contains("minecraft:attribute_modifiers") or c.contains("minecraft:attack_range")
 }
 
+pub fn weapon(stack: LinkedMap<String, Tag>) -> (f64, f64)? {
+    let parts = get(stack, "components")
+    if parts.contains("minecraft:attack_range") {
+        let range = get(parts, "minecraft:attack_range")
+        return some((number(range, "max_reach") ?? 3.0, number(range, "hitbox_margin") ?? 0.3))
+    }
+    if text(stack, "id").ends_with("_spear") and not parts.contains("!minecraft:attack_range") { return some((4.5, 0.125)) }
+    return none
+}
+
 pub fn lunge_of(stack: LinkedMap<String, Tag>) -> f64 {
     if not text(stack, "id").ends_with("_spear") { return 0.0 }
     return 0.458 * enchanted(stack, "minecraft:lunge")
@@ -149,16 +160,11 @@ pub fn limits_of(data: LinkedMap<String, Tag>) -> Limits {
     for stack in rows(data, "Inventory") {
         if number(stack, "Slot") == some(selected) {
             hands.push(stack.copy())
-            let parts = get(stack, "components")
-            if parts.contains("minecraft:attack_range") {
-                let range = get(parts, "minecraft:attack_range")
-                out.reach = number(range, "max_reach") ?? 3.0
-                out.margin = number(range, "hitbox_margin") ?? 0.3
-            } else if text(stack, "id").ends_with("_spear") and not parts.contains("!minecraft:attack_range") {
-                out.reach = 4.5
-                out.margin = 0.125
+            if let (reach, margin) = weapon(stack) {
+                out.ranged = true
+                out.reach = reach
+                out.margin = margin
             }
-            if parts.contains("minecraft:attribute_modifiers") { out.odd = true }
             if out.impulse_ticks > 0 { out.lunge = lunge_of(stack) }
             break
         }
