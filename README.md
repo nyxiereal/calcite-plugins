@@ -11,7 +11,7 @@ Plugins for [Calcite](https://calcitemc.com), a Minecraft server written from sc
 | <img src="plugins/discord_bridge/art/icon.png" alt="" width="48"> | [Causeway Discord Bridge](plugins/discord_bridge) | Chat between Minecraft and Discord | `discord_bridge` |
 | <img src="plugins/touchstone/art/icon.png" alt="" width="48"> | [Touchstone](plugins/touchstone) | Anti-cheat for survival servers | `touchstone` |
 | <img src="plugins/vivecraft/art/icon.png" alt="" width="48"> | [Doublespar for Vivecraft](plugins/vivecraft) | VR players with real hands, bows and crawling | `vivecraft` |
-| <img src="plugins/aragonite/art/icon.png" alt="" width="48"> | [Aragonite](plugins/aragonite) | Worlds in about a sixth of the space. Experimental, and no Calcite release can run it yet | `aragonite` |
+| <img src="plugins/aragonite/art/icon.png" alt="" width="48"> | [Aragonite](plugins/aragonite) | Worlds in about a quarter of the space. Experimental, and no Calcite release can run it yet | `aragonite` |
 
 Install one with `/plugin install <ID>` in the server's console once the [store](https://calcitemc.com/plugins) lists it, or take its `.calcite` file from the [releases](https://github.com/nyxiereal/calcite-plugins/releases) and put it in `plugins/`.
 

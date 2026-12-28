@@ -1,4 +1,4 @@
-Aragonite keeps a world's chunks, entities and points of interest in its own files, which take about a sixth of the space of vanilla's region files. Every record comes back byte for byte as the server saved it.
+Aragonite keeps a world's chunks, entities and points of interest in its own files, taking about a quarter of the space of vanilla zlib region files and less than a fifth of LZ4 region files. Every record comes back byte for byte as the server saved it.
 
 **It's experimental.** It has only kept test worlds so far. Keep a backup of any world you give it, made with the server stopped.
 

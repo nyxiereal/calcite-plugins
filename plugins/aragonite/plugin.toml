@@ -5,14 +5,14 @@ api_version = "1.27"
 capabilities = ["providers", "dynamic_worlds"]
 
 [directory]
-summary = "Experimental storage that keeps worlds in about a sixth of the space of region files"
+summary = "Experimental storage that keeps worlds in about a quarter of the space of vanilla region files"
 category = "world"
 tags = ["storage", "worlds", "compression", "zstd", "disk"]
 homepage = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/aragonite"
 source = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/aragonite"
 issues = "https://github.com/nyxiereal/calcite-plugins/issues"
 license = "GPL-3.0-only"
-notes = "The plugin moved to the calcite-plugins repository. Nothing in it changed."
+notes = "Storage format 2: columnar NBT and 3D rANS pack codec, write buffering, and 128 MB unpacked cache."
 description_file = "assets/description.md"
 
 [[directory.compatibility]]

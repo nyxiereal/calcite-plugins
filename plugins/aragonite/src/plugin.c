@@ -8,7 +8,7 @@
 #include <string.h>
 #include <time.h>
 
-enum { FORMAT = 1, OPEN = 0, CLOSE, READ, SAVE, DELETE, FLUSH, PRESENCE, SCAN, AHEAD = 10, PLAN, WORK, FINISH, OFFERS_JOBS = 2, PIECE = 8 << 20, MOST = 16 << 20 };
+enum { FORMAT = 2, OPEN = 0, CLOSE, READ, SAVE, DELETE, FLUSH, PRESENCE, SCAN, AHEAD = 10, PLAN, WORK, FINISH, OFFERS_JOBS = 2, PIECE = 8 << 20, MOST = 16 << 20 };
 #define NEEDS 0x1001bu /* ABI 1.27, the first with jobs */
 
 typedef struct Dimension {
@@ -21,9 +21,52 @@ typedef struct Dimension {
     size_t in_cap, out_cap;
 } Dimension;
 
-/* Held only around the list, never across a call to Calcite, which may not come back. */
+/* Held only around the lists, never across a call to Calcite, which may not come back. */
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static Dimension *dimensions;
+
+typedef struct WorkScratch {
+    struct WorkScratch *next;
+    uint8_t *in, *out;
+    size_t in_cap, out_cap;
+} WorkScratch;
+static WorkScratch *scratch_pool;
+static int scratch_count;
+
+static WorkScratch *scratch_acquire(void) {
+    WorkScratch *ws = NULL;
+    pthread_mutex_lock(&lock);
+    if (scratch_pool) { ws = scratch_pool; scratch_pool = ws->next; ws->next = NULL; scratch_count--; }
+    pthread_mutex_unlock(&lock);
+    return ws ? ws : calloc(1, sizeof *ws);
+}
+
+static void scratch_release(WorkScratch *ws) {
+    if (!ws) return;
+    int kept = 0;
+    if (ws->in_cap <= (4u << 20) && ws->out_cap <= (4u << 20)) {
+        pthread_mutex_lock(&lock);
+        if (scratch_count < 32) { ws->next = scratch_pool; scratch_pool = ws; scratch_count++; kept = 1; }
+        pthread_mutex_unlock(&lock);
+    }
+    if (!kept) { free(ws->in); free(ws->out); free(ws); }
+}
+
+__attribute__((destructor))
+static void plugin_cleanup(void) {
+    pthread_mutex_lock(&lock);
+    WorkScratch *ws = scratch_pool;
+    scratch_pool = NULL;
+    scratch_count = 0;
+    pthread_mutex_unlock(&lock);
+    while (ws) {
+        WorkScratch *next = ws->next;
+        free(ws->in);
+        free(ws->out);
+        free(ws);
+        ws = next;
+    }
+}
 
 static uint32_t get32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 static uint64_t get64(const uint8_t *p) { return get32(p) | (uint64_t)get32(p + 4) << 32; }
@@ -141,20 +184,21 @@ static int32_t open_store(uint64_t ctx, const uint8_t *in, uint32_t len) {
     return give(ctx, (const uint8_t[]){0, OFFERS_JOBS, 0, 0, 0}, 5);
 }
 
-static int32_t work(uint64_t ctx, const uint8_t *in, uint32_t len) {
+static int32_t work(uint64_t ctx, WorkScratch *ws, const uint8_t *in, uint32_t len) {
     AgBytes made;
     if (len < 12 || get32(in + 8) != len - 12) return -1;
-    if (ag_job_work(in + 12, len - 12, &made) || made.len > MOST) { free(made.data); return give_failure(ctx, "the job can't be done"); }
-    uint8_t *out = malloc(made.len + 5);
+    /* Reserve 21 bytes so both the WORK reply (+5) and subsequent FINISH input (+21) fit in MOST. */
+    if (ag_job_work(in + 12, len - 12, &made) || made.len > MOST - 21) { free(made.data); return give_failure(ctx, "the job can't be done"); }
+    uint8_t *out = ws ? room(&ws->out, &ws->out_cap, made.len + 5) : malloc(made.len + 5);
     int32_t code = -1;
     if (out) {
         out[0] = 0;
         set32(out + 1, (uint32_t)made.len);
         memcpy(out + 5, made.data, made.len);
+        code = give(ctx, out, 5 + made.len);
     }
     free(made.data);
-    if (out) code = give(ctx, out, 5 + (size_t)get32(out + 1));
-    free(out);
+    if (!ws) free(out);
     return code;
 }
 
@@ -212,7 +256,11 @@ static int32_t plan(Dimension *d, int upkeep) {
     uint64_t id = ag_store_plan(d->store, upkeep, &job);
     if (id && job.len > MOST - 17) { free(job.data); ag_store_finish(d->store, id, NULL, 0); id = 0; job.data = NULL; job.len = 0; }
     uint8_t *out = room(&d->out, &d->out_cap, 17 + job.len);
-    if (!out) { free(job.data); return -1; }
+    if (!out) {
+        free(job.data);
+        if (id) ag_store_finish(d->store, id, NULL, 0);
+        return -1;
+    }
     out[0] = 0;
     set64(out + 1, id);
     set32(out + 9, 500);
@@ -220,7 +268,9 @@ static int32_t plan(Dimension *d, int upkeep) {
     if (job.len) memcpy(out + 17, job.data, job.len);
     size_t len = 17 + job.len;
     free(job.data);
-    return give(d->ctx, out, len);
+    int32_t rc = give(d->ctx, out, len);
+    if (rc < 0 && id) ag_store_finish(d->store, id, NULL, 0);
+    return rc;
 }
 
 static int32_t call(Dimension *d, const uint8_t *in, uint32_t len) {
@@ -295,12 +345,13 @@ CALCITE_V1_EXPORT int32_t calcite_v1_on_call(uint64_t ctx, uint32_t kind, uint64
         for (d = dimensions; d && d->handle != handle; d = d->next) {}
         pthread_mutex_unlock(&lock);
     }
-    uint8_t *own = NULL, *in = d ? room(&d->in, &d->in_cap, len) : (own = malloc(len));
+    WorkScratch *ws = d ? NULL : scratch_acquire();
+    uint8_t *in = d ? room(&d->in, &d->in_cap, len) : (ws ? room(&ws->in, &ws->in_cap, len) : NULL);
     int32_t code = -1;
     if (!in || calcite_v1_invocation_input(ctx, in, len) != (int32_t)len || get32(in) != 1) goto done;
     uint32_t op = get32(in + 4);
     if (op == OPEN) code = open_store(ctx, in, len);
-    else if (op == WORK) code = work(ctx, in, len);
+    else if (op == WORK) code = work(ctx, ws, in, len);
     else if (d) {
         d->ctx = ctx;
         if (op == CLOSE) {
@@ -312,6 +363,6 @@ CALCITE_V1_EXPORT int32_t calcite_v1_on_call(uint64_t ctx, uint32_t kind, uint64
         } else code = call(d, in, len);
     }
 done:
-    free(own);
+    scratch_release(ws);
     return code;
 }

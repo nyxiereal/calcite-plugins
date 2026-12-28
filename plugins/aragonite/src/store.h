@@ -3,7 +3,7 @@
  *
  * A region is one file, `r.X.Z.arag`, that's only added to. A save is a record of its own, compressed
  * fast. Once an area of 4 x 4 chunks has been quiet for a while its records are packed together, which
- * takes a fifth of the room, and once enough of a file is out of date it's written anew. */
+ * takes about a quarter of the room, and once enough of a file is out of date it's written anew. */
 #ifndef ARAGONITE_STORE_H
 #define ARAGONITE_STORE_H
 #include <stddef.h>

@@ -2,31 +2,42 @@
 
 # Aragonite
 
-Aragonite is a storage plugin for [Calcite](https://github.com/ellipog/calcite). It keeps a world's chunks, entities and points of interest in its own files, which take about a sixth of the space of vanilla's region files. Every record comes back byte for byte as the server saved it.
+Aragonite is a storage plugin for [Calcite](https://github.com/ellipog/calcite). It keeps a world's chunks, entities and points of interest in its own files, taking about a quarter of the space of vanilla zlib region files and less than a fifth of LZ4 region files. Every record comes back byte for byte as the server saved it.
 
-**Aragonite is experimental.** It has only kept test worlds so far, for hours at most. Keep a backup of any world you give it, made with the server stopped. The file format may still change, and a later version may need you to move the world to region files and back.
+**Aragonite is experimental.** It has only kept test worlds so far, for hours at most. Keep a backup of any world you give it, made with the server stopped. This version uses storage format 2, which cannot read packs from older format 1 test builds; move an older test world to Anvil with the earlier build first.
 
 It needs plugin ABI 1.27, which no Calcite release has yet. Until [ellipog/calcite#1917](https://github.com/ellipog/calcite/pull/1917) is merged and released, you have to build Calcite from that pull request.
 
 ## Sizes
 
-These are worlds this plugin has stored, measured on 26 December 2026 with Minecraft 26.4.1.
+Measured on a freshly generated three-dimension world (radius 1,000 blocks, 67,232 records) on Calcite with Minecraft 26.4.1.
 
-| World | Vanilla region files | Aragonite |
+| Storage | Disk size | Ratio vs vanilla zlib |
 | --- | --- | --- |
-| A server world of 67,152 records, all three dimensions | 433 MB | 73 MB |
+| Vanilla Anvil (LZ4) | 572.2 MB | 1.38x |
+| Vanilla Anvil (zlib-6) | 413.4 MB | 1.00x |
+| Aragonite (unpacked fresh saves) | 371.9 MB | 0.90x |
+| Aragonite (packed) | 101.1 MB | 0.24x (4.09x smaller) |
 
-| Terrain | Bytes for each chunk |
-| --- | --- |
-| Overworld | 1,555 to 2,028 |
-| Nether | 560 |
-| End | 58 to 197 |
+| Dimension / corpus | Bytes per record | Pack decode time (16 records, AVX2) |
+| --- | --- | --- |
+| Overworld | 2,082 | 2.61 ms |
+| Nether | 726 | 0.92 ms |
+| End | 92 | 0.25 ms |
+| Entities | 251 | 0.01 ms |
+| POI | 47 | <0.01 ms |
 
-A world that was played on for months has more block entities and more edits than these, so expect more bytes for each chunk there.
+A world played on for months has more block entities and edits than a freshly generated world, so expect larger chunks there.
 
 ## Speed
 
-One client that joins with a view distance of 32 has all its chunks in 3.6 s, and in 3.2 s from region files. With eight players flying at 30 blocks a second the median tick took 5.2 ms, and 4.4 ms with region files. New Overworld terrain is generated 9% slower, 2,873 chunks a second against 3,144.
+Measured on the same three-dimension world with Calcite:
+
+- **Join (view distance 32):** 3.21 s with Aragonite vs 3.17 s with Anvil (zlib-6 or LZ4).
+- **Spectator flight (~9,900 chunks streamed):** 855 ms total chunk load with Aragonite vs 872 ms with Anvil zlib-6 and 869 ms with Anvil LZ4; tick P99 is 15.4 to 16.4 ms vs 15.9 ms (zlib-6) and 17.2 ms (LZ4).
+- **Offline `aragonite pack`:** 1.94 s across all 108 regions (67,232 records).
+- **Offline `aragonite check`:** 0.56 s (~117,000 records per second).
+- **World generation:** 4.4 to 4.5 s vs 4.1 s for Anvil zlib-6 and 4.0 s for Anvil LZ4.
 
 ## Install
 
@@ -56,9 +67,9 @@ While Aragonite keeps the world, vanilla and tools that read region files can't 
 
 - Each region of 32 by 32 chunks is a file, `r.<x>.<z>.arag`, in the dimension's `storage/aragonite/` folder.
 - A save is compressed with zstd at once and added to the end of the file, with a checksum. A crash can only cut off the last saves, which Calcite's rescue journal has.
-- Chunks that haven't changed for a while are packed again, 16 at a time, by a codec made for them. It predicts each block from the blocks around it and stores how wrong the prediction was. The server's job threads do that, a few packs at a time.
+- Chunks that haven't changed for a while are packed again, 16 at a time, by a codec made for them. Non-voxel NBT is schema- and palette-deduplicated into columnar streams compressed with zstd, while block states, 4,096-cell biomes, light, and heightmaps use an L1-resident 3D predictor and 8-way interleaved rANS (AVX2-accelerated on x86-64). The server's job threads do that, a few packs at a time.
 - A region file with too much unused space is written anew beside the old one, which it then replaces.
-- When the server says which chunks it will read soon, their packs are unpacked ahead on the job threads. Unpacked chunks stay in a cache of up to 64 MB for each dimension.
+- When the server says which chunks it will read soon, their packs are unpacked ahead on the job threads. Unpacked chunks stay in a cache of up to 128 MB for each dimension (stored uncompressed for fast zero-copy reads when they fit).
 
 ## The tool
 

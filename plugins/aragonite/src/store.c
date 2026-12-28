@@ -2,6 +2,7 @@
 #include "codec.h"
 #include "../vendor/zstd.h"
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,7 +13,14 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 typedef int64_t i64;
 
-const AgSettings AG_DEFAULTS = {15000, 600000, (size_t)64 << 20, 1};
+const AgSettings AG_DEFAULTS = {15000, 600000, (size_t)128 << 20, -3};
+
+#ifndef AG_WBUF_FLUSH
+#define AG_WBUF_FLUSH (512 << 10)
+#endif
+#ifndef AG_LIST_WBUF_FLUSH
+#define AG_LIST_WBUF_FLUSH 4096
+#endif
 
 enum {
     SIDE = 32, SLOTS = SIDE * SIDE, AREAS = 64,
@@ -22,6 +30,10 @@ enum {
     ZSTD = 1, MODEL = 2, ZSTD_MANY = 3,
     NOTHING = 0, FRESH = 1, PACKED = 2, DELETED = 3, BAD = 4,
     MAX_REGIONS = 128, MAX_JOBS = 32, MAX_AHEAD = 4096,
+    CACHE_HT = 512,
+    WBUF_FLUSH = AG_WBUF_FLUSH,
+    LIST_WBUF_FLUSH = AG_LIST_WBUF_FLUSH,
+    MAX_POOLED_WORKERS = 32,
     PIECE = 8 << 20,
     BIGGEST = 64 << 20,
 };
@@ -38,6 +50,9 @@ typedef struct Region {
     struct Region *next;
     int x, z;
     u64 end, used;
+    u64 wbase;       /* disk offset where wbuf begins; logical file end is r->end = wbase + wlen */
+    u8 *wbuf;
+    size_t wlen, wcap;
     u32 chain;       /* the last record's hash, which the next one names */
     u8 dirty;        /* written to since the last flush */
     u8 unmarked;     /* flushed since the last write */
@@ -56,14 +71,16 @@ enum { WAITING = 128 };
 enum { JOB_DECODE = 1, JOB_PACK = 2 };
 
 typedef struct Unpacked {
-    struct Unpacked *next;
+    struct Unpacked *prev, *next;
+    struct Unpacked *hnext;
     int x, z, kind, area;
-    u64 at, used;
+    u64 at, used, cached_at;
     size_t size;
     u16 left;        /* slots nobody has read yet */
     u8 early;        /* decoded before anything asked for it */
+    u8 compressed;   /* 0 = raw records (zero-copy load), 1 = zstd-compressed per record */
     u32 from[16], len[16], raw[16];
-    u8 *data;        /* each record compressed alone, which takes a seventh of the memory and 30 us to undo */
+    u8 *data;
 } Unpacked;
 
 typedef struct {
@@ -86,7 +103,8 @@ struct AgStore {
     Region *regions;
     int open;
     u64 clock;
-    Unpacked *cache;
+    Unpacked *cache_head, *cache_tail;
+    Unpacked *cache_ht[CACHE_HT];
     size_t cached;
     Job jobs[MAX_JOBS];
     int njobs;
@@ -96,16 +114,95 @@ struct AgStore {
     Listed *list;
     u32 nlist, list_cap;
     u32 *list_index; u32 list_slots;
-    u64 list_end;
+    u64 list_end, list_wbase;
+    u8 *list_wbuf; size_t list_wlen, list_wcap;
     u8 list_dirty, list_ready;
     u32 sweep;
     u64 next_sweep;
+    u64 pack_paused_since;
     AgCodec *codec;
     ZSTD_CCtx *cctx;
     ZSTD_DCtx *dctx;
     u8 *buf; size_t buf_cap;
     u8 *raw; size_t raw_cap;
 };
+
+/* ---- reusable worker context pool for ag_job_work ---- */
+typedef struct Worker {
+    struct Worker *next;
+    AgCodec *codec;
+    ZSTD_DCtx *dctx;
+    ZSTD_CCtx *cctx;
+} Worker;
+
+static atomic_flag pool_lock = ATOMIC_FLAG_INIT;
+static Worker *pool_head;
+static int pool_count;
+
+static void pool_acquire_lock(void) {
+    while (atomic_flag_test_and_set_explicit(&pool_lock, memory_order_acquire)) {}
+}
+static void pool_release_lock(void) {
+    atomic_flag_clear_explicit(&pool_lock, memory_order_release);
+}
+
+static void worker_free(Worker *w) {
+    if (!w) return;
+    ag_codec_free(w->codec);
+    ZSTD_freeDCtx(w->dctx);
+    ZSTD_freeCCtx(w->cctx);
+    free(w);
+}
+
+static Worker *worker_acquire(void) {
+    Worker *w = NULL;
+    pool_acquire_lock();
+    if (pool_head) {
+        w = pool_head;
+        pool_head = w->next;
+        w->next = NULL;
+        pool_count--;
+    }
+    pool_release_lock();
+    if (w) return w;
+    w = calloc(1, sizeof *w);
+    if (!w) return NULL;
+    w->codec = ag_codec_new();
+    w->dctx = ZSTD_createDCtx();
+    w->cctx = ZSTD_createCCtx();
+    if (!w->codec || !w->dctx || !w->cctx) { worker_free(w); return NULL; }
+    return w;
+}
+
+static void worker_release(Worker *w) {
+    if (!w) return;
+    int kept = 0;
+    if (ag_codec_mem(w->codec) <= (16u << 20)) {
+        pool_acquire_lock();
+        if (pool_count < MAX_POOLED_WORKERS) {
+            w->next = pool_head;
+            pool_head = w;
+            pool_count++;
+            kept = 1;
+        }
+        pool_release_lock();
+    }
+    if (!kept) worker_free(w);
+}
+
+__attribute__((destructor))
+static void worker_pool_cleanup(void) {
+    pool_acquire_lock();
+    Worker *w = pool_head;
+    pool_head = NULL;
+    pool_count = 0;
+    pool_release_lock();
+    while (w) {
+        Worker *next = w->next;
+        worker_free(w);
+        w = next;
+    }
+}
 
 /* ---- bytes ---- */
 static u16 get16(const u8 *p) { return (u16)(p[0] | p[1] << 8); }
@@ -218,6 +315,16 @@ static void list_entry(u8 e[16], const Listed *l) {
     set32(e + 12, (u32)hash64(e, 12, 7));
 }
 
+static int drain_list(AgStore *s) {
+    if (!s->list_wlen) return AG_OK;
+    if (s->f.write(s->f.of, LIST, s->list_wbase, s->list_wbuf, s->list_wlen))
+        return fail(s, AG_FAILED, "can't write %s", LIST);
+    s->list_wbase += s->list_wlen;
+    s->list_wlen = 0;
+    s->list_dirty = 1;
+    return AG_OK;
+}
+
 static int list_read(AgStore *s) {
     if (s->list_ready) return AG_OK;
     i64 size = s->f.size(s->f.of, LIST);
@@ -238,12 +345,14 @@ static int list_read(AgStore *s) {
         at += n;
     }
     s->list_end = size > 0 ? (u64)size / 16 * 16 : 0;
+    s->list_wbase = s->list_end;
+    s->list_wlen = 0;
     s->list_dirty = s->list_end > 0; /* as `Region.unsure` */
     s->list_ready = 1;
     return AG_OK;
 }
 
-/* Says what a region has now, where that changed. */
+/* Says what a region has now, where that changed. Buffered until region drain or flush. */
 static int list_say(AgStore *s, Region *r, u8 kinds) {
     if (r->listed == kinds) return AG_OK;
     int code = list_read(s);
@@ -251,13 +360,24 @@ static int list_say(AgStore *s, Region *r, u8 kinds) {
     Listed *l = list_find(s, r->x, r->z);
     if (!l && !(l = list_add(s, r->x, r->z))) return fail(s, AG_FAILED, "out of memory");
     if (l->kinds != kinds) {
-        u8 e[16];
+        if (!room(&s->list_wbuf, &s->list_wcap, s->list_wlen + 16))
+            return fail(s, AG_FAILED, "out of memory");
         u8 was = l->kinds;
+        size_t prev_wlen = s->list_wlen;
+        u64 prev_end = s->list_end;
         l->kinds = kinds;
-        list_entry(e, l);
-        if (s->f.write(s->f.of, LIST, s->list_end, e, 16)) { l->kinds = was; return fail(s, AG_FAILED, "can't write %s", LIST); }
+        list_entry(s->list_wbuf + s->list_wlen, l);
+        s->list_wlen += 16;
         s->list_end += 16;
         s->list_dirty = 1;
+        if (s->list_wlen >= LIST_WBUF_FLUSH) {
+            if (drain_list(s)) {
+                l->kinds = was;
+                s->list_wlen = prev_wlen;
+                s->list_end = prev_end;
+                return AG_FAILED;
+            }
+        }
     }
     r->listed = kinds;
     return AG_OK;
@@ -265,13 +385,14 @@ static int list_say(AgStore *s, Region *r, u8 kinds) {
 
 /* Written anew once most of it is out of date. */
 static int list_shorten(AgStore *s) {
-    if (s->list_end < 1 << 16 || s->list_end / 16 < (u64)s->nlist * 4) return AG_OK;
+    if (s->list_wlen || s->list_end < 1 << 16 || s->list_end / 16 < (u64)s->nlist * 4) return AG_OK;
     size_t n = (size_t)s->nlist * 16;
     u8 *b = room(&s->buf, &s->buf_cap, n);
     if (!b) return AG_OK;
     for (u32 i = 0; i < s->nlist; i++) list_entry(b + i * 16, &s->list[i]);
     if (n > PIECE || s->f.replace(s->f.of, LIST, b, n)) return AG_OK;
     s->list_end = n;
+    s->list_wbase = n;
     s->list_dirty = 0;
     return AG_OK;
 }
@@ -356,7 +477,6 @@ static int read_region(AgStore *s, Region *r) {
     if (size < 0 || (u64)size > (u64)1 << 40) return fail(s, AG_FAILED, "can't read %s", name);
     if ((u64)size > SIZE_MAX / 2) return fail(s, AG_FAILED, "%s is too large", name);
     size_t n = (size_t)size;
-    /* Its own buffer, as a large file's shouldn't stay. */
     u8 *b = malloc(n + 1);
     if (!b) return fail(s, AG_FAILED, "out of memory");
     for (size_t at = 0; at < n; at += PIECE)
@@ -372,10 +492,9 @@ static int read_region(AgStore *s, Region *r) {
         at += HEADER + (size_t)len;
     }
     r->end = at;
+    r->wbase = at;
     r->chain = chain;
     if (at < n) {
-        /* Either a crash cut off what no flush had covered, which the server's journal has, or the disk lost
-         * something it had. A mark is only written once all before it is on the disk. */
         for (size_t i = at + 1; i + HEADER <= n; i++) {
             const u8 *h = b + i;
             if (h[0] != (MAGIC & 255) || !header_ok(h) || n - i - HEADER < get32(h + 8)) continue;
@@ -383,20 +502,19 @@ static int read_region(AgStore *s, Region *r) {
             if (h[4] == MARK && get64(h + 20) == hash64(h + HEADER, len, 0)) r->damaged = 1;
         }
         if (r->damaged) {
-            /* What's after it can still be read, and what's missing isn't taken for new. */
             for (size_t i = at + 1; i + HEADER <= n;) {
                 const u8 *h = b + i;
                 u32 len;
                 if (h[0] == (MAGIC & 255) && header_ok(h) && n - i - HEADER >= (len = get32(h + 8))) {
                     if (hash64(h + HEADER, len, 0) == get64(h + 20)) take(r, h, h + HEADER, i);
                     else if (lead(h, h + HEADER, len)) {
-                        /* Its revisions may be broken too, so none of them is offered. */
                         if (h[4] == SINGLE) r->slot[h[5]][get16(h + HEADER)].state = BAD;
                         else for (int j = 0; j < 16; j++) if (get16(h + HEADER) >> j & 1) r->slot[h[5]][slot_in(h[7], j)].state = BAD;
                     }
                     r->chain = get32(h + 28);
                     i += HEADER + (size_t)len;
                     r->end = i;
+                    r->wbase = i;
                 } else i++;
             }
             s->stats.corrupt++;
@@ -412,6 +530,7 @@ static int read_region(AgStore *s, Region *r) {
 static void drop_region(AgStore *s, Region **from) {
     Region *r = *from;
     *from = r->next;
+    free(r->wbuf);
     free(r);
     s->open--;
 }
@@ -429,11 +548,9 @@ static int region(AgStore *s, int x, int z, Region **out) {
     int code = list_read(s);
     if (code) return code;
     while (s->open >= MAX_REGIONS) {
-        /* The one used longest ago, of those with nothing to do. Failing that, one whose fresh records wait: the
-         * list says so, and it's come back to. */
         Region **pick = NULL, **second = NULL;
         for (Region **p = &s->regions; *p; p = &(*p)->next) {
-            if ((*p)->dirty || (*p)->jobs) continue;
+            if ((*p)->dirty || (*p)->jobs || (*p)->wlen) continue;
             second = p;
             if (!(*p)->waiting) pick = p;
         }
@@ -448,12 +565,13 @@ static int region(AgStore *s, int x, int z, Region **out) {
     code = read_region(s, r);
     if (code) { free(r); return code; }
     u64 now = s->f.now(s->f.of);
-    count_waiting(r, now > s->set.settle_ms ? now - s->set.settle_ms : 1);
+    count_waiting(r, 1);
     Listed *l = list_find(s, x, z);
     r->listed = l ? l->kinds : 0;
     r->used = ++s->clock;
     r->unsure = r->end > 0;
-    r->check = r->end ? 1 : 0; /* it may have been left with work to do */
+    /* Let reopened regions settle before background packing so login chunk streaming stays quiet. */
+    r->check = (r->waiting || r->end) ? now + s->set.settle_ms : 0;
     r->next = s->regions;
     s->regions = r;
     s->open++;
@@ -462,44 +580,92 @@ static int region(AgStore *s, int x, int z, Region **out) {
     return AG_OK;
 }
 
-/* Says that all before this is on the disk. */
-static int mark(AgStore *s, Region *r) {
+static int drain_region(AgStore *s, Region *r) {
+    if (!r->wlen) return AG_OK;
+    /* Keep regions.list ahead of any region data written to disk. */
+    if (drain_list(s)) return AG_FAILED;
     char name[48];
     name_of(name, r->x, r->z);
-    u8 m[HEADER];
-    header(m, r->end ? MARK : FIRST, 0, 0, 0, 0, 0, r->chain, m);
     r->dirty = 1;
-    if (s->f.write(s->f.of, name, r->end, m, HEADER)) return fail(s, AG_FAILED, "can't write %s", name);
+    if (s->f.write(s->f.of, name, r->wbase, r->wbuf, r->wlen))
+        return fail(s, AG_FAILED, "can't write %s", name);
+    r->wbase += r->wlen;
+    r->wlen = 0;
+    return AG_OK;
+}
+
+/* Says that all before this is on the disk. Buffered into wbuf. */
+static int mark(AgStore *s, Region *r) {
+    if (!r->wlen) r->wbase = r->end;
+    if (!room(&r->wbuf, &r->wcap, r->wlen + HEADER))
+        return fail(s, AG_FAILED, "out of memory");
+    u8 *m = r->wbuf + r->wlen;
+    header(m, r->end ? MARK : FIRST, 0, 0, 0, 0, 0, r->chain, m);
+    r->wlen += HEADER;
     r->end += HEADER;
     r->chain = get32(m + 28);
-    r->unmarked = 0;
-    return AG_OK;
-}
-
-/* Adds a record, whose body follows HEADER bytes left free in `b`. */
-static int append(AgStore *s, Region *r, int type, int kind, int codec, int area, u8 *b, u32 len, u32 raw, u64 *at) {
-    char name[48];
-    name_of(name, r->x, r->z);
-    u64 end = r->end;
-    u32 chain = r->chain;
-    if (r->unmarked || end == 0) {
-        if (mark(s, r)) return AG_FAILED;
-        end = r->end;
-        chain = r->chain;
-    }
-    header(b, type, kind, codec, area, len, raw, chain, b + HEADER);
-    /* Dirty even where it fails, as some of it may have been written. */
     r->dirty = 1;
-    if (s->f.write(s->f.of, name, end, b, HEADER + (size_t)len)) return fail(s, AG_FAILED, "can't write %s", name);
     r->unmarked = 0;
-    *at = end;
-    r->end = end + HEADER + len;
-    r->chain = get32(b + 28);
     return AG_OK;
 }
 
-/* Reads a record into `buf` and checks it. */
+/* Adds a record, whose body follows HEADER bytes left free in `b`. Buffered into wbuf up to WBUF_FLUSH. */
+static int append(AgStore *s, Region *r, int type, int kind, int codec, int area, u8 *b, u32 len, u32 raw, u64 *at) {
+    size_t prev_wlen = r->wlen;
+    u64 prev_wbase = r->wbase;
+    u64 prev_end = r->end;
+    u32 prev_chain = r->chain;
+    u8 prev_dirty = r->dirty;
+    u8 prev_unmarked = r->unmarked;
+
+    if (!r->wlen) r->wbase = r->end;
+    size_t extra = ((r->unmarked || r->end == 0) ? HEADER : 0) + HEADER + (size_t)len;
+    if (!room(&r->wbuf, &r->wcap, r->wlen + extra))
+        return fail(s, AG_FAILED, "out of memory");
+
+    if (r->unmarked || r->end == 0) {
+        u8 *m = r->wbuf + r->wlen;
+        header(m, r->end ? MARK : FIRST, 0, 0, 0, 0, 0, r->chain, m);
+        r->wlen += HEADER;
+        r->end += HEADER;
+        r->chain = get32(m + 28);
+    }
+    u64 rec_at = r->end;
+    header(b, type, kind, codec, area, len, raw, r->chain, b + HEADER);
+    memcpy(r->wbuf + r->wlen, b, HEADER + (size_t)len);
+    r->wlen += HEADER + (size_t)len;
+    r->end = rec_at + HEADER + len;
+    r->chain = get32(b + 28);
+    r->unmarked = 0;
+    *at = rec_at;
+
+    if (r->wlen >= WBUF_FLUSH) {
+        r->dirty = prev_dirty;
+        if (drain_region(s, r)) {
+            r->wlen = prev_wlen;
+            r->wbase = prev_wbase;
+            r->end = prev_end;
+            r->chain = prev_chain;
+            r->unmarked = prev_unmarked;
+            return AG_FAILED;
+        }
+    } else {
+        r->dirty = 1;
+    }
+    return AG_OK;
+}
+
+/* Reads a record (from wbuf if buffered, otherwise from disk into `buf`) and checks it. */
 static int fetch(AgStore *s, Region *r, const Slot *o, u8 **out) {
+    if (r->wlen && o->at >= r->wbase && o->at <= r->wbase + r->wlen && o->len <= r->wbase + r->wlen - o->at) {
+        u8 *b = r->wbuf + (o->at - r->wbase);
+        if (!header_ok(b) || get32(b + 8) != o->len - HEADER || !lead(b, b + HEADER, o->len - HEADER)) {
+            s->stats.corrupt++;
+            return fail(s, AG_CORRUPT, "buffered record in r.%d.%d.arag is damaged", r->x, r->z);
+        }
+        *out = b;
+        return AG_OK;
+    }
     char name[48];
     name_of(name, r->x, r->z);
     u8 *b = room(&s->buf, &s->buf_cap, o->len);
@@ -513,66 +679,183 @@ static int fetch(AgStore *s, Region *r, const Slot *o, u8 **out) {
     return AG_OK;
 }
 
-/* ---- decoded packs ---- */
-static void forget(AgStore *s, Unpacked **from) {
-    Unpacked *u = *from;
-    *from = u->next;
+/* ---- decoded packs (O(1) hash lookup + doubly-linked list) ---- */
+static u32 cache_bucket(int x, int z, int kind, int area, u64 at) {
+    u64 h = (u64)(u32)x * 0x9E3779B185EBCA87ull ^ (u64)(u32)z * 0xC2B2AE3D27D4EB4Full ^ ((u64)kind << 8 | (u64)area) * P3 ^ at * P4;
+    return (u32)((h ^ (h >> 32)) & (CACHE_HT - 1));
+}
+
+static void forget_node(AgStore *s, Unpacked *u) {
+    if (u->prev) u->prev->next = u->next;
+    else s->cache_head = u->next;
+    if (u->next) u->next->prev = u->prev;
+    else s->cache_tail = u->prev;
+    u32 b = cache_bucket(u->x, u->z, u->kind, u->area, u->at);
+    for (Unpacked **p = &s->cache_ht[b]; *p; p = &(*p)->hnext) {
+        if (*p == u) { *p = u->hnext; break; }
+    }
     s->cached -= u->size;
     free(u->data);
     free(u);
 }
 
 static Unpacked *cached(AgStore *s, int x, int z, int kind, int area, u64 at) {
-    for (Unpacked *u = s->cache; u; u = u->next) if (u->x == x && u->z == z && u->kind == kind && u->area == area && u->at == at) return u;
+    u32 b = cache_bucket(x, z, kind, area, at);
+    for (Unpacked *u = s->cache_ht[b]; u; u = u->hnext)
+        if (u->x == x && u->z == z && u->kind == kind && u->area == area && u->at == at) return u;
     return NULL;
 }
 
 static void forget_area(AgStore *s, int x, int z, int kind, int area) {
-    for (Unpacked **p = &s->cache; *p;) {
-        if ((*p)->x == x && (*p)->z == z && (kind < 0 || ((*p)->kind == kind && (*p)->area == area))) forget(s, p);
-        else p = &(*p)->next;
+    for (Unpacked *u = s->cache_head; u;) {
+        Unpacked *next = u->next;
+        if (u->x == x && u->z == z && (kind < 0 || (u->kind == kind && u->area == area))) forget_node(s, u);
+        u = next;
     }
 }
 
-/* Room for `size` more: packs that every chunk was read from go first, then those used longest ago. */
+/* Room for `size` more: fully read packs and stale unread prefetches go first, then oldest used. */
 static void make_room(AgStore *s, size_t size) {
-    while (s->cache && s->cached + size > s->set.cache_bytes) {
-        Unpacked **pick = NULL;
-        for (Unpacked **p = &s->cache; *p; p = &(*p)->next)
-            if (!pick || (!(*p)->left && (*pick)->left) || (!(*p)->left == !(*pick)->left && (*p)->used < (*pick)->used)) pick = p;
-        forget(s, pick);
+    u64 now = s->f.now(s->f.of);
+    while (s->cache_head && s->cached + size > s->set.cache_bytes) {
+        Unpacked *pick = NULL;
+        int pick_cold = 0;
+        for (Unpacked *u = s->cache_head; u; u = u->next) {
+            int cold = !u->left || u->early == 2 || (u->early == 1 && now >= u->cached_at && now - u->cached_at >= 30000);
+            if (!pick || (cold && !pick_cold) || (cold == pick_cold && u->used < pick->used)) {
+                pick = u;
+                pick_cold = cold;
+            }
+        }
+        forget_node(s, pick);
     }
 }
 
-/* What a pack's records are, in `shrink`'s form of them. */
-static Unpacked *keep(AgStore *s, int x, int z, int kind, int area, u64 at, const u8 *made, size_t len, u16 alive) {
-    if (len < 1 || made[0] > 16 || len < 1 + (size_t)made[0] * 9) return NULL;
-    Unpacked *u = calloc(1, sizeof *u);
-    if (!u) return NULL;
-    int n = made[0];
-    size_t lead_len = 1 + (size_t)n * 9, total = 0;
+static void insert_cache(AgStore *s, Unpacked *u) {
+    make_room(s, u->size);
+    u->used = ++s->clock;
+    u->cached_at = s->f.now(s->f.of);
+    u->prev = NULL;
+    u->next = s->cache_head;
+    if (s->cache_head) s->cache_head->prev = u;
+    else s->cache_tail = u;
+    s->cache_head = u;
+    u32 b = cache_bucket(u->x, u->z, u->kind, u->area, u->at);
+    u->hnext = s->cache_ht[b];
+    s->cache_ht[b] = u;
+    s->cached += u->size;
+}
+
+static int records_valid(const AgRecord *rec, int n, u16 alive) {
     u16 mask = 0;
     for (int i = 0; i < n; i++) {
-        const u8 *e = made + 1 + i * 9;
-        int slot = e[0];
-        u32 raw = get32(e + 1), l = get32(e + 5);
-        if (slot > 15 || mask >> slot & 1 || raw > AG_RECORD_MAX || l > len) { free(u); return NULL; }
-        mask |= (u16)(1 << slot);
+        int slot = rec[i].slot;
+        if (slot > 15 || (mask >> slot & 1) || rec[i].len > AG_RECORD_MAX) return 0;
+        mask |= (u16)(1u << slot);
+    }
+    return mask == alive;
+}
+
+/* Direct insert from validated decoded records: zero-copy uncompressed when it fits comfortably in
+ * cache, falling back to Zstd -3 (shrunk to fit) for tiny caches or oversized packs. Returns NULL
+ * without error if the entry cannot fit in `cache_bytes` or allocation fails. */
+static Unpacked *keep_records(AgStore *s, int x, int z, int kind, int area, u64 at, const AgRecord *rec, int n, u16 alive) {
+    if (!s->set.cache_bytes) return NULL;
+    size_t raw_total = 0, cap = 0;
+    for (int i = 0; i < n; i++) raw_total += rec[i].len;
+    Unpacked *u = calloc(1, sizeof *u);
+    if (!u) return NULL;
+    int use_raw = raw_total <= (4u << 20) && raw_total <= s->set.cache_bytes / 4;
+    if (use_raw) {
+        if (!(u->data = malloc(raw_total + 1))) { free(u); return NULL; }
+        size_t total = 0;
+        for (int i = 0; i < n; i++) {
+            int slot = rec[i].slot;
+            if (rec[i].len) memcpy(u->data + total, rec[i].data, rec[i].len);
+            u->from[slot] = (u32)total;
+            u->len[slot] = rec[i].len;
+            u->raw[slot] = rec[i].len;
+            total += rec[i].len;
+        }
+        u->x = x; u->z = z; u->kind = kind; u->area = area; u->at = at;
+        u->size = total;
+        u->left = alive;
+        u->compressed = 0;
+        insert_cache(s, u);
+        return u;
+    }
+    for (int i = 0; i < n; i++) cap += ZSTD_compressBound(rec[i].len);
+    if (!(u->data = malloc(cap + 1))) { free(u); return NULL; }
+    size_t total = 0;
+    for (int i = 0; i < n; i++) {
+        int slot = rec[i].slot;
+        size_t l = ZSTD_compress2(s->cctx, u->data + total, cap - total, rec[i].data, rec[i].len);
+        if (ZSTD_isError(l)) { free(u->data); free(u); return NULL; }
         u->from[slot] = (u32)total;
-        u->len[slot] = l;
-        u->raw[slot] = raw;
+        u->len[slot] = (u32)l;
+        u->raw[slot] = rec[i].len;
         total += l;
     }
-    if (mask != alive || total != len - lead_len || !(u->data = malloc(total + 1))) { free(u); return NULL; }
-    memcpy(u->data, made + lead_len, total);
-    make_room(s, total);
+    if (total > s->set.cache_bytes) { free(u->data); free(u); return NULL; }
+    if (total < cap) {
+        u8 *shrunk = realloc(u->data, total + 1);
+        if (!shrunk) { free(u->data); free(u); return NULL; }
+        u->data = shrunk;
+    }
+    u->x = x; u->z = z; u->kind = kind; u->area = area; u->at = at;
+    u->size = total;
+    u->left = alive;
+    u->compressed = 1;
+    insert_cache(s, u);
+    return u;
+}
+
+/* Decoded pack from a worker job: byte 0 is 0 (raw) or 1 (zstd-compressed per record).
+ * Enforces `cache_bytes` strictly, recompressing raw worker output when the budget is small. */
+static Unpacked *keep(AgStore *s, int x, int z, int kind, int area, u64 at, const u8 *made, size_t len, u16 alive) {
+    if (!s->set.cache_bytes || len < 2) return NULL;
+    int comp = made[0];
+    int n = made[1];
+    if ((comp != 0 && comp != 1) || n > 16) return NULL;
+    size_t entry_sz = comp ? 9 : 5;
+    size_t lead_len = 2 + (size_t)n * entry_sz;
+    if (len < lead_len) return NULL;
+    size_t total = 0;
+    u16 mask = 0;
+    AgRecord rec[16];
+    for (int i = 0; i < n; i++) {
+        const u8 *e = made + 2 + (size_t)i * entry_sz;
+        int slot = e[0];
+        u32 raw = get32(e + 1);
+        u32 l = comp ? get32(e + 5) : raw;
+        if (slot > 15 || (mask >> slot & 1) || raw > AG_RECORD_MAX || l > len - lead_len - total) return NULL;
+        mask |= (u16)(1u << slot);
+        rec[i] = (AgRecord){(u8)slot, (u8 *)(made + lead_len + total), raw};
+        total += l;
+    }
+    if (mask != alive || total != len - lead_len) return NULL;
+    if (!comp && total > s->set.cache_bytes / 4)
+        return keep_records(s, x, z, kind, area, at, rec, n, alive);
+    if (total > s->set.cache_bytes) return NULL;
+    Unpacked *u = calloc(1, sizeof *u);
+    if (!u || !(u->data = malloc(total + 1))) { free(u); return NULL; }
+    size_t off = 0;
+    for (int i = 0; i < n; i++) {
+        const u8 *e = made + 2 + (size_t)i * entry_sz;
+        int slot = e[0];
+        u32 raw = get32(e + 1);
+        u32 l = comp ? get32(e + 5) : raw;
+        u->from[slot] = (u32)off;
+        u->len[slot] = l;
+        u->raw[slot] = raw;
+        off += l;
+    }
+    if (total) memcpy(u->data, made + lead_len, total);
     u->x = x; u->z = z; u->kind = kind; u->area = area; u->at = at;
     u->size = total;
     u->left = mask;
-    u->used = ++s->clock;
-    u->next = s->cache;
-    s->cache = u;
-    s->cached += total;
+    u->compressed = (u8)comp;
+    insert_cache(s, u);
     return u;
 }
 
@@ -615,17 +898,41 @@ static int expand(AgCodec *c, ZSTD_DCtx *d, int codec, const u8 *from, size_t le
     return n;
 }
 
-/* A pack's records for the cache: how many, each one's slot, length and compressed length, then each compressed alone. */
-static int shrink(ZSTD_CCtx *c, const AgRecord *r, int n, AgBytes *out) {
-    size_t at = 1 + (size_t)n * 9, cap = at;
+/* Serializes decoded pack records for the cache: zero-copy raw for normal packs (<= 4 MiB) to
+ * avoid double-Zstd CPU on workers and the store thread; Zstd -3 fallback for giant packs. */
+static int pack_decoded(ZSTD_CCtx *c, const AgRecord *r, int n, AgBytes *out) {
+    size_t raw_total = 0;
+    for (int i = 0; i < n; i++) raw_total += r[i].len;
+    if (raw_total <= (4u << 20)) {
+        size_t at = 2 + (size_t)n * 5;
+        u8 *b = malloc(at + raw_total);
+        if (!b) return -1;
+        b[0] = 0;
+        b[1] = (u8)n;
+        for (int i = 0; i < n; i++) {
+            u8 *e = b + 2 + (size_t)i * 5;
+            e[0] = r[i].slot;
+            set32(e + 1, r[i].len);
+            if (r[i].len) memcpy(b + at, r[i].data, r[i].len);
+            at += r[i].len;
+        }
+        *out = (AgBytes){b, at};
+        return 0;
+    }
+    ZSTD_CCtx_reset(c, ZSTD_reset_session_only);
+    ZSTD_CCtx_setParameter(c, ZSTD_c_compressionLevel, -3);
+    ZSTD_CCtx_setParameter(c, ZSTD_c_checksumFlag, 0);
+    ZSTD_CCtx_setParameter(c, ZSTD_c_contentSizeFlag, 0);
+    size_t at = 2 + (size_t)n * 9, cap = at;
     for (int i = 0; i < n; i++) cap += ZSTD_compressBound(r[i].len);
     u8 *b = malloc(cap);
     if (!b) return -1;
-    b[0] = (u8)n;
+    b[0] = 1;
+    b[1] = (u8)n;
     for (int i = 0; i < n; i++) {
-        size_t l = ZSTD_compressCCtx(c, b + at, cap - at, r[i].data, r[i].len, 1);
+        size_t l = ZSTD_compress2(c, b + at, cap - at, r[i].data, r[i].len);
         if (ZSTD_isError(l)) { free(b); return -1; }
-        u8 *e = b + 1 + i * 9;
+        u8 *e = b + 2 + (size_t)i * 9;
         e[0] = r[i].slot;
         set32(e + 1, r[i].len);
         set32(e + 5, (u32)l);
@@ -635,28 +942,24 @@ static int shrink(ZSTD_CCtx *c, const AgRecord *r, int n, AgBytes *out) {
     return 0;
 }
 
-/* A job is self-contained, so it can run on any thread, or in another sandbox.
- * Decode: 1, the codec, the raw size, the compressed bytes. It makes `shrink`'s form.
- * Pack: 2, how many sources, then for each its codec, slot, which slots to take, raw size, length and bytes. It
- * makes the codec, the raw size and the compressed bytes. */
+/* A job is self-contained, so it can run on any thread, or in another sandbox. */
 int ag_job_work(const u8 *job, size_t len, AgBytes *out) {
     out->data = NULL;
     out->len = 0;
     if (len < 2) return -1;
-    AgCodec *c = ag_codec_new(), *check = NULL;
-    ZSTD_DCtx *d = ZSTD_createDCtx();
+    Worker *w = worker_acquire();
+    if (!w) return -1;
+    AgCodec *c = w->codec;
+    ZSTD_DCtx *d = w->dctx;
     int good = -1;
     u8 *own[16] = {0};
     int nown = 0;
-    if (!c || !d) goto done;
     if (job[0] == JOB_DECODE && len >= 6) {
         AgRecord r[16];
         int n = expand(c, d, job[1], job + 6, len - 6, get32(job + 2), r, &own[0]);
         nown = 1;
         if (n < 0) goto done;
-        ZSTD_CCtx *z = ZSTD_createCCtx();
-        good = z ? shrink(z, r, n, out) : -1;
-        ZSTD_freeCCtx(z);
+        good = pack_decoded(w->cctx, r, n, out);
     } else if (job[0] == JOB_PACK && job[1] >= 1 && job[1] <= 16) {
         AgRecord all[16] = {0};
         u32 have = 0;
@@ -681,12 +984,12 @@ int ag_job_work(const u8 *job, size_t len, AgBytes *out) {
                 if (got < 0) goto done;
                 if (mine) own[nown++] = mine;
                 else {
-                    /* The codec's own bytes, which its next use writes over. */
                     size_t total = 0;
                     for (int j = 0; j < got; j++) total += r[j].len;
                     if (!(mine = malloc(total + 1))) goto done;
                     own[nown++] = mine;
-                    for (int j = 0; j < got; j++) { memcpy(mine, r[j].data, r[j].len); r[j].data = mine; mine += r[j].len; }
+                    u8 *dst = mine;
+                    for (int j = 0; j < got; j++) { memcpy(dst, r[j].data, r[j].len); r[j].data = dst; dst += r[j].len; }
                 }
             }
             for (int j = 0; j < got; j++) if (mask >> r[j].slot & 1) {
@@ -707,11 +1010,11 @@ int ag_job_work(const u8 *job, size_t len, AgBytes *out) {
         size_t size = ag_encode(c, all, n, out->data + head, bound);
         int codec = MODEL;
         if (size) {
-            /* Never trusted: what doesn't come back byte for byte is stored the plain way. */
+            /* Defensive round-trip check reusing `c` (`all[]` lives in `own[]`, never aliasing `c`). */
             AgRecord back[16];
-            check = ag_codec_new();
-            int same = check && ag_decode(check, out->data + head, size, back) == n;
-            for (int i = 0; same && i < n; i++) same = back[i].slot == all[i].slot && back[i].len == all[i].len && !memcmp(back[i].data, all[i].data, all[i].len);
+            int same = ag_decode(c, out->data + head, size, back) == n;
+            for (int i = 0; same && i < n; i++)
+                same = back[i].slot == all[i].slot && back[i].len == all[i].len && !memcmp(back[i].data, all[i].data, all[i].len);
             if (!same) size = 0;
         }
         if (!size) {
@@ -721,11 +1024,12 @@ int ag_job_work(const u8 *job, size_t len, AgBytes *out) {
             size_t at = 0;
             *q++ = (u8)n;
             for (int i = 0; i < n; i++, q += 5) { q[0] = all[i].slot; set32(q + 1, all[i].len); memcpy(flat + at, all[i].data, all[i].len); at += all[i].len; }
-            size = ZSTD_compress(q, (size_t)(out->data + head + bound - q), flat, total, 12);
+            size = ZSTD_compressCCtx(w->cctx, q, (size_t)(out->data + head + bound - q), flat, total, 12);
             free(flat);
             if (ZSTD_isError(size)) goto done;
             size += 1 + (size_t)n * 5;
         }
+        if (size > BIGGEST - (4u + 16u * 16u)) goto done;
         out->data[0] = (u8)codec;
         set32(out->data + 1, (u32)total);
         out->len = head + size;
@@ -733,9 +1037,7 @@ int ag_job_work(const u8 *job, size_t len, AgBytes *out) {
     }
 done:
     for (int i = 0; i < nown; i++) free(own[i]);
-    ag_codec_free(c);
-    ag_codec_free(check);
-    ZSTD_freeDCtx(d);
+    worker_release(w);
     if (good) { free(out->data); out->data = NULL; out->len = 0; }
     return good;
 }
@@ -750,17 +1052,20 @@ AgStore *ag_store_open(AgFiles files, AgSettings settings) {
     s->cctx = ZSTD_createCCtx();
     s->dctx = ZSTD_createDCtx();
     if (!s->codec || !s->cctx || !s->dctx) { ag_store_free(s); return NULL; }
+    ZSTD_CCtx_setParameter(s->cctx, ZSTD_c_compressionLevel, s->set.level);
+    ZSTD_CCtx_setParameter(s->cctx, ZSTD_c_checksumFlag, 0);
+    ZSTD_CCtx_setParameter(s->cctx, ZSTD_c_contentSizeFlag, 0);
     return s;
 }
 
 void ag_store_free(AgStore *s) {
     if (!s) return;
     while (s->regions) drop_region(s, &s->regions);
-    while (s->cache) forget(s, &s->cache);
+    while (s->cache_head) forget_node(s, s->cache_head);
     ag_codec_free(s->codec);
     ZSTD_freeCCtx(s->cctx);
     ZSTD_freeDCtx(s->dctx);
-    free(s->list); free(s->list_index); free(s->buf); free(s->raw);
+    free(s->list); free(s->list_index); free(s->list_wbuf); free(s->buf); free(s->raw);
     free(s);
 }
 
@@ -776,7 +1081,6 @@ const AgStats *ag_store_stats(AgStore *s) {
 static void want(AgStore *s, Wanted w) {
     Listed *l = list_find(s, w.x, w.z);
     if (!l || !(l->kinds >> w.kind & 1) || s->nahead == MAX_AHEAD) return;
-    /* Chunks asked for together are mostly of the packs named last. */
     for (int j = s->nahead - 1; j >= 0 && j >= s->nahead - 192; j--) if (!memcmp(&s->ahead[(s->ahead_from + j) % MAX_AHEAD], &w, sizeof w)) return;
     s->ahead[(s->ahead_from + s->nahead++) % MAX_AHEAD] = w;
 }
@@ -788,7 +1092,6 @@ void ag_store_ahead(AgStore *s, int kind, const int32_t *xz, int n) {
         int x = xz[i * 2], z = xz[i * 2 + 1];
         Wanted w = {x >> 5, z >> 5, kind, (z & 31) / 4 * 8 + (x & 31) / 4};
         want(s, w);
-        /* A chunk's entities and points of interest are read right after it, and nobody says so. */
         if (kind == 0) for (w.kind = 1; w.kind < AG_KINDS; w.kind++) want(s, w);
     }
 }
@@ -819,7 +1122,10 @@ int ag_store_load(AgStore *s, int kind, int x, int z, u8 revision[16], AgBytes *
     Unpacked *u = o->state == PACKED ? cached(s, r->x, r->z, kind, area, o->at) : NULL;
     if (u) {
         s->stats.cache_hits++;
-        if (u->early) { u->early = 0; s->stats.read_ahead_hits++; }
+        if (u->early) {
+            if (u->early == 1) s->stats.read_ahead_hits++;
+            u->early = 0;
+        }
     } else {
         for (int j = 0; job && o->state == PACKED && j < s->njobs; j++) {
             Job *t = &s->jobs[j];
@@ -842,16 +1148,38 @@ int ag_store_load(AgStore *s, int kind, int x, int z, u8 revision[16], AgBytes *
         u16 alive = (u16)(get16(b + HEADER) & ~get16(b + HEADER + 2));
         int n = expand(s->codec, s->dctx, b[6], from, len, raw, rec, &own);
         s->stats.decodes++;
-        AgBytes made;
-        if (n >= 0 && !shrink(s->cctx, rec, n, &made)) {
-            u = keep(s, r->x, r->z, kind, area, o->at, made.data, made.len, alive);
-            free(made.data);
+        if (n < 0 || !records_valid(rec, n, alive)) {
+            free(own);
+            s->stats.corrupt++;
+            if (b[6] == MODEL && len >= 1 && from[0] == 0)
+                return fail(s, AG_CORRUPT, "the pack at byte %llu of r.%d.%d.arag uses older Aragonite format 1", (unsigned long long)o->at, r->x, r->z);
+            return fail(s, AG_CORRUPT, "the pack at byte %llu of r.%d.%d.arag doesn't decode", (unsigned long long)o->at, r->x, r->z);
+        }
+        u = keep_records(s, r->x, r->z, kind, area, o->at, rec, n, alive);
+        if (!u) {
+            /* Pack exceeded cache_bytes (or cache allocation failed): serve the requested slot directly. */
+            const AgRecord *want_rec = NULL;
+            for (int k = 0; k < n; k++) if (rec[k].slot == in) { want_rec = &rec[k]; break; }
+            if (!want_rec) {
+                free(own);
+                s->stats.corrupt++;
+                return fail(s, AG_CORRUPT, "the pack at byte %llu of r.%d.%d.arag is missing chunk slot %d", (unsigned long long)o->at, r->x, r->z, in);
+            }
+            if (!room(&s->raw, &s->raw_cap, (size_t)want_rec->len + 1)) { free(own); return fail(s, AG_FAILED, "out of memory"); }
+            if (want_rec->len) memcpy(s->raw, want_rec->data, want_rec->len);
+            u32 wlen = want_rec->len;
+            free(own);
+            *out = (AgBytes){s->raw, wlen};
+            return AG_OK;
         }
         free(own);
-        if (!u) { s->stats.corrupt++; return fail(s, AG_CORRUPT, "the pack at byte %llu of r.%d.%d.arag doesn't decode", (unsigned long long)o->at, r->x, r->z); }
     }
     u->left &= (u16)~(1u << in);
     u->used = ++s->clock;
+    if (!u->compressed) {
+        *out = (AgBytes){u->data + u->from[in], u->raw[in]};
+        return AG_OK;
+    }
     if (!room(&s->raw, &s->raw_cap, (size_t)u->raw[in] + 1)) return fail(s, AG_FAILED, "out of memory");
     if (!zstd_one(s->dctx, u->data + u->from[in], u->len[in], u->raw[in], s->raw)) return fail(s, AG_FAILED, "a decoded pack of r.%d.%d.arag went bad in memory", r->x, r->z);
     *out = (AgBytes){s->raw, u->raw[in]};
@@ -865,9 +1193,7 @@ int ag_store_save(AgStore *s, int kind, int x, int z, const u8 *base, const u8 n
     int i = (x & 31) + (z & 31) * SIDE, area = area_of(i);
     Slot *o = &r->slot[kind][i];
     if (o->state != NOTHING && o->state != BAD && !memcmp(o->revision, next, 16)) {
-        /* Given again after a crash. */
         if ((o->state == DELETED) == (data == NULL)) {
-            /* The next flush has to cover it, wherever it came from. */
             r->dirty |= r->unsure;
             return AG_OK;
         }
@@ -886,10 +1212,9 @@ int ag_store_save(AgStore *s, int kind, int x, int z, const u8 *base, const u8 n
     memcpy(body + 3, next, 16);
     size_t size = 0;
     if (data) {
-        size = ZSTD_compressCCtx(s->cctx, body + 19, bound, data, len, s->set.level);
+        size = ZSTD_compress2(s->cctx, body + 19, bound, data, len);
         if (ZSTD_isError(size)) return fail(s, AG_FAILED, "zstd: %s", ZSTD_getErrorName(size));
     }
-    /* First, as a region that's listed and has nothing does no harm. */
     code = list_say(s, r, (u8)(r->listed | 1 << kind | (data ? WAITING : 0)));
     if (code) return code;
     u64 at;
@@ -911,14 +1236,17 @@ int ag_store_save(AgStore *s, int kind, int x, int z, const u8 *base, const u8 n
 
 int ag_store_flush(AgStore *s) {
     char name[48];
-    for (Region *r = s->regions; r; r = r->next) if (r->dirty) {
+    for (Region *r = s->regions; r; r = r->next) if (r->dirty || r->wlen) {
+        if (drain_region(s, r)) return AG_FAILED;
         name_of(name, r->x, r->z);
         if (s->f.sync(s->f.of, name)) return fail(s, AG_FAILED, "can't sync %s", name);
         r->dirty = 0;
         r->unsure = 0;
         r->unmarked = 1;
+        if (!r->wlen && r->wcap > (64u << 10)) { free(r->wbuf); r->wbuf = NULL; r->wcap = 0; }
     }
-    if (s->list_dirty) {
+    if (s->list_dirty || s->list_wlen) {
+        if (drain_list(s)) return AG_FAILED;
         if (s->f.sync(s->f.of, LIST)) return fail(s, AG_FAILED, "can't sync %s", LIST);
         s->list_dirty = 0;
         list_shorten(s);
@@ -952,11 +1280,18 @@ static int pending(AgStore *s, int type, int x, int z, int kind, int area) {
 }
 
 static int plan_ahead(AgStore *s, AgBytes *job) {
-    /* Not so many that they push each other out before they're read. */
+    if (!s->set.cache_bytes) { s->nahead = 0; return 0; }
+    u64 now = s->f.now(s->f.of);
     size_t unread = 0;
-    for (Unpacked *u = s->cache; u; u = u->next) if (u->early) unread += u->size;
-    for (int i = 0; i < s->njobs; i++) if (s->jobs[i].type == JOB_DECODE) unread += s->jobs[i].raw / 4;
-    while (s->nahead && unread < s->set.cache_bytes / 2) {
+    for (Unpacked *u = s->cache_head; u; u = u->next) {
+        if (u->early == 1) {
+            /* Abandoned prefetches expire after 30 s so disconnected players never stall read-ahead. */
+            if (now >= u->cached_at && now - u->cached_at >= 30000) u->early = 2;
+            else unread += u->size;
+        }
+    }
+    for (int i = 0; i < s->njobs; i++) if (s->jobs[i].type == JOB_DECODE) unread += s->jobs[i].raw;
+    while (s->nahead && (unread < s->set.cache_bytes / 2 || unread == 0)) {
         Wanted w = s->ahead[s->ahead_from];
         s->ahead_from = (s->ahead_from + 1) % MAX_AHEAD;
         s->nahead--;
@@ -964,7 +1299,6 @@ static int plan_ahead(AgStore *s, AgBytes *job) {
         Listed *l = list_find(s, w.x, w.z);
         Region *r;
         if (!l || !(l->kinds >> w.kind & 1) || region(s, w.x, w.z, &r)) continue;
-        /* An area's newest pack, if it has one. */
         const Slot *o = NULL;
         for (int i = 0; i < 16; i++) { const Slot *t = &r->slot[w.kind][slot_in(w.area, i)]; if (t->state == PACKED && (!o || t->at > o->at)) o = t; }
         u8 *b;
@@ -987,7 +1321,6 @@ static int plan_ahead(AgStore *s, AgBytes *job) {
     return 0;
 }
 
-/* The job that packs an area: each record it takes from, still compressed. */
 static int gather(AgStore *s, Region *r, int kind, int area, AgBytes *job, Job *j) {
     AgBytes b = {0};
     size_t cap = 0;
@@ -1033,10 +1366,10 @@ static int put_pack(AgStore *s, Region *r, const Job *j, const u8 *made, size_t 
     if (len < 6) return fail(s, AG_FAILED, "a pack came back empty");
     for (int i = 0; i < 16; i++) if (j->mask >> i & 1) {
         const Slot *o = &r->slot[j->kind][slot_in(j->area, i)];
-        /* Saved to meanwhile: it's packed again once it's quiet. */
         if (o->state == NOTHING || memcmp(o->revision, j->revision[i], 16)) return AG_CONFLICT;
     }
     size_t revs = 4 + 16 * (size_t)__builtin_popcount(j->mask), body = revs + len - 5;
+    if (body > BIGGEST) return fail(s, AG_FAILED, "a packed area exceeds the record size limit");
     u8 *b = room(&s->buf, &s->buf_cap, HEADER + body);
     if (!b) return fail(s, AG_FAILED, "out of memory");
     u8 *p = b + HEADER;
@@ -1059,7 +1392,6 @@ static int put_pack(AgStore *s, Region *r, const Job *j, const u8 *made, size_t 
     return AG_OK;
 }
 
-/* How much of a region's file still counts. */
 static u64 live_bytes(const Region *r) {
     u64 n = HEADER;
     for (int k = 0; k < AG_KINDS; k++) for (int a = 0; a < AREAS; a++) {
@@ -1081,9 +1413,10 @@ static int by_place(const void *a, const void *b) {
     return x < y ? -1 : x > y;
 }
 
-/* Writes a region's file anew with only what counts, in the order it had. */
+/* Writes a region's file anew with only what counts, reading disk parts and wbuf parts seamlessly. */
 static int rewrite(AgStore *s, Region *r) {
     if (r->damaged) return AG_OK;
+    if (drain_list(s)) return AG_FAILED;
     char name[48], fresh[56];
     name_of(name, r->x, r->z);
     snprintf(fresh, sizeof fresh, "%s.new", name);
@@ -1103,11 +1436,18 @@ static int rewrite(AgStore *s, Region *r) {
     size_t at = HEADER;
     u32 chain = get32(b + 28);
     for (int i = 0; i < m; i++) {
-        /* Records that follow each other are read at once. */
+        int in_wbuf = r->wlen && parts[i].at >= r->wbase;
         int last = i;
-        while (last + 1 < m && parts[last + 1].at == parts[last].at + parts[last].len && parts[last + 1].at + parts[last + 1].len - parts[i].at <= PIECE) last++;
+        while (last + 1 < m && parts[last + 1].at == parts[last].at + parts[last].len
+               && (r->wlen && parts[last + 1].at >= r->wbase) == in_wbuf
+               && parts[last + 1].at + parts[last + 1].len - parts[i].at <= PIECE) last++;
         size_t run = (size_t)(parts[last].at + parts[last].len - parts[i].at);
-        if (s->f.read(s->f.of, name, parts[i].at, b + at, run)) { code = fail(s, AG_FAILED, "can't read %s", name); goto out; }
+        if (in_wbuf) {
+            if (parts[i].at - r->wbase + run > r->wlen) { code = fail(s, AG_CORRUPT, "%s buffered write out of range", name); goto out; }
+            memcpy(b + at, r->wbuf + (parts[i].at - r->wbase), run);
+        } else {
+            if (s->f.read(s->f.of, name, parts[i].at, b + at, run)) { code = fail(s, AG_FAILED, "can't read %s", name); goto out; }
+        }
         for (; i <= last; i++) {
             u8 *h = b + at;
             if (!header_ok(h) || get32(h + 8) != parts[i].len - HEADER || hash64(h + HEADER, parts[i].len - HEADER, 0) != get64(h + 20)) { s->stats.corrupt++; code = fail(s, AG_CORRUPT, "%s has a damaged record at byte %llu", name, (unsigned long long)parts[i].at); goto out; }
@@ -1123,10 +1463,11 @@ static int rewrite(AgStore *s, Region *r) {
         for (size_t i = 0; i < at; i += PIECE) if (s->f.write(s->f.of, fresh, i, b + i, at - i < PIECE ? at - i : PIECE)) { code = fail(s, AG_FAILED, "can't write %s", fresh); goto out; }
         if (s->f.sync(s->f.of, fresh) || s->f.rename(s->f.of, fresh, name)) { code = fail(s, AG_FAILED, "can't replace %s", name); goto out; }
     }
-    /* The records moved: find them again in what was written. */
     memset(r->slot, 0, sizeof r->slot);
     for (size_t i = 0; i < at; i += HEADER + (size_t)get32(b + i + 8)) take(r, b + i, b + i + HEADER, i);
     r->end = at;
+    r->wbase = at;
+    r->wlen = 0;
     r->chain = chain;
     r->dirty = 0;
     r->unsure = 0;
@@ -1139,15 +1480,24 @@ out:
     return code;
 }
 
-/* Whether enough of the file is out of date to be worth it. */
 static int wasteful(const Region *r) {
     if (r->damaged || r->end < 32768) return 0;
     u64 live = live_bytes(r);
     return r->end - live > live / 4;
 }
 
-static int plan_pack(AgStore *s, AgBytes *job) {
+static int decode_active(const AgStore *s) {
+    for (int i = 0; i < s->njobs; i++) if (s->jobs[i].type == JOB_DECODE) return 1;
+    return 0;
+}
+
+static int plan_pack(AgStore *s, AgBytes *job, int force) {
     u64 now = s->f.now(s->f.of);
+    /* Pause background packing briefly while decode jobs are in flight unless forced past the 15 s cap. */
+    if (!force && decode_active(s)) {
+        if (!s->pack_paused_since) s->pack_paused_since = now ? now : 1;
+        if (now >= s->pack_paused_since && now - s->pack_paused_since < 15000) return 0;
+    }
     for (Region *r = s->regions; r; r = r->next) {
         if (!r->check || now < r->check) continue;
         u64 soonest = ~(u64)0;
@@ -1161,7 +1511,15 @@ static int plan_pack(AgStore *s, AgBytes *job) {
             u64 due = since + (packed ? s->set.resettle_ms : s->set.settle_ms);
             if (due > now) { if (due < soonest) soonest = due; continue; }
             Job *j = &s->jobs[s->njobs];
-            if (!gather(s, r, k, a, job, j)) { r->quiet[k][a] = now; continue; }
+            if (!gather(s, r, k, a, job, j)) {
+                int any_fresh = 0;
+                for (int i = 0; i < 16; i++) any_fresh |= r->slot[k][slot_in(a, i)].state == FRESH;
+                if (!any_fresh) { settled(s, r, k, a); continue; }
+                r->quiet[k][a] = now ? now : 1;
+                u64 retry = now + s->set.settle_ms;
+                if (retry < soonest) soonest = retry;
+                continue;
+            }
             j->id = ++s->next_job;
             s->njobs++;
             r->jobs++;
@@ -1169,15 +1527,16 @@ static int plan_pack(AgStore *s, AgBytes *job) {
         }
         r->check = soonest == ~(u64)0 ? 0 : soonest;
         if (resting) { r->check = now + 1000; continue; }
-        if (!r->jobs && wasteful(r)) {
-            /* Everything that's quiet is packed. One a call, as it takes a disk's time. */
+        if (wasteful(r)) {
+            if (r->jobs) {
+                if (!r->check || r->check > now + 1000) r->check = now + 1000;
+                continue;
+            }
             if (rewrite(s, r)) { s->f.log(s->f.of, 1, s->error); r->check = now + 60000; }
             return 0;
         }
-        /* So damage to its last records is known for what it is. */
         if (r->unmarked && !r->waiting) mark(s, r);
     }
-    /* What was fresh when the world was last closed. */
     if (now >= s->next_sweep && !list_read(s)) {
         for (u32 n = 0; n < s->nlist && n < 4096; n++) {
             Listed *l = &s->list[s->sweep++ % s->nlist];
@@ -1202,8 +1561,23 @@ static int plan_pack(AgStore *s, AgBytes *job) {
 uint64_t ag_store_plan(AgStore *s, int may_pack, AgBytes *job) {
     *job = (AgBytes){0};
     if (s->njobs == MAX_JOBS) return 0;
-    if (plan_ahead(s, job)) return s->jobs[s->njobs - 1].id;
-    if (may_pack && plan_pack(s, job)) return s->jobs[s->njobs - 1].id;
+    u64 now = s->f.now(s->f.of);
+    /* Give due upkeep a turn once read-ahead has deferred packing for 15 s continuously. */
+    if (may_pack && s->pack_paused_since && now >= s->pack_paused_since && now - s->pack_paused_since >= 15000) {
+        s->pack_paused_since = 0;
+        if (plan_pack(s, job, 1)) return s->jobs[s->njobs - 1].id;
+    }
+    if (plan_ahead(s, job)) {
+        if (may_pack && !s->pack_paused_since) s->pack_paused_since = now ? now : 1;
+        return s->jobs[s->njobs - 1].id;
+    }
+    if (may_pack) {
+        if (!decode_active(s)) s->pack_paused_since = 0;
+        if (plan_pack(s, job, 0)) {
+            s->pack_paused_since = 0;
+            return s->jobs[s->njobs - 1].id;
+        }
+    }
     return 0;
 }
 
@@ -1225,11 +1599,13 @@ int ag_store_finish(AgStore *s, u64 id, const u8 *made, size_t len) {
             Unpacked *u = still ? keep(s, j.x, j.z, j.kind, j.area, j.at, made, len, j.mask) : NULL;
             if (u) u->early = 1;
         }
+        if (!r->jobs && !r->check && wasteful(r)) r->check = now + 1000;
         return AG_OK;
     }
     if (!made) {
-        /* It couldn't be done, so it isn't tried again for a while. */
-        if (r->quiet[j.kind][j.area]) r->quiet[j.kind][j.area] = now + s->set.resettle_ms;
+        u64 retry = now + s->set.resettle_ms;
+        if (r->quiet[j.kind][j.area]) r->quiet[j.kind][j.area] = retry;
+        if (!r->check || r->check > retry) r->check = retry;
         return AG_OK;
     }
     code = put_pack(s, r, &j, made, len);
@@ -1253,7 +1629,8 @@ int ag_store_settle_region(AgStore *s, int rx, int rz) {
         free(made.data);
         if (code) return code;
     }
-    return r->end - live_bytes(r) > 4096 ? rewrite(s, r) : AG_OK;
+    if (r->end - live_bytes(r) > 4096) return rewrite(s, r);
+    return drain_region(s, r);
 }
 
 int ag_store_check_region(AgStore *s, int rx, int rz, u64 *records) {
