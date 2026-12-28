@@ -1,0 +1,22 @@
+id = "hitch"
+name = "Hitch"
+version = "0.1.0"
+api_version = "1.20"
+capabilities = ["events", "persistence", "virtual", "world_write"]
+
+[directory]
+summary = "Use a lead on another player. They right-click back to join you and crouch to let go."
+category = "gameplay"
+tags = ["leash", "lead", "players", "survival", "multiplayer"]
+homepage = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/hitch"
+source = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/hitch"
+issues = "https://github.com/nyxiereal/calcite-plugins/issues"
+license = "MIT"
+notes = "Players can offer a lead, accept it and pull each other along. Either player can let go."
+description_file = "assets/description.md"
+
+[[directory.compatibility]]
+mc_version = "26.4.1"
+protocol = 779
+calcite_version = "1.0.1"
+players = "no_client_install"

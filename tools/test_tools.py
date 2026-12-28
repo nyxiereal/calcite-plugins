@@ -237,6 +237,7 @@ class PluginsTest(unittest.TestCase):
         every = sorted(plugins.manifests())
         self.assertEqual(plugins.affected(["versions.env"]), every)
         self.assertEqual(plugins.affected(["crates/nbt/src/lib.rs"]), ["discord_bridge", "voicechat"])
+        self.assertEqual(plugins.affected(["testing/mc.py"]), ["discord_bridge", "hitch", "voicechat"])
         self.assertEqual(plugins.affected(["plugins/aragonite/src/store.c"]), ["aragonite", "ridgeline"])
         self.assertEqual(plugins.affected(["plugins/timber/timber.calx", "README.md"]), ["timber"])
         self.assertEqual(plugins.affected(["plugins/timber/README.md", "plugins/timber/art/icon.png", "tools/store.py"]), [])

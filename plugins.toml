@@ -13,6 +13,9 @@ banner = "Aragonite: a loose heap of blocks beside the same blocks packed tight"
 [discord_bridge]
 banner = "Causeway: a causeway of basalt columns between two shores, with a speech bubble over each"
 
+[hitch]
+banner = "Hitch: two hikers hold opposite ends of a lead across a mountain ravine"
+
 [ridgeline]
 banner = "Ridgeline: five mountain ranges behind each other, each one fainter"
 

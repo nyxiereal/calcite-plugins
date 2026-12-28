@@ -57,6 +57,62 @@ def flat(wide, deep, rough=3, seed=5):
     return voxels, heights
 
 
+def hitch():
+    """Two hikers across a ravine. The rope hangs in front of the distant peaks."""
+    y, x = np.mgrid[:HIGH, :WIDE]
+    tone = np.zeros_like(y, float)
+    for n, ridge in enumerate(((144, 116, 140, 108, 132, 96, 123, 108, 148),
+                               (109, 136, 122, 147, 125, 150, 128, 145, 114),
+                               (128, 156, 142, 171, 152, 167, 146, 136, 130))):
+        line = np.interp(x[0] // 4 * 4, np.arange(9) * 40, ridge)
+        tone[y > line] = (0.12, 0.26, 0.46)[n]
+    image = Image.fromarray(dither(tone))
+    pen = ImageDraw.Draw(image)
+    for x, ground, step in ((83, 159, 1), (238, 146, -1)):
+        def rect(u, v, w, h, colour):
+            left = x + (u if step == 1 else -u - w)
+            pen.rectangle((left, ground + v, left + w - 1, ground + v + h - 1), colour)
+        # Exposed rock and turf.
+        rect(-85, 0, 100, 40, NAVY)
+        rect(-85, 0, 105, 8, INK)
+        for k in range(10):
+            rect(k * 10 - 84, 8, 6, k * 7 % 13 + 1, INK)
+            rect(k * 10 - 84, -(k * 5 % 7), 2, k * 5 % 7 + 1, INK)
+        for u, h in ((-59, 52), (-38, 29)):
+            rect(u - 2, -h + 8, 4, h, NAVY)
+            for i in range(1, 8):
+                size = int(h * (i + i % 3) / 31)
+                rect(u - size, -h + i * h // 10, size * 2, h // 9 + 1, INK)
+        for u in (-10, 2):
+            rect(u, -17, 8, 16, INK)
+            rect(u, -5, 10, 5, NAVY)
+        rect(-10, -35, 20, 19, NAVY)
+        rect(-14, -33, 8, 15, INK)
+        rect(-12, -32, 4, 9, SHADE)
+        rect(0, -31, 18, 8, INK)
+        rect(13, -31, 6, 8, NAVY)
+        rect(14, -30, 4, 5, PAPER)
+        rect(-11, -55, 22, 21, NAVY)
+        rect(-4, -48, 14, 12, PAPER)
+        rect(-1, -45, 3, 4, NAVY)
+        rect(7, -45, 3, 4, NAVY)
+        rect(-11, -55, 22, 6, INK)
+        if step == 1:
+            rect(-11, -51, 26, 3, INK)
+            rect(-6, -34, 16, 3, SHADE)
+        else:
+            rect(-11, -55, 22, 4, SHADE)
+            rect(-7, -58, 8, 4, INK)
+    for x in range(101, 221):
+        t = (x - 101) / 119
+        v = round(131 - 13 * t + 93 * t * (1 - t))
+        pen.line((x, v - 2, x, v + 3), PAPER)
+        pen.line((x, v - 1, x, v + 2), NAVY)
+        if x % 5 < 3:
+            pen.point((x, v), SHADE)
+    return np.asarray(image)
+
+
 def timber():
     """A stump and its felled trunk, a wood behind them, and a bare peak above the timberline."""
     v = np.zeros((220, 74, 190), np.uint8)
@@ -315,9 +371,34 @@ def icon_discord_bridge():
     return i
 
 
+def icon_hitch():
+    """A loop of braided lead with a sliding knot and a loose end."""
+    i = Icon()
+    loop = [(17, 39), (12, 34), (10, 28), (10, 20), (14, 13), (21, 9), (33, 9),
+            (41, 12), (47, 18), (49, 26), (47, 33), (40, 39), (33, 41), (21, 41)]
+    tail = [(21, 37), (25, 45), (34, 54), (45, 55), (52, 51), (55, 44)]
+    for points in (loop, tail):
+        for (x, y), (a, b) in zip(points, points[1:]):
+            n = max(abs(a - x), abs(b - y))
+            for k in range(n + 1):
+                u, v = round(x + (a - x) * k / n), round(y + (b - y) * k / n)
+                i.rect(u - 3, v - 3, u + 4, v + 4, SHADE)
+                i.rect(u - 3, v - 3, u + 3, v + 1, PAPER)
+    for x, y in ((9, 23), (22, 9), (36, 10), (48, 24), (39, 39), (44, 54)):
+        for k in range(4):
+            i.rect(x + k - 2, y - k, x + k, y - k + 1, INK)
+    for k in range(3):
+        x, y = 10 + k * 4, 39 + k * 4
+        for j in range(10):
+            i.rect(x + j, y - j, x + j + 4, y - j + 5, NAVY)
+            i.rect(x + j, y - j, x + j + 3, y - j + 3, PAPER)
+    return i
+
+
 ART = {
     "aragonite": (icon_aragonite, aragonite, "Aragonite", "Worlds in a sixth of the space"),
     "discord_bridge": (icon_discord_bridge, discord_bridge, "Causeway", "Chat between Minecraft and Discord"),
+    "hitch": (icon_hitch, hitch, "Hitch", "Use a lead on another player"),
     "ridgeline": (icon_ridgeline, ridgeline, "Ridgeline", "Distant Horizons and Voxy terrain"),
     "timber": (icon_timber, timber, "Timberline", "One chop fells the whole tree"),
     "touchstone": (icon_touchstone, touchstone, "Touchstone", "Anti-cheat for survival servers"),

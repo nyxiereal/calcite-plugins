@@ -1,0 +1,243 @@
+import calcite.{CAP_PERSISTENCE, CAP_VIRTUAL, CAP_WORLD_WRITE}
+import calcite.{AbiError, Entity, EntitySnapshot, GAME_MODE_SPECTATOR, GlobalCtx, HAND_MAIN, HAND_OFF, Player, RegionCtx, Task, Uuid, Vec3, VirtualObject, VIRTUAL_KIND_FAKE_ENTITY, World}
+import calcite.attrs.{Owner, nbt, on, on_reload, plugin, session, task}
+import calcite.kit.{Event, Nbt, TaskOn, Text, from_bytes, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "hitch", name: "Hitch", version: "0.1.0", api: "1.20")
+pub struct Hitch {
+    line: Line
+    click: Click
+    pull: Pull
+    crouch: Crouch
+    detach: Detach
+    reloaded: Reloaded
+    generation: Generation
+}
+
+// Only the invited player holds an offer. Both players hold a copy once they agree.
+@session(per: Owner.Player)
+pub struct Line {
+    pub generation: u64 = 0
+    pub holder: u64 = 0
+    pub friend: u64 = 0
+    pub start: u64 = 0
+    pub end: u64 = 0
+    pub hand: u32 = 0
+    pub expires: i64 = 0
+    pub timer: u64 = 0
+    pub rope: List<u64> = []
+}
+
+fn notice(ctx: RegionCtx, p: Player, text: String) {
+    if let ok(msg) = Text.plain(text).component(ctx) {
+        if let err(_) = ctx.player_send(p, msg, true) {}
+    }
+}
+
+fn held(ctx: RegionCtx, p: Player, hand: u32) -> bool ! AbiError {
+    let slot = if hand == HAND_OFF { 40u32 } else { try ctx.player_selected_slot(p) }
+    let bytes = try ctx.inventory_get(try ctx.player_inventory(p), slot)
+    let Tag.Compound(stack) = try from_bytes(bytes) else return false
+    let Tag.String(id) = stack.find("id") else return false
+    return id == "minecraft:lead"
+}
+
+fn release(ctx: RegionCtx, line: Line) {
+    if let err(_) = ctx.task_cancel(Task { raw: line.timer }) {}
+    for raw in line.rope {
+        if let err(_) = ctx.virtual_destroy(VirtualObject { raw: raw }) { continue }
+    }
+    for raw in [line.holder, line.friend] {
+        let p = Player { raw: raw }
+        if let err(_) = Line.clear(ctx, p) { continue }
+        notice(ctx, p, "Lead released.")
+    }
+}
+
+@on("player_quit")
+pub fn detach(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    if not (try ctx.has_capability(CAP_PERSISTENCE)) { return }
+    let line = try current(ctx, p, (try Generation.of(ctx)).value)
+    if line.timer != 0 { release(ctx, line) }
+}
+
+@on("player_action")
+pub fn crouch(ctx: RegionCtx, e: Event) ! AbiError {
+    let Tag.String(action) = e.fields["action"] else return
+    if action != "sneak_start" { return }
+    try detach(ctx, e)
+}
+
+// A reload keeps sessions but removes the displays and their timers.
+@session(per: Owner.Global)
+pub struct Generation {
+    pub value: u64 = 0
+}
+
+@on_reload
+pub fn reloaded(ctx: GlobalCtx, _previous: String) ! AbiError {
+    if not (try ctx.has_capability(CAP_PERSISTENCE)) { return }
+    var generation = try Generation.of(ctx)
+    generation.value += 1
+    try generation.put(ctx)
+}
+
+fn current(ctx: RegionCtx, p: Player, generation: u64) -> Line ! AbiError {
+    let line = try Line.of(ctx, p)
+    if line.generation != generation { return Line {} }
+    return line
+}
+
+@on("player_interact_entity")
+pub fn click(ctx: RegionCtx, e: Event) ! AbiError {
+    if try ctx.event_cancelled() { return }
+    let p = e.player("player") else return
+    let hand = e.get<u32>("hand") else return
+    let raw = e.get<u64>("entity") else return
+    let ok(hit) = ctx.entity_snapshot(Entity { raw: raw }) else return
+    if hit.flags & 128 == 0 or hit.health <= 0.0 { return }
+    let other = try ctx.player_by_uuid(Uuid { most: hit.uuid_most, least: hit.uuid_least })
+    if other.raw == p.raw { return }
+    if (try ctx.player_game_mode(p)) == GAME_MODE_SPECTATOR or (try ctx.player_game_mode(other)) == GAME_MODE_SPECTATOR { return }
+    for cap in [CAP_PERSISTENCE, CAP_VIRTUAL, CAP_WORLD_WRITE] {
+        if not (try ctx.has_capability(cap)) { return }
+    }
+    let me = try ctx.player_entity(p)
+    let now = try ctx.server_tick()
+    let generation = (try Generation.of(ctx)).value
+    var mine = try current(ctx, p, generation)
+    if mine.timer != 0 { return }
+    let theirs = try current(ctx, other, generation)
+    if theirs.timer != 0 { return }
+    if hand == HAND_MAIN and mine.start == raw and mine.end == me.raw and mine.holder == other.raw and now < mine.expires {
+        if not (try held(ctx, other, mine.hand)) { return }
+        try Event.cancel(ctx, true)
+        let a = try ctx.entity_snapshot(me)
+        let world = World { raw: (try ctx.player_location(p)).world }
+        mine.rope = try draw(ctx, world, [], hit, a)
+        mine.timer = (try Pull.after(ctx, TaskOn.Player(other), 1, 2, to_bytes(other.raw.to_nbt()))).raw
+        try mine.put(ctx, p)
+        try mine.put(ctx, other)
+        notice(ctx, p, "Lead attached. Crouch to let go.")
+        notice(ctx, other, "Lead attached. Crouch to let go.")
+        return
+    }
+    if not (try held(ctx, p, hand)) { return }
+    try Event.cancel(ctx, true)
+    if now < theirs.expires and theirs.end == raw and (try ctx.player_online(Player { raw: theirs.holder })) {
+        if theirs.holder != p.raw { notice(ctx, p, "They already have a lead offer.") }
+        return
+    }
+    let offer = Line { generation: generation, holder: p.raw, friend: other.raw, start: me.raw, end: raw, hand: hand, expires: now + 200 }
+    try offer.put(ctx, other)
+    let name = try ctx.player_name(p)
+    notice(ctx, other, "{name} offered a lead. Right-click them to accept.")
+    notice(ctx, p, "Lead offered. They have 10 seconds to right-click you.")
+}
+
+@task
+pub fn pull(ctx: RegionCtx, captures: List<u8>) ! AbiError {
+    let ok(raw) = u64.from_nbt(try from_bytes(captures)) else return
+    let holder = Player { raw: raw }
+    let line = try Line.of(ctx, holder)
+    if line.timer == 0 { return }
+    if let ok(true) = stretch(ctx, holder, line) { return }
+    release(ctx, line)
+}
+
+fn stretch(ctx: RegionCtx, holder: Player, line: Line) -> bool ! AbiError {
+    let friend = Player { raw: line.friend }
+    let a = try ctx.entity_snapshot(Entity { raw: line.start })
+    let b = try ctx.entity_snapshot(Entity { raw: line.end })
+    if a.health <= 0.0 or b.health <= 0.0 { return false }
+    if (try ctx.player_game_mode(holder)) == GAME_MODE_SPECTATOR or (try ctx.player_game_mode(friend)) == GAME_MODE_SPECTATOR { return false }
+    let world = (try ctx.player_location(holder)).world
+    if world != (try ctx.player_location(friend)).world or not (try held(ctx, holder, line.hand)) { return false }
+    let x = a.x - b.x
+    let y = a.y - b.y
+    let z = a.z - b.z
+    let distance = (x * x + y * y + z * z).sqrt()
+    if distance > 12.0 { return false }
+    if distance > 6.0 {
+        let strength = ((distance - 6.0) * 0.14).min(0.52) / distance
+        let up = (y * strength).max(-0.2).min(0.22)
+        let vy = if up > 0.0 { b.vy.max(up) } else if up < 0.0 { b.vy.min(up) } else { b.vy }
+        try ctx.entity_set_velocity(Entity { raw: line.end }, Vec3 { x: x * strength, y: vy, z: z * strength })
+    }
+    _ = try draw(ctx, World { raw: world }, line.rope, a, b)
+    return true
+}
+
+@nbt
+pub struct Shape {
+    pub translation: List<f32>
+    pub scale: List<f32>
+    pub left_rotation: List<f32>
+    pub right_rotation: List<f32>
+}
+
+// Rotate a thin strip of spruce from +Z onto the segment. A half turn has no unique axis.
+fn segment(start: Vec3, end: Vec3, dimension: String) -> List<u8> {
+    let x = end.x - start.x
+    let y = end.y - start.y
+    let z = end.z - start.z
+    let len = (x * x + y * y + z * z).sqrt().max(0.001)
+    let norm = (2.0 * len * (len + z).max(0.0)).sqrt()
+    let turn: List<f32> = if norm < 0.000001 { [0.0f32, 1.0f32, 0.0f32, 0.0f32] } else {
+        [f32.nearest(-y / norm), f32.nearest(x / norm), 0.0f32, f32.nearest((len + z) / norm)]
+    }
+    let shape = Shape {
+        translation: [0.0f32, 0.0f32, 0.0f32],
+        scale: [0.055f32, 0.055f32, f32.nearest(len)],
+        left_rotation: turn,
+        right_rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+    }
+    var data = LinkedMap<String, Tag>()
+    data.insert("transformation", shape.to_nbt())
+    data.insert("teleport_duration", Tag.Int(2))
+    data.insert("interpolation_duration", Tag.Int(2))
+    data.insert("start_interpolation", Tag.Int(0))
+    var spec = LinkedMap<String, Tag>()
+    spec.insert("pos", Tag.List([Tag.Double(start.x), Tag.Double(start.y), Tag.Double(start.z)]))
+    if not dimension.is_empty() {
+        var block = LinkedMap<String, Tag>()
+        block.insert("id", Tag.String("minecraft:spruce_planks"))
+        data.insert("block_state", Tag.Compound(block))
+        spec.insert("world", Tag.String(dimension.copy()))
+        spec.insert("type", Tag.String("minecraft:block_display"))
+    }
+    spec.insert("nbt", Tag.Compound(data))
+    return to_bytes(Tag.Compound(spec))
+}
+
+fn draw(ctx: RegionCtx, world: World, rope: List<u64>, a: EntitySnapshot, b: EntitySnapshot) -> List<u64> ! AbiError {
+    let start = Vec3 { x: a.x, y: a.y + 0.95, z: a.z }
+    let end = Vec3 { x: b.x, y: b.y + 1.1, z: b.z }
+    let dx = a.x - b.x
+    let dz = a.z - b.z
+    let sag = (0.65 - (dx * dx + dz * dz).sqrt() * 0.1).max(0.0)
+    let mid = Vec3 { x: (a.x + b.x) * 0.5, y: (start.y + end.y) * 0.5 - sag, z: (a.z + b.z) * 0.5 }
+    let dimension = if rope.is_empty() { try ctx.world_name(world) } else { String() }
+    var handles = List<u64>()
+    for part in [segment(start, mid, dimension), segment(mid, end, dimension)] {
+        if rope.is_empty() {
+            let obj = try ctx.virtual_create(VIRTUAL_KIND_FAKE_ENTITY, part)
+            handles.push(obj.raw)
+        } else {
+            let raw = rope[handles.len()]
+            try ctx.virtual_update(VirtualObject { raw: raw }, part)
+            handles.push(raw)
+        }
+    }
+    if rope.is_empty() or (try ctx.server_tick()) % 20 < 2 {
+        for info in try ctx.server_players() {
+            if info.world != world.raw or (info.x - a.x).abs() > 48.0 or (info.z - a.z).abs() > 48.0 { continue }
+            for raw in handles {
+                if let err(_) = ctx.virtual_show(VirtualObject { raw: raw }, Player { raw: info.player }) { continue }
+            }
+        }
+    }
+    return handles
+}

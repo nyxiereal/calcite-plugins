@@ -17,7 +17,7 @@ REPO = "https://github.com/nyxiereal/calcite-plugins"
 # A change to one of these can change every plugin's build. The tools that only draw or publish,
 # the workflows and the documentation can't.
 SHARED = ("common.mk", "versions.env", "tools/setup.sh")
-RUST = ("Cargo.toml", "Cargo.lock", ".cargo/", "crates/", "testing/")
+RUST = ("Cargo.toml", "Cargo.lock", ".cargo/", "crates/")
 CATEGORIES = {"admin", "chat", "economy", "gameplay", "library", "minigames", "protection", "utility", "world", "other"}
 
 
@@ -100,6 +100,8 @@ def affected(files):
     for file in files:
         if file.startswith(SHARED):
             return sorted(every)
+        if file == "testing/mc.py":
+            hit.update(("discord_bridge", "hitch", "voicechat"))
         if file.startswith(RUST):
             hit |= {id_ for id_ in every if (ROOT / "plugins" / id_ / "Cargo.toml").exists()}
         parts = file.split("/")

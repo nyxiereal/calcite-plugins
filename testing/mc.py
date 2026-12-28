@@ -122,6 +122,9 @@ class Bot:
     def in_play(self):
         """The first moment a client may send the game's packets."""
 
+    def play_packet(self, packet, body):
+        """Read a play packet the shared client does not handle."""
+
     def _send(self, packet, body=b""):
         data = varint(packet) + body
         with self.lock:
@@ -185,6 +188,8 @@ class Bot:
                 elif packet == 33:
                     self.kicked = plain(nbt(body))
                     return
+                else:
+                    self.play_packet(packet, body)
         except (EOFError, OSError, ValueError, IndexError) as error:
             self.kicked = self.kicked or repr(error)
 
