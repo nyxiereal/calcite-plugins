@@ -4,7 +4,7 @@ import calcite.attrs.{Owner, nbt, on, on_reload, plugin, session, task}
 import calcite.kit.{Event, Nbt, TaskOn, Text, from_bytes, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "hitch", name: "Hitch", version: "0.1.0", api: "1.20")
+@plugin(id: "hitch", name: "Hitch", version: "0.1.1", api: "1.20")
 pub struct Hitch {
     line: Line
     click: Click
