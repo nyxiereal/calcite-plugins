@@ -2,7 +2,7 @@ module test.timber_local
 
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.wasm.{WasmConfig}
-import protocol.play.{ServerboundMovePlayerRot, ServerboundPlayerAction, ServerboundPlayerInput}
+import protocol.play.{ServerboundUseItem, ServerboundMovePlayerRot, ServerboundPlayerAction, ServerboundPlayerInput}
 import protocol.state.{Bound, State}
 import protocol.ids.{packet_names}
 import protocol.wire.{Reader}
@@ -11,7 +11,8 @@ import std.env.{variable}
 import std.crypto.{RsaKey}
 import std.net.{Net}
 import test.support.hostile.{Rig, answer, load_vanilla_data, open_server, packet, stopped}
-import world.digging.{START_DESTROY_BLOCK}
+import test.support.plugin_fixture.{build_plugin}
+import world.digging.{RELEASE_USE_ITEM, START_DESTROY_BLOCK, STOP_DESTROY_BLOCK}
 import world.pos.{BlockPos}
 
 fn check(rig: mut Rig, condition: String) {
@@ -73,6 +74,10 @@ fn cases() -> List<Case> {
         // More logs than 64, farther up than 16 blocks, and more logs than a full food bar pays for.
         Case { name: "giant spruce", build: ["fill 0 -60 2 1 -31 3 spruce_log", "fill -1 -30 1 2 -30 4 spruce_leaves[distance=1,persistent=false]"], outlined: 120,
             after: ["block 1 -31 3 air", "block 0 -45 2 air", "block 2 -30 4 air", #"data entity Steve {foodLevel:18}"#] },
+        Case { name: "branched giant", build: ["fill 0 -60 2 1 -19 3 acacia_log", "setblock 0 -18 2 acacia_log",
+            "fill 2 -23 2 3 -23 2 acacia_log[axis=x]", "fill 4 -22 2 5 -22 2 acacia_log[axis=x]",
+            "fill -1 -17 1 2 -17 4 acacia_leaves[distance=1,persistent=false]"], outlined: 173,
+            after: ["block 5 -22 2 air", "block 0 -18 2 air", "items entity Steve weapon.mainhand diamond_axe[minecraft:damage=173]"] },
         Case { name: "palm", build: ["fill 0 -60 2 0 -55 2 jungle_log", "fill -1 -54 1 1 -54 3 flowering_azalea_leaves[distance=1,persistent=false]"], outlined: 6,
             after: ["block 0 -55 2 air", "block 0 -54 2 air"] },
         Case { name: "baobab", build: ["fill 0 -60 2 0 -57 2 acacia_wood", "fill 0 -56 2 0 -55 2 acacia_log[axis=x]", "fill -1 -54 1 1 -54 3 acacia_leaves[distance=1,persistent=false]"], outlined: 6,
@@ -100,13 +105,17 @@ fn chop(rig: mut Rig, p: usize, peer: usize, c: Case, sequence: i32) {
     rig.clients[p].play_bytes = some([])
     rig.clients[peer].play_bytes = some([])
     rig.send(p, packet(ServerboundPlayerInput { flags: 32u8 }, State.Play))
-    rig.tick_n(9)
+    rig.tick_n(if c.outlined > 256 { 40 } else { 9 })
     unfaulted(mut rig, c.name)
     print("{c.name}\n")
     displays(mut rig, p, c.outlined, 0)
     displays(mut rig, peer, 0, 0)
     rig.send(p, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 0, y: -60, z: 2 }, direction: 2u8, sequence: sequence }, State.Play))
-    rig.tick_n(45)
+    if c.outlined > 256 {
+        rig.tick_n(2)
+        block_with_shield(mut rig, p, sequence + 1)
+    }
+    rig.tick_n(if c.outlined > 256 { 160 } else { 45 })
     rig.accept_pending(p)
     unfaulted(mut rig, c.name)
     rig.send(p, packet(ServerboundPlayerInput { flags: 0u8 }, State.Play))
@@ -116,14 +125,112 @@ fn chop(rig: mut Rig, p: usize, peer: usize, c: Case, sequence: i32) {
     for line in c.after { check(mut rig, line) }
 }
 
+fn dig(rig: mut Rig, p: usize, action: i32, y: i32, seq: i32) {
+    rig.send(p, packet(ServerboundPlayerAction { action: action, pos: BlockPos { x: 0, y: y, z: 2 }, direction: 1u8, sequence: seq }, State.Play))
+}
+
+fn block_with_shield(rig: mut Rig, p: usize, seq: i32) {
+    rig.send(p, packet(ServerboundUseItem { hand: 1, sequence: seq, y_rot: 0.0f32, x_rot: 23.0f32 }, State.Play))
+    rig.tick_n(12)
+    dig(mut rig, p, RELEASE_USE_ITEM, 0, seq + 1)
+}
+
+// The tallest spruce in the SMP pack has 50 full layers and a single top log.
+fn interrupted(rig: mut Rig, p: usize, mode: String, seq: i32) {
+    rig.console("fill -5 -60 1 5 -8 5 air")
+    rig.console("fill 0 -60 2 1 -11 3 spruce_log")
+    rig.console("setblock 0 -10 2 spruce_log")
+    rig.console("fill -1 -9 1 2 -9 4 spruce_leaves[distance=1,persistent=false]")
+    rig.console("setblock 0 -61 2 grass_block")
+    rig.console("item replace entity Steve weapon.mainhand with diamond_axe")
+    let shield = mode == "shield" or mode == "changed"
+    if shield { rig.console("item replace entity Steve weapon.offhand with shield") }
+    rig.tick_n(8)
+    rig.send(p, packet(ServerboundPlayerInput { flags: 32u8 }, State.Play))
+    rig.tick_n(12)
+    dig(mut rig, p, START_DESTROY_BLOCK, -60, seq)
+    if mode == "log" { dig(mut rig, p, START_DESTROY_BLOCK, -59, seq + 1) }
+    rig.tick_n(2)
+    check(mut rig, "block 0 -59 2 air")
+    check(mut rig, "block 0 -10 2 spruce_log")
+    if shield {
+        if mode == "changed" { rig.console("fill 0 -45 2 1 -45 3 birch_log") }
+        block_with_shield(mut rig, p, seq + 1)
+        check(mut rig, "block 0 -10 2 spruce_log")
+    } else if mode != "log" {
+        if mode == "slow" { rig.console("attribute Steve minecraft:block_break_speed base set 0.25") }
+        dig(mut rig, p, START_DESTROY_BLOCK, -61, seq + 1)
+        if mode == "slow" {
+            rig.tick_n(75)
+            dig(mut rig, p, STOP_DESTROY_BLOCK, -61, seq + 2)
+            rig.tick_n(3)
+            rig.console("attribute Steve minecraft:block_break_speed base set 1024")
+        }
+    }
+    rig.tick_n(45)
+    rig.accept_pending(p)
+    unfaulted(mut rig, mode)
+    if mode == "changed" {
+        check(mut rig, "block 0 -46 2 air")
+        check(mut rig, "block 0 -45 2 birch_log")
+        check(mut rig, "block 0 -10 2 spruce_log")
+    } else {
+        let dirt = not shield and mode != "log"
+        if dirt { check(mut rig, "block 0 -61 2 air") }
+        let wear = if dirt { 202 } else { 201 }
+        check(mut rig, "items entity Steve weapon.mainhand diamond_axe[minecraft:damage={wear}]")
+        check(mut rig, "block 0 -10 2 air")
+        check(mut rig, "block 0 -9 2 air")
+    }
+    rig.console("item replace entity Steve weapon.offhand with air")
+    rig.console("setblock 0 -61 2 grass_block")
+    rig.send(p, packet(ServerboundPlayerInput { flags: 0u8 }, State.Play))
+    rig.tick_n(4)
+}
+
+// A skipped handler and a protection veto both reach Timberline as "denied".
+const GUARD: str = #"
+import calcite.{AbiError, BlockPos, RegionCtx}
+import calcite.attrs.{Owner, on, plugin, session}
+import calcite.kit.{Event}
+
+@plugin(id: "guard", api: "1.19")
+pub struct Guard {
+    check: Check
+    attempts: Attempts
+}
+
+@session(per: Owner.Player)
+pub struct Attempts {
+    pub once: bool = false
+    pub permanent: i32 = 0
+}
+
+@on("block_break")
+pub fn check(ctx: RegionCtx, e: Event) ! AbiError {
+    let pos = e.get<BlockPos>("pos") else return
+    let p = e.player("player") else return
+    var a = try Attempts.of(ctx, p)
+    if pos.y == -49 and not a.once { a.once = true }
+    else if pos.y == -41 {
+        a.permanent += 1
+        assert(a.permanent <= 3, "kept retrying a protected log")
+    } else { return }
+    try a.put(ctx, p)
+    try ctx.event_cancel(true)
+}
+"#
+
 pub fn main() {
     let dir = variable("TIMBER_TEST_DIR") else panic("Use make test")
     var cfg = Settings { dir: "{dir}/plugins", universe: dir.copy(), cache: "{dir}/cache", reports: "{dir}/reports" }
     cfg.wasm = some(WasmConfig { allow_download: false })
+    let guard = variable("DENIAL") != none
+    if guard { assert(build_plugin(dir, "guard", String(GUARD), #""events", "persistence""#, true, "1.19")) }
     let v = load_vanilla_data()
     var host = PluginHost.boot(cfg, [], some(v.registries.copy()))
     let notices = host.take_notices()
-    assert(host.load_order == [String("timber")], "{notices}")
+    assert(host.load_order.contains(String("timber")) and host.load_order.contains(String("guard")) == guard, "{notices}")
     let net = Net.new()!
     var server = open_server(v, net, RsaKey.generate(1024), "{dir}/world", true)
     server.install_plugins(host)
@@ -204,34 +311,33 @@ pub fn main() {
             if variable("APPLES") != none { check(mut rig, #"entity @e[type=item,nbt={Item:{id:"minecraft:golden_apple"}}]"#) }
         }
     }
+    if guard {
+        chop(mut rig, p, peer, Case { name: "one denied break", build: [
+            "fill 0 -60 2 0 -47 2 oak_log", "fill -1 -46 1 1 -46 3 oak_leaves[distance=1,persistent=false]"],
+            outlined: 14, after: ["block 0 -47 2 air", "items entity Steve weapon.mainhand diamond_axe[minecraft:damage=14]"] }, 5)
+        chop(mut rig, p, peer, Case { name: "protected branch", build: [
+            "fill 0 -60 2 0 -37 2 oak_log", "fill -1 -36 1 1 -36 3 oak_leaves[distance=1,persistent=false]"],
+            outlined: 24, after: ["block 0 -42 2 air", "block 0 -41 2 oak_log", "block 0 -37 2 oak_log",
+                "items entity Steve weapon.mainhand diamond_axe[minecraft:damage=19]"] }, 6)
+    }
+    if variable("INTERRUPT") != none {
+        interrupted(mut rig, p, "immediate", 40)
+        interrupted(mut rig, p, "slow", 43)
+        interrupted(mut rig, p, "log", 46)
+        interrupted(mut rig, p, "changed", 49)
+        interrupted(mut rig, p, "shield", 52)
+    }
+    if variable("MAXIMUM") != none {
+        chop(mut rig, p, peer, Case { name: "1024 logs", build: [
+            "item replace entity Steve weapon.offhand with shield", "fill 0 -60 2 3 3 5 jungle_log", "fill 0 4 2 3 4 5 jungle_leaves[distance=1,persistent=false]"],
+            outlined: 1024, after: ["block 3 3 5 air", "items entity Steve weapon.mainhand diamond_axe[minecraft:damage=1024]"] }, 9)
+    }
     if variable("DEFAULTS") != none {
         var sequence = 10
         for c in cases() {
             chop(mut rig, p, peer, c, sequence)
             sequence += 1
         }
-        // Breaking the dirt under the trunk right after, as while holding the button, drops the queue. The rest still falls.
-        rig.console("fill -5 -60 1 5 -45 5 air")
-        let trees = cases()
-        for line in trees[0].build { rig.console(line) }
-        rig.console("item replace entity Steve weapon.mainhand with diamond_axe")
-        rig.tick_n(8)
-        rig.send(p, packet(ServerboundPlayerInput { flags: 32u8 }, State.Play))
-        rig.tick_n(9)
-        rig.send(p, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 0, y: -60, z: 2 }, direction: 2u8, sequence: 40 }, State.Play))
-        rig.tick_n(3)
-        check(mut rig, "block 0 -31 2 spruce_log")
-        rig.send(p, packet(ServerboundPlayerAction { action: START_DESTROY_BLOCK, pos: BlockPos { x: 0, y: -61, z: 2 }, direction: 1u8, sequence: 41 }, State.Play))
-        rig.tick_n(45)
-        rig.accept_pending(p)
-        unfaulted(mut rig, "second break during a chop")
-        check(mut rig, "block 0 -61 2 air")
-        check(mut rig, "block 0 -31 2 air")
-        check(mut rig, "block 1 -31 3 air")
-        rig.console("setblock 0 -61 2 grass_block")
-        rig.send(p, packet(ServerboundPlayerInput { flags: 0u8 }, State.Play))
-        rig.tick_n(4)
-
         // Looking up the trunk drops the outline of the logs below and keeps the others.
         rig.console("fill -5 -60 1 5 -45 5 air")
         rig.console("fill 0 -60 2 0 -55 2 oak_log")

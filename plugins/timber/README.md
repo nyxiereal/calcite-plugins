@@ -2,15 +2,15 @@
 
 # Timberline
 
-Crouch and break the bottom log with an axe in survival. Timberline queues the connected logs in one chop. Calcite processes up to 16 extra breaks per player per tick and applies protection checks, drops, enchantments and tool wear. Stand up to mine normally. Vanilla clients can join.
+Crouch and break the bottom log with an axe in survival. Timberline fells the connected logs in groups of up to eight so other plugins can check each break. Calcite handles protection, drops, enchantments and tool wear. Stand up to mine normally. Vanilla clients can join.
 
-If you break another block while the tree falls, Timberline queues the remaining logs again.
+Keep the axe selected until the tree falls. If you raise a shield or dig another block, Timberline can resume the chop for up to 200 ticks after the first cut. Calcite reports a skipped protection check as a denial. Timberline asks Calcite to check that log again up to twice in smaller groups. A changed log or a third denial stops its branch.
 
 It was called Timber before. Its ID is still `timber`.
 
 ## Preview
 
-Crouch and aim at a log with your axe. Only you see the golden outline. Look away, switch tools or stand up to clear it. Timberline samples your aim every four ticks and checks an unchanged target once per second. It reuses displays when the selection stays the same.
+Crouch and aim at a log with your axe. Only you see the golden outline. Look away, switch tools or stand up to clear it. Timberline samples your aim every four ticks and checks an unchanged target once per second. It reuses displays when the selection stays the same. Outlines above 256 logs appear in groups of 128 per sample.
 
 The outline shows the candidate logs, including the first one. Timberline scans again when you break the log. Protection rules, changes to the tree and the axe durability reserve can reduce the actual harvest. The aim check assumes a crouching eye height of 1.27 blocks and reach of 4.5 blocks. It looks past grass, ferns, vines and thin snow layers. It treats other partial blocks as full cubes. Bedrock players joining through Geyser may miss the outline.
 
@@ -48,7 +48,7 @@ fast_decay = true
 apple_percent = 1
 ```
 
-Set `preview = false` to disable the outline. The preview uses `virtual` for player-only block displays and `persistence` for session data.
+Set `preview = false` to disable the outline. The preview uses `virtual` for player-only block displays. Keep `persistence` enabled for large trees. Without it, Timberline sends one batch and cannot preview or resume a chop.
 
 Timberline follows touching logs and bark blocks of the same wood at or above the cut, including diagonal branches. Any block whose name ends in `_log`, `_wood`, `_stem` or `_hyphae` counts, so trees from data packs work. Stripped wood counts as a wood of its own, so a chop does not spread from a tree into stripped beams. Giant mushrooms are left out.
 
@@ -63,4 +63,4 @@ Ten ticks after the batch settles, Timberline asks Calcite to decay up to `max_l
 Check the [build requirements](../../docs/development.md#tools). At the repository root, run `make setup` once, then `cd plugins/timber`.
 
 - `make` packs `build/timber-<version>.calcite`.
-- `make test` runs the packed plugin on a server with two clients. It checks preview visibility, cleanup, the off switch, crouching, tools, canopy detection, a 120-log tree, mixed leaves, interrupted chops, death while crouching, saturation, wear, leaf decay, guaranteed apple drops, the log cap and durability reserve.
+- `make test` runs the packed plugin on a server with two clients. It checks preview visibility, cleanup, the off switch, crouching, tools, canopy detection, a 51-block spruce, a branched trunk, the 1,024-log limit, mixed leaves, shields, slow digs, changed logs, temporary and permanent denials, death while crouching, saturation, wear, leaf decay, guaranteed apple drops, the log cap and durability reserve.
