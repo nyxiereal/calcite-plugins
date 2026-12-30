@@ -1,6 +1,6 @@
 id = "voicechat"
 name = "Phonolite Voice Chat"
-version = "0.1.1"
+version = "0.2.0"
 api_version = "1.22"
 capabilities = ["live", "modded_clients", "commands", "persistence"]
 
@@ -12,7 +12,7 @@ homepage = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/voice
 source = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/voicechat"
 issues = "https://github.com/nyxiereal/calcite-plugins/issues"
 license = "GPL-3.0-only"
-notes = "Players with either voice mod can talk on the same server. Enable sculk reactions and spectator speech in config.toml."
+notes = "Players with Plasmo Voice and Simple Voice Chat can talk and share groups on one UDP port. Phonolite adds whispers, priority speech and broadcasts. Enable spectator speech and sculk reactions in config.toml. Broadcast and priority modes reset when a Simple Voice Chat microphone disconnects. This release uses GPLv3."
 description_file = "assets/description.md"
 commands = ["/voicechat help", "/voicechat test <player>", "/voicechat invite <player>", "/voicechat join <group> [<password>]", "/voicechat leave", "/groups", "/groups create", "/voicechat priority", "/voicechat normal", "/vbc", "/vbroadcast"]
 
