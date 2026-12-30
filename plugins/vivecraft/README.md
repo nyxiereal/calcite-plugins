@@ -48,7 +48,7 @@ Calcite takes Minecraft 26.4.1. The newest Vivecraft, 1.3.19, is for 26.3. Until
 
 ## Settings
 
-`plugins/vivecraft/config.toml` is made at the first start. Changes apply within five seconds, and to a player's own client when they join again.
+`plugins/vivecraft/config.toml` is made at the first start. Run `/plugin reload vivecraft` in the server console to apply a change. A player's own client learns of it when they respawn, change worlds or join again.
 
 | Setting | Default | What it does |
 |---|---|---|

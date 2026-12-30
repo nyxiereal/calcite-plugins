@@ -72,6 +72,13 @@ pub fn turned(v: V3, from: V3, to: V3) -> V3 {
     return v.times(along).plus(axis.cross(v)).plus(axis.times(axis.dot(v) / (1.0 + along)))
 }
 
+/// Which of `ways` is the closest to `to`, all of length 1. There is at least one.
+pub fn nearest(ways: List<V3>, to: V3) -> V3 {
+    var best = ways[0]
+    for w in ways { if w.dot(to) > best.dot(to) { best = w } }
+    return best
+}
+
 fn near(a: V3, b: V3) -> bool { return a.minus(b).length() < 0.00001 }
 
 @test
@@ -106,4 +113,11 @@ fn turning_keeps_speed_and_spread() {
     assert((out.length() - stray.length()).abs() < 0.00001)
     assert((out.dot(to) - stray.dot(from)).abs() < 0.00001)
     assert(near(turned(from, from, from), from) and near(turned(from, from, from.times(-1.0)), from.times(-1.0)))
+}
+
+@test
+fn the_nearest_way_is_found() {
+    let ways: List<V3> = [look(0.0f32, 0.0f32), look(90.0f32, 0.0f32), look(180.0f32, 0.0f32)]
+    assert(near(nearest(ways, look(85.0f32, 4.0f32)), ways[1]))
+    assert(near(nearest(ways, look(-170.0f32, 0.0f32)), ways[2]))
 }

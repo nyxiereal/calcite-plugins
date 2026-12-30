@@ -13,6 +13,7 @@ import resources.identifier.{Identifier}
 import server.i18n.{Locale}
 import std.bytes.{f32_be, put_f32_be}
 import std.env.{variable}
+import std.fs.{read_text, write_text}
 import std.nbt.{Tag, parse_snbt}
 import test.support.hostile.{Rig, answer, load_vanilla_data, packet, stopped, use_item}
 import test.support.live_probe.{lines, plugin_server}
@@ -80,7 +81,7 @@ fn no_faults(rig: mut Rig) {
 }
 
 // Three numbers of an entity's data, its `Pos` or `Motion`.
-fn numbers(rig: mut Rig, who: str, what: str) -> Spot {
+fn numbers(rig: mut Rig, who: String, what: str) -> Spot {
     let reply = answer(mut rig, "data get entity {who} {what}")
     let parts = reply.split("entity data: ")
     assert(parts.len() == 2, "{who} {what}: {reply}")
@@ -129,6 +130,34 @@ fn shoots(rig: mut Rig, at: usize, hands: List<u8>, draw: f64, ticks: i32) {
     rig.send_fast(at, payload_of(hands))
     rig.console_fast("tick freeze")
     rig.tick_n(1)
+}
+
+// `moves`' packets, neither of which waits for the server.
+fn turns_fast(rig: mut Rig, at: usize, to: Spot, yaw: f32) {
+    rig.send_fast(at, packet(ServerboundMovePlayerPosRot { x: to.0, y: to.1, z: to.2, y_rot: yaw, x_rot: 0.0f32, flags: 1u8 }, State.Play))
+    rig.send_fast(at, packet(ServerboundClientTickEnd {}, State.Play))
+}
+
+// Whether the bow or trident a player lets go of flies to negative X, where their hand points, though
+// they turned just before, or just after, in the same tick.
+fn let_go_turning(rig: mut Rig, at: usize, feet: Spot, item: str, shot: str, before: bool) {
+    let hands = state((0.4, 1.3, 0.0), LEFT, (-0.4, 1.3, 0.0))
+    rig.console("kill @e[type={shot}]")
+    rig.console("item replace entity Steve weapon.mainhand with {item}")
+    rig.tick_n(30)
+    moves(mut rig, at, feet, 180.0f32)
+    say(mut rig, at, hands)
+    rig.send(at, use_item(10, 180.0f32, 0.0f32))
+    rig.tick_n(25)
+    if before { turns_fast(mut rig, at, feet, 0.0f32) }
+    rig.send_fast(at, release())
+    rig.send_fast(at, payload_of(hands))
+    if not before { turns_fast(mut rig, at, feet, 0.0f32) }
+    rig.console_fast("tick freeze")
+    rig.tick_n(1)
+    let flight = numbers(mut rig, "@e[type={shot},limit=1]", "Motion")
+    rig.console("tick unfreeze")
+    assert(flight.0 / speed(flight) < -0.99, "{item}, turned before letting go: {before}: {flight}")
 }
 
 fn payload_of(data: List<u8>) -> List<u8> {
@@ -219,6 +248,15 @@ pub fn main() {
     assert(speed(pressed) > 2.7 and pressed.0 / speed(pressed) < -0.99, "{pressed}")
     println("button bow: passed")
 
+    for (item, shot) in [("bow", "arrow"), ("trident", "trident")] {
+        for before in [true, false] { let_go_turning(mut rig, steve, at_start, item, shot, before) }
+    }
+    rig.console("kill @e[type=trident]")
+    rig.console("kill @e[type=arrow]")
+    moves(mut rig, steve, at_start, 180.0f32)
+    rig.tick_n(2)
+    println("turning: passed")
+
     // A snowball leaves the hand it was thrown with, and one held through a wall stays on this side.
     rig.console("item replace entity Steve weapon.mainhand with snowball 16")
     say(mut rig, steve, state((0.6, 1.0, -0.4), LEFT, (-0.3, 1.2, 0.0)))
@@ -237,8 +275,44 @@ pub fn main() {
     assert(answer(mut rig, "execute if entity @e[type=snowball,z=-30,dz=28.5,x=-30,dx=60,y=-64,dy=60]").contains("failed"))
     rig.console("fill -3 -60 -1 3 -57 -1 air")
     rig.tick_n(20)
+    // An ice ball does as a snowball.
+    rig.console("item replace entity Steve weapon.mainhand with ice_ball 16")
+    say(mut rig, steve, state((0.6, 1.0, -0.4), LEFT, (-0.3, 1.2, 0.0)))
+    rig.send_fast(steve, use_item(5, 180.0f32, 0.0f32))
+    rig.tick_n(1)
+    let ice = numbers(mut rig, "@e[type=ice_ball,limit=1]", "Motion")
+    assert(ice.0 / speed(ice) < -0.99, "{ice}")
+    rig.tick_n(40)
     no_faults(mut rig)
     println("throwing: passed")
+
+    // Steve's bobber flies where his hand points. Alex's, cast beside him as he throws a snowball,
+    // stays Alex's.
+    rig.console("item replace entity Steve weapon.mainhand with fishing_rod")
+    rig.send_fast(steve, use_item(6, 180.0f32, 0.0f32))
+    rig.console_fast("tick freeze")
+    rig.tick_n(1)
+    let cast = numbers(mut rig, "@e[type=fishing_bobber,limit=1]", "Motion")
+    assert(cast.0 / speed(cast) < -0.95, "{cast}")
+    rig.console("tick unfreeze")
+    rig.console("item replace entity Steve weapon.mainhand with snowball 16")
+    rig.console("item replace entity Alex weapon.mainhand with fishing_rod")
+    place(mut rig, alex, "Alex", (0.8, -60.0, 0.5))
+    rig.tick_n(5)
+    assert(answer(mut rig, "execute if entity @e[type=fishing_bobber]").contains("failed"))
+    rig.send_fast(alex, use_item(1, 180.0f32, 0.0f32))
+    rig.send_fast(steve, use_item(7, 180.0f32, 0.0f32))
+    rig.console_fast("tick freeze")
+    rig.tick_n(1)
+    let theirs = numbers(mut rig, "@e[type=fishing_bobber,limit=1]", "Motion")
+    let beside = numbers(mut rig, "@e[type=snowball,limit=1]", "Motion")
+    rig.console("tick unfreeze")
+    assert(theirs.2 / speed(theirs) < -0.95 and beside.0 / speed(beside) < -0.99, "{theirs} {beside}")
+    rig.console("item replace entity Alex weapon.mainhand with air")
+    place(mut rig, alex, "Alex", (6.5, -60.0, 6.5))
+    rig.tick_n(20)
+    no_faults(mut rig)
+    println("fishing: passed")
 
     // A teleport to a free place, and walking on from there.
     say(mut rig, steve, with_floats(9, [0.5, -60.0, 20.5]))
@@ -257,6 +331,43 @@ pub fn main() {
         close(numbers(mut rig, "Steve", "Pos"), (0.5, -60.0, 20.7), 0.01, "a teleport it refuses")
     }
     say(mut rig, steve, [9, 0x7f, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    rig.tick_n(2)
+    // Lone iron bars between the middle and the corners of who'd stand there.
+    rig.console("setblock 0 -60 28 iron_bars")
+    say(mut rig, steve, with_floats(9, [0.625, -60.0, 28.625]))
+    rig.tick_n(2)
+    rig.accept_pending(steve)
+    close(numbers(mut rig, "Steve", "Pos"), (0.5, -60.0, 20.7), 0.01, "a teleport into iron bars")
+    // Just enough room, on a slab between walls and under a roof.
+    rig.console("fill -1 -60 31 1 -57 33 stone")
+    rig.console("fill 0 -60 32 0 -58 32 air")
+    rig.console("setblock 0 -60 32 stone_slab")
+    say(mut rig, steve, with_floats(9, [0.5, -59.5, 32.5]))
+    rig.tick_n(2)
+    rig.accept_pending(steve)
+    close(numbers(mut rig, "Steve", "Pos"), (0.5, -59.5, 32.5), 0.001, "a teleport to a narrow place")
+    // What it refuses ends neither a fall nor a ride, and the client is told nothing.
+    rig.console("gamemode survival Steve")
+    place(mut rig, steve, "Steve", (0.5, -50.0, 20.5))
+    rig.send(steve, packet(ServerboundMovePlayerPosRot { x: 0.5, y: -51.0, z: 20.5, y_rot: 180.0f32, x_rot: 0.0f32, flags: 0u8 }, State.Play))
+    rig.send(steve, packet(ServerboundClientTickEnd {}, State.Play))
+    rig.tick_n(1)
+    let fallen = answer(mut rig, "data get entity Steve fall_distance")
+    let teleports = rig.clients[steve].teleport
+    say(mut rig, steve, with_floats(9, [0.5, -60.0, 120.5]))
+    rig.tick_n(2)
+    assert(fallen.contains("1.0") and answer(mut rig, "data get entity Steve fall_distance") == fallen, fallen)
+    assert(rig.clients[steve].teleport == teleports)
+    rig.console("gamemode creative Steve")
+    place(mut rig, steve, "Steve", (0.5, -60.0, 20.5))
+    rig.console("summon minecart 0.5 -60 20.5")
+    rig.console("ride Steve mount @e[type=minecart,limit=1]")
+    rig.tick_n(2)
+    say(mut rig, steve, with_floats(9, [0.5, -60.0, 18.5]))
+    rig.tick_n(2)
+    assert(answer(mut rig, "execute as Steve on vehicle if entity @s[type=minecart]").contains("passed"))
+    rig.console("ride Steve dismount")
+    rig.console("kill @e[type=minecart]")
     rig.tick_n(2)
     // Alex isn't in VR, so gets nowhere.
     let was = numbers(mut rig, "Alex", "Pos")
@@ -281,7 +392,37 @@ pub fn main() {
     rig.tick_n(2)
     rig.accept_pending(steve)
     close(numbers(mut rig, "Steve", "Pos"), gap, 0.001, "crawling")
+    // Whoever crawls stands up as the setting is turned off and the plugin reloaded, and is stopped by the block again.
+    let config = "{dir}/plugins/vivecraft/config.toml"
+    let settings_before = read_text(config.copy())! ?? panic("no config.toml")
+    write_text(config.copy(), settings_before.replace("crawling = true", "crawling = false"))!
+    rig.console("plugin reload vivecraft")
+    rig.tick_n(10)
+    place(mut rig, steve, "Steve", (0.5, -60.0, 23.5))
+    moves(mut rig, steve, gap, 180.0f32)
+    rig.tick_n(2)
+    rig.accept_pending(steve)
+    let stood = numbers(mut rig, "Steve", "Pos")
+    assert(stood.2 < 23.8, "{stood}")
     say(mut rig, steve, [14, 0])
+    // With the setting on again, nobody crawls until they ask to.
+    write_text(config, settings_before.copy())!
+    rig.console("plugin reload vivecraft")
+    rig.tick_n(10)
+    place(mut rig, steve, "Steve", (0.5, -60.0, 23.5))
+    moves(mut rig, steve, gap, 180.0f32)
+    rig.tick_n(2)
+    rig.accept_pending(steve)
+    let unasked = numbers(mut rig, "Steve", "Pos")
+    assert(unasked.2 < 23.8, "{unasked}")
+    say(mut rig, steve, [14, 1])
+    rig.tick_n(1)
+    moves(mut rig, steve, gap, 180.0f32)
+    rig.tick_n(2)
+    rig.accept_pending(steve)
+    close(numbers(mut rig, "Steve", "Pos"), gap, 0.001, "crawling once it's allowed again")
+    say(mut rig, steve, [14, 0])
+    say(mut rig, steve, hands)
     place(mut rig, steve, "Steve", at_start)
     println("crawling: passed")
 
@@ -318,7 +459,12 @@ pub fn main() {
     no_faults(mut rig)
     println("on and off: passed")
 
-    // A reload keeps who has the mod, as their clients won't say it again.
+    // A reload keeps who has the mod and what their client said once, as it won't say it again.
+    say(mut rig, steve, [22])
+    say(mut rig, steve, with_floats(5, [2.0]))
+    say(mut rig, steve, with_floats(12, [1.5]))
+    say(mut rig, steve, [14, 1])
+    rig.tick_n(2)
     let reloaded = answer(mut rig, "plugin reload vivecraft")
     rig.tick_n(10)
     _ = heard(mut rig, alex)
@@ -326,6 +472,18 @@ pub fn main() {
     rig.tick_n(3)
     let after = heard(mut rig, alex)
     assert(after.len() == 1 and after[0][0] == 8, "{reloaded}: {after}")
+    assert(f32_be(after[0], 104) == 2.0f32 and f32_be(after[0], 108) == 1.5f32, "{after}")
+    _ = heard(mut rig, steve)
+    rig.console("damage Steve 1 fall")
+    rig.tick_n(2)
+    let hurt = heard(mut rig, steve)
+    assert(hurt.len() == 1 and hurt[0][0] == 22, "{hurt}")
+    // Steve still crawls.
+    place(mut rig, steve, "Steve", (0.5, -60.0, 23.5))
+    moves(mut rig, steve, gap, 180.0f32)
+    rig.tick_n(2)
+    rig.accept_pending(steve)
+    close(numbers(mut rig, "Steve", "Pos"), gap, 0.001, "crawling after a reload")
     no_faults(mut rig)
     println("reload: passed")
     stopped(mut rig)
