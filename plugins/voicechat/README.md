@@ -37,7 +37,7 @@ The following features are outside this plugin.
 
 You need Calcite with plugin API 1.22 on 64-bit Linux (x86 or ARM) or Windows.
 
-1. Run `/plugin install voicechat` in the console, once the [store](https://calcitemc.com/plugins/voicechat) lists it. Or download the newest `voicechat` bundle from the [releases](https://github.com/nyxiereal/calcite-plugins/releases) and put it in `plugins/`, still packed.
+1. Run `/plugin install voicechat` in the server console to install it from the [store](https://calcitemc.com/plugins/voicechat). Or download the newest `voicechat` bundle from the [releases](https://github.com/nyxiereal/calcite-plugins/releases) and put it in `plugins/`, still packed.
 2. This is a native plugin, so it can do anything the server can. If `calcite.properties` has `require-trusted-plugins=true`, add `voicechat` to `trusted-plugins`.
 3. Open UDP port 24454 in your firewall, and forward it if your server is behind a router.
 4. Restart the server. The log says `Voice chat listens on UDP port 24454`.

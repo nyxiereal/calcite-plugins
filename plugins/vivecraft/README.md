@@ -36,7 +36,7 @@ Players without Vivecraft can join as before. They see a VR player as an ordinar
 
 You need Calcite with plugin API 1.22 on 64-bit Linux, x86 or ARM. For other systems, [build it](#build-and-test).
 
-1. Run `/plugin install vivecraft` in the console, once the [store](https://calcitemc.com/plugins/vivecraft) lists it. Or download the newest `vivecraft` bundle from the [releases](https://github.com/nyxiereal/calcite-plugins/releases) and put it in `plugins/`, still packed.
+1. Run `/plugin install vivecraft` in the server console to install it from the [store](https://calcitemc.com/plugins/vivecraft). Or download the newest `vivecraft` bundle from the [releases](https://github.com/nyxiereal/calcite-plugins/releases) and put it in `plugins/`, still packed.
 2. This is a native plugin, so it can do anything the server can. If `calcite.properties` has `require-trusted-plugins=true`, add `vivecraft` to `trusted-plugins`.
 3. Restart the server.
 

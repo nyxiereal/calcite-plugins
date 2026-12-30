@@ -6,7 +6,7 @@ Touchstone is an anti-cheat for survival servers that run [Calcite](https://gith
 
 Calcite already refuses what vanilla refuses: moves of more than ten blocks, walking through walls, digging too fast and floating for four seconds. Touchstone checks what vanilla lets through. It works out how far vanilla's own client could have moved in each tick and refuses a move that goes further.
 
-**Touchstone is new.** It has been tested with simulated players and with three real 26.4.1 clients on one machine, and never on a public server. Start with `refuse = false`, read the alerts for a few days, and then turn refusing on.
+Start with `refuse = false`. Check the alerts for false positives for a few days before you turn on enforcement.
 
 ## Checks
 
@@ -41,7 +41,7 @@ This check runs on the vehicle even when the driver uses Bedrock. Neither rider 
 
 You need Calcite 1.0.0 or later with Minecraft protocol 779.
 
-1. Run `/plugin install touchstone` in the console, once the [store](https://calcitemc.com/plugins/touchstone) lists it. Or download the newest `touchstone` bundle from the [releases](https://github.com/nyxiereal/calcite-plugins/releases) and put it in `plugins/`, still packed. Then restart.
+1. Run `/plugin install touchstone` in the server console to install it from the [store](https://calcitemc.com/plugins/touchstone). Or download the newest `touchstone` bundle from the [releases](https://github.com/nyxiereal/calcite-plugins/releases) and put it in `plugins/`, still packed. Then restart.
 2. If `require-trusted-plugins=true` is set in `calcite.properties`, add `touchstone` to `trusted-plugins` and grant this in `plugins/capabilities.toml`:
 
    ```toml

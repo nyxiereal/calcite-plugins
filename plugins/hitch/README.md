@@ -8,7 +8,7 @@ The lead pulls past six blocks and snaps past twelve. Either player can crouch t
 
 ## Install
 
-Use `/plugin install hitch` in the console once the [store](https://calcitemc.com/plugins/hitch) lists it. Or put the packed `.calcite` file from the [releases](https://github.com/nyxiereal/calcite-plugins/releases) in `plugins/` and start Calcite. Players need no mod.
+Run `/plugin install hitch` in the server console to install it from the [store](https://calcitemc.com/plugins/hitch). Or put the packed `.calcite` file from the [releases](https://github.com/nyxiereal/calcite-plugins/releases) in `plugins/` and start Calcite. Players need no mod.
 
 Hitch runs on Wasmtime with Calcite plugin API 1.20. On servers with `require-trusted-plugins=true`, include `hitch` in `wasm-plugins`. Calcite grants `events`, `persistence`, `virtual` and `world_write` by default.
 

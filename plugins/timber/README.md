@@ -16,7 +16,7 @@ The outline shows the candidate logs, including the first one. Timberline scans 
 
 ## Install
 
-1. Run `/plugin install timber` in the console, once the [store](https://calcitemc.com/plugins/timber) lists it. Or download the newest `timber` bundle from the [releases](https://github.com/nyxiereal/calcite-plugins/releases) and put it in `plugins/`, still packed.
+1. Run `/plugin install timber` in the server console to install it from the [store](https://calcitemc.com/plugins/timber). Or download the newest `timber` bundle from the [releases](https://github.com/nyxiereal/calcite-plugins/releases) and put it in `plugins/`, still packed.
 2. Merge this section into `plugins/capabilities.toml` to allow player mining beyond normal reach.
 
 ```toml

@@ -15,7 +15,7 @@ This is an early version. Most of its tests run real servers against a stand-in 
 
 ## Install
 
-Run `/plugin install discord_bridge` in the console, once the [store](https://calcitemc.com/plugins/discord_bridge) lists it. Or download the newest `discord_bridge` bundle from the [releases](https://github.com/nyxiereal/calcite-plugins/releases) and put it in `plugins/`, still packed. Then follow these steps. The plugin was called Discord Bridge before, and its ID is still `discord_bridge`.
+Run `/plugin install discord_bridge` in the server console to install it from the [store](https://calcitemc.com/plugins/discord_bridge). Or download the newest `discord_bridge` bundle from the [releases](https://github.com/nyxiereal/calcite-plugins/releases) and put it in `plugins/`, still packed. Then follow these steps. The plugin was called Discord Bridge before, and its ID is still `discord_bridge`.
 
 ### 1. Make the bot
 
