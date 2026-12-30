@@ -1,6 +1,6 @@
 id = "timber"
 name = "Timberline"
-version = "0.2.1"
+version = "0.3.0"
 api_version = "1.19"
 capabilities = ["virtual", "persistence", "events", "world_write", "mine_as_player", "mine_from_origin"]
 
@@ -12,7 +12,7 @@ homepage = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/timbe
 source = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/timber"
 issues = "https://github.com/nyxiereal/calcite-plugins/issues"
 license = "GPL-3.0-only"
-notes = "New name: Timber is now Timberline. Its ID, settings and data stay the same."
+notes = "Timberline fells large trees in batches of eight logs and resumes interrupted chops with the same tool. You can raise max_logs to 1,024. For tall trees, set mining-origin-radius to 64 in plugins/capabilities.toml. Check your existing max_logs setting when upgrading. This release uses GPLv3."
 description_file = "assets/description.md"
 
 [[directory.compatibility]]

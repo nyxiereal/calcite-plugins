@@ -5,7 +5,7 @@ import calcite.attrs.{Owner, session, config, nbt, on, plugin, task}
 import calcite.kit.{BreakTarget, Event, Nbt, TaskOn, from_bytes, poll_breaks, queue_breaks, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "timber", name: "Timberline", version: "0.2.1", api: "1.19")
+@plugin(id: "timber", name: "Timberline", version: "0.3.0", api: "1.19")
 pub struct Timber {
     config: Config
     preview: Preview
