@@ -1,0 +1,52 @@
+/// The other plugins Touchstone's tests need: one that fells trees, one that protects blocks, and
+/// one with a world of its own, which is gone once the server restarts without it.
+import calcite.{AbiError, BlockPos, GlobalCtx, RegionCtx, World}
+import calcite.attrs.{Priority, every, on, plugin}
+import calcite.kit.{BreakTarget, Event, queue_breaks, to_bytes}
+import std.nbt.{Tag}
+
+const WORLD: str = "helper:gone"
+
+@plugin(id: "helper", name: "Helper", version: "0.1.0", api: "1.20")
+pub struct Helper {
+    felled: Felled
+    kept: Kept
+    open: Open
+}
+
+// Breaks every oak log around one the player dug, a few ticks' work for the server.
+@on("player_mined")
+pub fn felled(ctx: RegionCtx, e: Event) ! AbiError {
+    if e.get<bool>("secondary") ?? false { return }
+    let player = e.player("player") else return
+    let root = e.get<BlockPos>("pos") else return
+    let world = World { raw: e.get<u64>("world") ?? 0 }
+    if not (try ctx.block_state_name(e.get<u32>("state") ?? 0)).starts_with("minecraft:oak_log") { return }
+    var logs = List<BreakTarget>()
+    for x in -6..7 {
+        for y in 0..3 {
+            for z in -6..7 {
+                let pos = BlockPos { x: root.x + x, y: root.y + y, z: root.z + z }
+                let state = try ctx.block_get(world, pos)
+                if (try ctx.block_state_name(state)).starts_with("minecraft:oak_log") { logs.push(BreakTarget { pos: pos, expected: state, parent: 0 }) }
+            }
+        }
+    }
+    if logs.is_empty() { return }
+    _ = try queue_breaks(ctx, player, world, e.get<i64>("origin") ?? 0, logs, 0)
+}
+
+// Oak logs that lie along X stay.
+@on("block_break", priority: Priority.Late)
+pub fn kept(ctx: RegionCtx, e: Event) ! AbiError {
+    if (try ctx.block_state_name(e.get<u32>("state") ?? 0)) == "minecraft:oak_log[axis=x]" { try Event.cancel(ctx, true) }
+}
+
+@every(ticks: 20, delay: 1)
+pub fn open(ctx: GlobalCtx) ! AbiError {
+    if let ok(_) = ctx.world_by_name(String(WORLD)) { return }
+    var settings = LinkedMap<String, Tag>()
+    settings.insert("like", Tag.String("minecraft:overworld"))
+    // Only a server that allows dynamic worlds has it.
+    if let err(_) = ctx.world_create(String(WORLD), to_bytes(Tag.Compound(settings))) { return }
+}

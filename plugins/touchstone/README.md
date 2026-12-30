@@ -31,6 +31,15 @@ It doesn't catch everything. A cheat that stays inside vanilla's limits, such as
 
 The combat and block checks try the previous and current look angles. When a turn arrives just after an action, Touchstone checks it against the original target and eye position. Reach accounts for the selected weapon and its attribute modifiers. Touchstone skips spear distance checks when it lacks a matching movement sample, such as when a mount carries the player.
 
+Breaking a block without looking at it adds one point to the `dig` check. Breaking a block you face removes half a point. Touchstone normally refuses a blind break at five points.
+
+For 200 ticks after a harvest, another plugin can break blocks for the player. Calcite identifies the plugin only after the harvest, so Touchstone lets one blind break at the limit finish before deciding what to do.
+
+- If another plugin harvested the block, Touchstone ignores that break and checks the next one the same way.
+- If the player harvested it, Touchstone records a violation and refuses further blind breaks at the limit.
+- If a plugin cancelled the break, the block stays in place and the check waits for the next break.
+- If the block broke without a harvest, as when digging stone by hand, Touchstone skips that break and resumes normal enforcement.
+
 The `noslow` and `knockback` checks need `raw_packets` and a fresh login after installation. Touchstone reads the active hand from the server and checks how much the item slows the player. Knockback checks use the velocity sent to that player. Touchstone waits for a ping reply and three client ticks before judging the movement. It skips uncertain cases, including missing replies, obstacles and water.
 
 The boat check follows a boat or raft for 32 ticks after a wind charge launches it over land or water. One charge can lift a stationary boat about 18 blocks. Touchstone checks every four ticks and stops its motion if it has risen more than 21 blocks. If the boat rises more than half a block in the next four ticks, Touchstone returns it and its riders to the last position it saw within the limit. Another blast can add a real boost, so it ends the check. With `refuse = false`, Touchstone only logs the coordinates and rise.

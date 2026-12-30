@@ -15,7 +15,7 @@ import protocol.wire.{Reader}
 import resources.identifier.{Identifier}
 import server.link.{Link}
 import std.env.{variable}
-import std.fs.{copy, make_dir_all, temp_dir, write_text}
+import std.fs.{copy, make_dir_all, remove_file, temp_dir, write_text}
 import std.math
 import std.net.{Net}
 import std.path.{join}
@@ -224,22 +224,32 @@ fn install(wasm: bool, plugins: String, config: String) {
     write_text(join(join(plugins.copy(), "touchstone"), "config.toml"), config)!
 }
 
-fn start(wasm: bool, config: String, installed: bool = true, prison: String? = none, fresh: bool = true) -> Rig {
+/// The plugin in `tests/helper`, beside Touchstone.
+fn install_helper(plugins: String) {
+    let built = variable("TOUCHSTONE") ?? panic("TOUCHSTONE is the folder with the built plugins")
+    copy(join(built.copy(), "helper.wasm"), join(plugins.copy(), "helper.wasm"))!
+    copy(join(built, "helper.toml"), join(plugins, "helper.toml"))!
+}
+
+fn start(wasm: bool, config: String, installed: bool = true, prison: String? = none, fresh: bool = true, helper: bool = false) -> Rig {
     let dir = prison.copy() ?? temp_dir()!
     let plugins = join(dir.copy(), "plugins")
     make_dir_all(plugins.copy())!
     if installed and fresh { install(wasm, plugins, config) }
+    if helper { install_helper(plugins) }
     // A move that comes once the plugin's time for its client is spent is turned back unseen, and the
     // moves here come faster than any player's. So that a slow machine gives the same answers, it has long.
     var settings = Settings { budgets: Budgets { tick_ms: 1000 }, dir: plugins, cache: join(dir.copy(), "cache"), reports: join(dir.copy(), "reports"), universe: dir.copy() }
-    if wasm { settings.wasm = some(WasmConfig { allow_download: true }) } else { settings.trusted = ["touchstone"] }
+    if wasm or helper { settings.wasm = some(WasmConfig { allow_download: true }) }
+    if not wasm { settings.trusted = ["touchstone"] }
+    let expected: List<String> = if helper { ["helper", "touchstone"] } else { ["touchstone"] }
     if prison != none {
         settings.budgets = Budgets {}
         settings.configure_dynamic_worlds()
         let vanilla = load_vanilla_data()
         var host = PluginHost.boot(settings, [], some(vanilla.registries.copy()))
         let startup = host.take_notices()
-        assert(host.load_order == [String("touchstone")], "{startup}")
+        assert(host.load_order == expected, "{host.load_order} {startup}")
         var rig = plugin_server(host, dir, fresh, worldgen: true, saving: true)
         let spawn = Spawn { dimension: Identifier { namespace: "minecraft", path: "overworld" }, pos: BlockPos { x: 0, y: -60, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }
         rig.server.set_spawn(spawn, 0, some(PlayerFiles { folder: "{dir}/world/players/data" }))
@@ -248,7 +258,7 @@ fn start(wasm: bool, config: String, installed: bool = true, prison: String? = n
     }
     var host = PluginHost.start(settings, [])
     let startup = host.take_notices()
-    assert(not installed or host.load_order == [String("touchstone")], "{startup}")
+    assert(not installed or host.load_order == expected, "{host.load_order} {startup}")
     let vanilla = load_vanilla_data()
     host.bind_registries(vanilla.registries.copy())
     let net = Net.new()!
@@ -1170,10 +1180,222 @@ fn shadow(wasm: bool) {
     run_child("shadow", "SHADOW_DISABLED", dir)
 }
 
+/// A sword's sweep where the mob aimed at is of a kind Touchstone doesn't judge.
+fn sweeps(rig: mut Rig, boss: usize, c: usize) {
+    let hardy = "NoAI:1b,Health:1000f,attributes:[\{id:\"minecraft:max_health\",base:1000\},\{id:\"minecraft:knockback_resistance\",base:1\}]"
+    rig.console("item replace entity Steve weapon.mainhand with diamond_sword")
+    var w = put(mut rig, c, 500.5, -60.0, 0.5)
+    rig.console("summon horse 500.5 -60 3.0 \{{hardy}\}")
+    rig.tick()
+    let ids = rig.server.mob_ids_for_test(0)
+    assert(ids.len() == 1, "mobs: {ids}")
+    rig.console("summon zombie 502.0 -60 2.6 \{{hardy},Tags:[\"beside\"]\}")
+    look(mut rig, c, mut w, 0.0, 0.0)
+    for _ in 0..12 {
+        // A sweep needs a full charge.
+        rig.tick_n(15)
+        hit(mut rig, c, ids[0])
+    }
+    let health = answer(mut rig, "data get entity @e[tag=beside,limit=1] Health")
+    assert(not health.contains("1000"), "no sweep reached the zombie: {health}")
+    clean(mut rig, boss, "sweeping a zombie beside a horse", 0)
+    rig.console("kill @e[type=!player]")
+    rig.tick_n(25)
+}
+
+/// Digs one block and says whether it's gone.
+fn dug(rig: mut Rig, c: usize, x: i32, z: i32, block: str) -> bool {
+    rig.console("setblock {x} -60 {z} {block}")
+    rig.tick()
+    mine(mut rig, c, x, -60, z)
+    return answer(mut rig, "execute if block {x} -60 {z} air").contains("passed")
+}
+
+fn plant(rig: mut Rig, z: i32) {
+    for y in [-60, -59] { rig.console("fill 598 {y} {z} 602 {y} {z} oak_log") }
+    rig.tick()
+}
+
+// Digs the log at `z`, has the helper fell the ten at `tree`, and checks that all of them went.
+fn fell(rig: mut Rig, c: usize, z: i32, tree: i32) {
+    plant(mut rig, tree)
+    assert(dug(mut rig, c, 600, z, "oak_log"), "the first log stayed")
+    rig.tick_n(8)
+    let left = answer(mut rig, "execute if blocks 598 -60 {tree} 602 -59 {tree} 598 -50 {tree} all")
+    assert(left.contains("passed"), "part of the tree stayed: {left}")
+}
+
+/// Trees that another plugin fells for a player whose own digging is already in doubt.
+fn fells(rig: mut Rig, boss: usize, c: usize) {
+    rig.console("gamerule block_drops false")
+    rig.console("effect give Steve haste infinite 100 true")
+    rig.console("item replace entity Steve weapon.mainhand with netherite_axe[enchantments=\{efficiency:5\}]")
+    var w = put(mut rig, c, 600.5, -60.0, 0.5)
+    look(mut rig, c, mut w, 0.0, 30.0)
+    rig.tick_n(3)
+    for _ in 0..3 { fell(mut rig, c, 3, -2) }
+    clean(mut rig, boss, "felling trees behind their back", 0)
+
+    // Four blind digs are one short of a violation. The last one fells a tree.
+    look(mut rig, c, mut w, 180.0, 30.0)
+    rig.tick_n(3)
+    for _ in 0..3 { assert(dug(mut rig, c, 600, 3, "dirt")) }
+    fell(mut rig, c, 3, 2)
+    clean(mut rig, boss, "a tree felled after four blind digs", 0)
+
+    // The fifth is let go, as it could be the plugin's, and counts. From then on they're refused.
+    var kept = 0
+    for _ in 0..6 { if not dug(mut rig, c, 600, 3, "dirt") { kept += 1 } }
+    assert(kept == 5, "{kept} of 6 blind digs were refused")
+    rig.console("setblock 600 -60 3 air")
+    caught(mut rig, boss, "digging behind their back beside a plugin that fells trees", "dig 6")
+
+    // One honest dig right after that, with the count still high.
+    look(mut rig, c, mut w, 0.0, 30.0)
+    rig.tick_n(3)
+    fell(mut rig, c, 3, -2)
+    clean(mut rig, boss, "a tree felled by an honest dig after blind ones", 0)
+    look(mut rig, c, mut w, 180.0, 30.0)
+    rig.tick_n(3)
+    kept = 0
+    for _ in 0..4 { if not dug(mut rig, c, 600, 3, "dirt") { kept += 1 } }
+    assert(kept == 3, "{kept} of 4 blind digs were refused")
+    caught(mut rig, boss, "digging behind their back again", "dig 4")
+}
+
+/// Blind breaks over the limit that `player_mined` never hears of.
+fn unheard(rig: mut Rig, boss: usize, c: usize) {
+    var w = put(mut rig, c, 600.5, -60.0, 0.5)
+    // `fells` left the count at its highest. An honest dig makes room for a plugin's breaks, and
+    // another plugin keeps two of the logs, the first of them before any other is felled.
+    look(mut rig, c, mut w, 0.0, 30.0)
+    rig.tick_n(3)
+    plant(mut rig, -2)
+    rig.console("setblock 598 -60 -2 oak_log[axis=x]")
+    rig.console("setblock 600 -60 -2 oak_log[axis=x]")
+    assert(dug(mut rig, c, 600, 3, "oak_log"), "the first log stayed")
+    rig.tick_n(8)
+    for x in 598..603 {
+        for y in [-60, -59] {
+            let gone = answer(mut rig, "execute if block {x} {y} -2 air").contains("passed")
+            let protected = y == -60 and (x == 598 or x == 600)
+            assert(gone != protected, "the log at {x} {y}, gone: {gone}")
+        }
+    }
+    clean(mut rig, boss, "a tree felled in part, as a plugin protects some of it", 0)
+    rig.console("fill 598 -60 -2 602 -59 -2 air")
+
+    // An axe breaks snow but doesn't harvest it. The first is let go and never settled, so the
+    // room ends there, whatever comes next.
+    look(mut rig, c, mut w, 180.0, 30.0)
+    rig.tick_n(3)
+    assert(dug(mut rig, c, 600, 3, "snow"), "the first blind dig was refused")
+    for block in ["dirt", "snow", "snow"] { assert(not dug(mut rig, c, 600, 3, block), "a blind dig of {block} got through") }
+    rig.console("setblock 600 -60 3 air")
+    caught(mut rig, boss, "blind digs that harvest nothing", "dig 3")
+
+    // An honest dig doesn't hide one that was never settled, and makes room for one more.
+    look(mut rig, c, mut w, 0.0, 30.0)
+    rig.tick_n(3)
+    assert(dug(mut rig, c, 600, 3, "dirt"))
+    look(mut rig, c, mut w, 180.0, 30.0)
+    rig.tick_n(3)
+    assert(dug(mut rig, c, 600, 3, "snow"))
+    look(mut rig, c, mut w, 0.0, 30.0)
+    rig.tick_n(3)
+    assert(dug(mut rig, c, 600, 3, "snow"))
+    look(mut rig, c, mut w, 180.0, 30.0)
+    rig.tick_n(3)
+    assert(not dug(mut rig, c, 600, 3, "snow"), "facing snow made room for a blind dig")
+    rig.console("setblock 600 -60 3 air")
+    caught(mut rig, boss, "blind digs that harvest nothing around an honest one", "dig 1")
+}
+
+/// Joins a player whose return point is gone, and has them put down in the Overworld.
+fn comes_back(rig: mut Rig, name: str) {
+    let c = rig.join(String(name))
+    let first = rig.clients[c].at
+    for _ in 0..200 {
+        rig.tick()
+        rig.accept_pending(c)
+        if rig.clients[c].at == (8.5, -60.0, 8.5) { break }
+    }
+    // Long enough for the sweep over all players to have its say too.
+    rig.tick_n(45)
+    rig.accept_pending(c)
+    faults(mut rig)
+    let dimension = answer(mut rig, "data get entity {name} Dimension")
+    let status = answer(mut rig, "touchstone player {name}")
+    assert(rig.clients[c].at == (8.5, -60.0, 8.5) and dimension.contains("minecraft:overworld"), "{name}, who joined at {first}, is stranded: {rig.clients[c].at} {dimension} {status}")
+    assert(not status.contains("Shadow Realm"), status)
+    println("  back   {name}")
+}
+
+/// Prisoners let go while offline, by a reset and by turning the Shadow Realm off, whose return point was in a world that no longer exists.
+fn release(wasm: bool) {
+    if let saved = variable("RELEASE_RESET") {
+        var rig = start(wasm, String(), prison: some(saved), fresh: false)
+        // Back in the cell first, as the server only knows the name of someone who's joined.
+        let c = rig.join("Steve")
+        wait_for_cell(mut rig, c)
+        rig.console("kick Steve")
+        assert(rig.closes(c))
+        rig.tick_n(3)
+        assert(answer(mut rig, "touchstone reset Steve").contains("Cancelled"))
+        stopped(mut rig)
+        if let d = mut rig.server.driver.value { d.host.shutdown() }
+        return
+    }
+    if let saved = variable("RELEASE_DISABLED") {
+        var rig = start(wasm, String(), prison: some(saved.copy()), fresh: false)
+        // Without the Shadow Realm, a player saved in it joins at the same coordinates in the
+        // dimension of the world's spawn. From this one, the Overworld has yet to load.
+        let spawn = Spawn { dimension: Identifier { namespace: "minecraft", path: "the_nether" }, pos: BlockPos { x: 0, y: 64, z: 0 }, yaw: 0.0f32, pitch: 0.0f32 }
+        rig.server.set_spawn(spawn, 0, some(PlayerFiles { folder: join(saved, "world/players/data") }))
+        for name in ["Steve", "Alex"] { comes_back(mut rig, name) }
+        stopped(mut rig)
+        if let d = mut rig.server.driver.value { d.host.shutdown() }
+        return
+    }
+    let dir = temp_dir()!
+    var rig = start(wasm, String("shadow_realm = true\n"), prison: some(dir.copy()), helper: true)
+    for name in ["Steve", "Alex"] {
+        let c = rig.join(String(name))
+        rig.console("gamemode creative {name}")
+        for _ in 0..400 {
+            rig.console("execute in helper:gone run tp {name} 100.5 200 100.5")
+            rig.tick_n(3)
+            rig.accept_pending(c)
+            if rig.clients[c].at.1 == 200.0 { break }
+        }
+        let dimension = answer(mut rig, "data get entity {name} Dimension")
+        assert(dimension.contains("helper:gone"), "wrong dimension: {dimension}")
+        for _ in 0..1200 {
+            let said = answer(mut rig, "touchstone jail {name} testing")
+            if said.contains("now") { break }
+            assert(said.contains("ready"), said)
+            rig.tick()
+        }
+        wait_for_cell(mut rig, c)
+    }
+    faults(mut rig)
+    stopped(mut rig)
+    if let d = mut rig.server.driver.value { d.host.shutdown() }
+    for file in ["helper.wasm", "helper.toml"] { remove_file("{dir}/plugins/{file}")! }
+    run_child("release", "RELEASE_RESET", dir, keep: true)
+    write_text("{dir}/plugins/touchstone/config.toml", "shadow_realm = false\n")!
+    run_child("release", "RELEASE_DISABLED", dir)
+}
+
 pub fn main() {
     let wasm = variable("RUNTIME") == some(String("wasm"))
     if variable("CASE") == some(String("shadow")) {
         shadow(wasm)
+        println("ok")
+        return
+    }
+    if variable("CASE") == some(String("release")) {
+        release(wasm)
         println("ok")
         return
     }
@@ -1188,7 +1410,8 @@ pub fn main() {
     }
     let alerts = variable("CASE") == some(String("alerts"))
     let cfg = if alerts { "player_alerts_only = true\nshadow_realm = true\nkick_level = 1\n" } else { "kick_level = 0\n" }
-    var rig = start(wasm, String(cfg))
+    let others = variable("CASE") == some(String("others"))
+    var rig = start(wasm, String(cfg), helper: others)
     let boss = rig.join("Boss")
     rig.console("op Boss")
     // A slime that wanders in would throw them about.
@@ -1196,6 +1419,15 @@ pub fn main() {
     rig.console("kill @e[type=!player]")
     let c = rig.join("Steve")
     rig.console("gamemode survival Steve")
+    if others {
+        sweeps(mut rig, boss, c)
+        fells(mut rig, boss, c)
+        unheard(mut rig, boss, c)
+        stopped(mut rig)
+        if let d = mut rig.server.driver.value { d.host.shutdown() }
+        println("ok")
+        return
+    }
     if variable("CASE") == some(String("combat")) {
         using_items(mut rig, boss, c, false)
         blows(mut rig, boss, c)

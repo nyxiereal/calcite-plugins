@@ -19,6 +19,12 @@ build/plugin/touchstone.toml: plugin.toml
 	@mkdir -p build/plugin
 	cp $< $@
 
+# Stands in for the other plugins the tests need. It's never packed.
+build/plugin/helper.wasm: $(wildcard tests/helper/*) $(wildcard $(SDK)/*.calx)
+	@mkdir -p build/plugin
+	cp tests/helper/plugin.toml build/plugin/helper.toml
+	cd tests/helper && calx build --release --target wasm32 helper.calx -o ../../$@
+
 unit:
 	cd src && for f in motion sight gear packets; do calx test $$f.calx || exit 1; done
 
@@ -32,10 +38,10 @@ $(LAB)/touchstone: tests/touchstone.calx
 	cp tests/*.calx $(LAB)/src/test/
 	cd $(LAB) && calx build $(LABFLAGS) src/test/touchstone.calx -o touchstone
 
-READY := $(LAB)/touchstone build/plugin/touchstone.wasm build/plugin/touchstone.$(EXT) build/plugin/touchstone.toml
+READY := $(LAB)/touchstone build/plugin/touchstone.wasm build/plugin/touchstone.$(EXT) build/plugin/touchstone.toml build/plugin/helper.wasm
 test: unit $(READY)
 	cd $(LAB) && failed=0; jobs=; \
-	for r in native wasm; do for c in play timer alerts shadow combat; do \
+	for r in native wasm; do for c in play timer alerts shadow combat others release; do \
 		TOUCHSTONE=$(abspath build/plugin) RUNTIME=$$r CASE=$$c timeout 600 ./touchstone > $$r-$$c.log 2>&1 & jobs="$$jobs $$!"; \
 	done; done; \
 	for j in $$jobs; do wait $$j || failed=1; done; \

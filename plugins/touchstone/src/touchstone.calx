@@ -16,7 +16,7 @@ import calcite.attrs.{Access, nbt, Owner, Priority, command, config, event, ever
 import calcite.kit.{Argument, Part, Delivery, Event, Greedy, Nbt, Source, Stored, TaskOn, Text, To, compound, decode_record, encode_record, field, from_bytes, now_millis, str_required, tell, to_bytes}
 import gear.{Block, number, Limits, block_of, limits_of, lunge_of, prized, rock, wet, weapon}
 import motion.{AIR_DRAG, Body, PLAIN, REST, SLACK, ahead_after, side_limit, slip_of, up_limit}
-import shadow.{Cell, Gate, Lighting, Portal, Realm, Relight, Respawn, Sentence, Visit, imprison, rejoin, watch}
+import shadow.{Cell, Depart, Gate, Leaving, Lighting, Portal, Realm, Relight, Respawn, Sentence, Visit, imprison, rejoin, watch}
 import sight.{Hull, Vec, View, MISS, reach_to, size_of}
 import std.bytes.{f64_le, u32_le, u64_le}
 import std.nbt.{Tag}
@@ -54,11 +54,14 @@ pub struct Touchstone {
     placed: Placed
     mined: Mined
     broken: Broken
+    vetoed: Vetoed
     lighting: Lighting
     relight: Relight
     realm: Realm
     cell: Cell
     sentence: Sentence
+    leaving: Leaving
+    depart: Depart
     visit: Visit
     gate: Gate
     portal: Portal
@@ -217,6 +220,10 @@ pub struct Fight {
     pub aim: f64 = 0.0
     pub build: f64 = 0.0
     pub dig: f64 = 0.0
+    /// Until when a plugin may break blocks for them, as one that fells trees does.
+    pub helped_until: i64 = -1
+    /// Whether `player_mined` has yet to say who broke the block that's one too many.
+    pub unsettled: bool = false
 }
 
 /// Each check's level, when it was last added to, and when staff were last told.
@@ -1143,13 +1150,17 @@ fn next_look(ctx: RegionCtx, player: Player, turn: Turn, pending: PendingLook) !
 pub fn attacked(ctx: RegionCtx, e: Event) ! AbiError {
     let player = e.player("player") else return
     let entity = e.get<u64>("entity") else return
-    let ok(target) = ctx.entity_snapshot(Entity { raw: entity }) else return
-    let (width, height) = size_of(try ctx.id_name(RegistryEntry { raw: target.kind })) else return
     let tick = try ctx.server_tick()
     var fight = try Fight.of(ctx, player)
-    // A sweep asks for each entity it meets, after the one that was aimed at.
+    // A sweep asks for each entity it meets, after the one that was aimed at. That one is noted
+    // even where it can't be judged, or the sweep's next would pass for it.
     let aimed = fight.tick != tick
-    fight.tick = tick
+    if aimed {
+        fight.tick = tick
+        try fight.put(ctx, player)
+    }
+    let ok(target) = ctx.entity_snapshot(Entity { raw: entity }) else return
+    let (width, height) = size_of(try ctx.id_name(RegistryEntry { raw: target.kind })) else return
     let me = try ctx.player_location(player)
     let view = try looking(ctx, player, me, tick)
     let (hulls, slack) = try seen_at(ctx, target, width, height, tick)
@@ -1253,36 +1264,84 @@ pub fn placed(ctx: RegionCtx, e: Event) ! AbiError {
     if bad and (try flag(ctx, player, Check.Build, String("placed blocks without looking"))) { try Event.cancel(ctx, true) }
 }
 
+const BLIND_DIG: str = "broke blocks without looking"
+
+/// How long after a direct harvest the server breaks blocks a plugin asks for.
+const HELPED_FOR: i64 = 200
+
 @on("block_break", priority: Priority.Late)
 pub fn broken(ctx: RegionCtx, e: Event) ! AbiError {
     let player = e.player("player") else return
     let at = e.get<BlockPos>("pos") else return
     let faced = try faces(ctx, player, [at])
     var fight = try Fight.of(ctx, player)
+    if fight.unsettled {
+        // The last one was neither refused nor harvested. What a plugin breaks is always
+        // harvested, so stop making room for one.
+        fight.unsettled = false
+        fight.helped_until = -1
+        try fight.put(ctx, player)
+    }
     if faced and fight.dig == 0.0 { return }
     if not faced and (try spared(ctx, player)) { return }
     if not faced and fight.dig < 4.0 {
         try recheck(ctx, player, Check.Dig, [Hull.cell(at.x, at.y, at.z).grown(SLACK)], (try Worn.of(ctx, player)).limits.block_reach)
     }
     let (left, bad) = count(fight.dig, faced)
+    // This event doesn't say whether a plugin broke the block. Where one may have, let it go and
+    // have `player_mined` settle it.
+    fight.unsettled = bad and (try ctx.server_tick()) <= fight.helped_until
+    if fight.unsettled {
+        try fight.put(ctx, player)
+        return
+    }
     fight.dig = left
     try fight.put(ctx, player)
-    if bad and (try flag(ctx, player, Check.Dig, String("broke blocks without looking"))) { try Event.cancel(ctx, true) }
+    if bad and (try flag(ctx, player, Check.Dig, String(BLIND_DIG))) { try Event.cancel(ctx, true) }
+}
+
+// A break that any plugin refused never reaches `player_mined`, and nothing came of it to count.
+@on("block_break", priority: Priority.Observe)
+pub fn vetoed(ctx: RegionCtx, e: Event) ! AbiError {
+    if not (try ctx.event_cancelled()) { return }
+    let player = e.player("player") else return
+    var fight = try Fight.of(ctx, player)
+    if not fight.unsettled { return }
+    fight.unsettled = false
+    try fight.put(ctx, player)
+}
+
+// Only `player_mined` says whether a plugin broke the block, such as one that fells trees. Take
+// back what `broken` counted if so, and count what it left unsettled if not.
+fn settle(ctx: RegionCtx, player: Player, at: BlockPos, secondary: bool) ! AbiError {
+    var fight = try Fight.of(ctx, player)
+    if fight.dig == 0.0 { return }
+    let unsettled = fight.unsettled
+    fight.unsettled = false
+    if secondary {
+        if not unsettled {
+            if try faces(ctx, player, [at]) { return }
+            fight.dig = (fight.dig - 1.0).max(0.0)
+        }
+        try fight.put(ctx, player)
+        return
+    }
+    fight.helped_until = (try ctx.server_tick()) + HELPED_FOR
+    if unsettled {
+        fight.dig = 5.0
+        // It's too late to cancel this one, so `broken` cancels the next.
+        if try flag(ctx, player, Check.Dig, String(BLIND_DIG)) { fight.helped_until = -1 }
+    }
+    try fight.put(ctx, player)
 }
 
 @on("player_mined", priority: Priority.Observe)
 pub fn mined(ctx: RegionCtx, e: Event) ! AbiError {
     let player = e.player("player") else return
     let at = e.get<BlockPos>("pos") else return
-    if e.get<bool>("secondary") ?? false {
-        // A plugin broke it, such as one that fells trees, which only this event says.
-        var fight = try Fight.of(ctx, player)
-        if fight.dig > 0.0 and not (try faces(ctx, player, [at])) {
-            fight.dig = (fight.dig - 1.0).max(0.0)
-            try fight.put(ctx, player)
-        }
-        return
-    }
+    let secondary = e.get<bool>("secondary") ?? false
+    try settle(ctx, player, at, secondary)
+    if secondary { return }
     if (try ctx.player_game_mode(player)) != GAME_MODE_SURVIVAL { return }
     let world = e.get<u64>("world") else return
     let state = e.get<u32>("state") else return

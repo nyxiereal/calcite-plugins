@@ -1,11 +1,11 @@
 /// The Shadow Realm has one shared cell and a saved return point for each prisoner.
 module shadow
 
-import calcite.{AbiError, BlockBox, BlockPos, CAP_RAW_PACKETS, FEATURE_RAW_PACKETS, GlobalCtx, HEIGHTMAP_MOTION_BLOCKING, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Location, PROTOCOL_STATE_PLAY, Player, REGISTRY_MOB_EFFECT, RegionCtx, SOUND_CATEGORY_AMBIENT, STATUS_DENIED, STATUS_STALE_HANDLE, Vec3, WORLD_OPEN_STATE_FAILED, WORLD_OPEN_STATE_PENDING, World}
+import calcite.{AbiError, BlockBox, BlockPos, CAP_RAW_PACKETS, FEATURE_RAW_PACKETS, GlobalCtx, HEIGHTMAP_MOTION_BLOCKING, LOG_LEVEL_INFO, LOG_LEVEL_WARN, Location, PROTOCOL_STATE_PLAY, Player, REGISTRY_MOB_EFFECT, RegionCtx, SOUND_CATEGORY_AMBIENT, STATUS_BUDGET_EXCEEDED, STATUS_DENIED, STATUS_STALE_HANDLE, Vec3, WORLD_OPEN_STATE_FAILED, WORLD_OPEN_STATE_PENDING, World}
 import calcite.attrs.{Owner, Priority, message, on, save, session, task}
 import calcite.kit.{Delivery, Event, Place, TaskOn, To, to_bytes}
 import calcite.world_tools.{ACT_ARRIVE, ACT_BREAK, ACT_BUILD, ACT_ENTER, ACT_LEAVE, ACT_WARP, CAUSE_FALLING, CAUSE_PISTON, EDIT_DONE, EDIT_STOPPED, Edit, Guard, all_explosions, all_fluids, end_edit, mask_of, read_edit, set_guards}
-import std.bytes.{put_u32_le}
+import std.bytes.{put_u32_le, put_u64_le, u64_le}
 import std.nbt.{Tag, decode_named}
 import std.zlib.{crc32}
 
@@ -49,6 +49,12 @@ impl Sentence {
     fn allowed(self, enabled: bool, alerts_only: bool) -> bool {
         return enabled and (not alerts_only or self.reason != "")
     }
+}
+
+/// Until when `depart` has a player in hand, so `watch` doesn't take them for returned.
+@session(per: Owner.Player)
+pub struct Leaving {
+    pub until: i64 = -1
 }
 
 pub fn imprison(ctx: RegionCtx, player: Player) -> bool ! AbiError {
@@ -171,6 +177,7 @@ pub fn watch(ctx: GlobalCtx, enabled: bool, alerts_only: bool) ! AbiError {
             sentence.release()
             try sentence.put(ctx, player)
         }
+        if sentence.released and tick <= (try Leaving.of(ctx, player)).until { continue }
         if sentence.released and info.world != realm.world {
             try Sentence.clear(ctx, player)
             continue
@@ -180,7 +187,7 @@ pub fn watch(ctx: GlobalCtx, enabled: bool, alerts_only: bool) ! AbiError {
 }
 
 pub fn rejoin(ctx: RegionCtx, player: Player, enabled: bool, alerts_only: bool) ! AbiError {
-    let sentence = try Sentence.of(ctx, player)
+    var sentence = try Sentence.of(ctx, player)
     let keep = sentence.allowed(enabled, alerts_only) and sentence.active()
     if sentence.origin.world == "" {
         if keep { _ = try imprison(ctx, player) }
@@ -194,26 +201,56 @@ pub fn rejoin(ctx: RegionCtx, player: Player, enabled: bool, alerts_only: bool) 
     }
     // Before the dimension reopens, Calcite can load its coordinates in the Overworld.
     let at = try ctx.player_location(player)
-    if not keep { try Sentence.clear(ctx, player) }
     if at.world == realm.world or inside(Vec3 { x: at.x, y: at.y, z: at.z }) {
-        try go_back(ctx, player, sentence.origin)
+        if not keep and not sentence.released {
+            sentence.release()
+            try sentence.put(ctx, player)
+        }
+        try send_back(ctx, player, sentence)
+    } else if not keep {
+        try Sentence.clear(ctx, player)
     }
 }
 
-fn go_back(ctx: RegionCtx, player: Player, to: Place) ! AbiError {
+// Forget a sentence only once the player is on their way, as the place they return to may still
+// have to load. If they leave before that, the next join starts over.
+fn send_back(ctx: RegionCtx, player: Player, sentence: Sentence) ! AbiError {
+    if try go_back(ctx, player, sentence.origin) {
+        if sentence.released { try Sentence.clear(ctx, player) }
+        return
+    }
+    try (Leaving { until: (try ctx.server_tick()) + 20 }).put(ctx, player)
+    var id = List<u8>()
+    put_u64_le(mut id, player.raw)
+    _ = try Depart.after(ctx, TaskOn.Player(player), 2, 0, id)
+}
+
+@task
+pub fn depart(ctx: RegionCtx, captures: List<u8>) ! AbiError {
+    let player = Player { raw: u64_le(captures, 0) }
+    let sentence = try Sentence.of(ctx, player)
+    // Once the cell is ready, `watch` puts a prisoner in it.
+    if sentence.origin.world == "" or (sentence.active() and (try Realm.of(ctx)).ready) { return }
+    try send_back(ctx, player, sentence)
+}
+
+// Whether the player is on their way. False asks for another try later.
+fn go_back(ctx: RegionCtx, player: Player, to: Place) -> bool ! AbiError {
     let ok(world) = ctx.world_by_name(to.world) else {
         // A temporary dimension can be gone by the time staff release the player.
         let overworld = try ctx.world_by_name("minecraft:overworld")
         let ok(y) = ctx.terrain_top_y(overworld, 8, 8, HEIGHTMAP_MOTION_BLOCKING) else {
-            try ctx.terrain_request(overworld, 8, 8)
-            return
+            if let err(reason) = ctx.terrain_request(overworld, 8, 8) {
+                // Other plugins' requests can use up the limit for a while.
+                if reason.code != STATUS_BUDGET_EXCEEDED { fail reason }
+            }
+            return false
         }
-        try move(ctx, player, Location { world: overworld.raw, x: 8.5, y: f64(y), z: 8.5 })
-        return
+        return try move(ctx, player, Location { world: overworld.raw, x: 8.5, y: f64(y), z: 8.5 })
     }
     let dark = try ctx.id_resolve(REGISTRY_MOB_EFFECT, "minecraft:darkness")
     try ctx.entity_remove_effect(try ctx.player_entity(player), dark)
-    try move(ctx, player, Location { world: world.raw, x: to.x, y: to.y, z: to.z, yaw: to.yaw, pitch: to.pitch })
+    return try move(ctx, player, Location { world: world.raw, x: to.x, y: to.y, z: to.z, yaw: to.yaw, pitch: to.pitch })
 }
 
 fn visit(ctx: RegionCtx, m: Visit) ! AbiError {
@@ -226,12 +263,12 @@ fn visit(ctx: RegionCtx, m: Visit) ! AbiError {
     let at = try ctx.player_location(player)
     let realm = try Realm.of(ctx)
     if sentence.released {
-        if at.world == realm.world { try go_back(ctx, player, sentence.origin) }
+        if at.world == realm.world { _ = try go_back(ctx, player, sentence.origin) }
         return
     }
     let here = Vec3 { x: at.x, y: at.y, z: at.z }
     if at.world != realm.world or not inside(here) {
-        try move(ctx, player, Location { world: realm.world, x: LANDING.x, y: LANDING.y, z: LANDING.z })
+        _ = try move(ctx, player, Location { world: realm.world, x: LANDING.x, y: LANDING.y, z: LANDING.z })
         if realm.dim { _ = try Relight.after(ctx, TaskOn.Player(player), 2, 0, [1]) }
         return
     }
@@ -241,11 +278,14 @@ fn visit(ctx: RegionCtx, m: Visit) ! AbiError {
     if m.sound { try ctx.player_sound(player, "minecraft:ambient.cave", SOUND_CATEGORY_AMBIENT, here, 1.0f32, 1.0f32) }
 }
 
-fn move(ctx: RegionCtx, player: Player, to: Location) ! AbiError {
+// Whether the server took the teleport.
+fn move(ctx: RegionCtx, player: Player, to: Location) -> bool ! AbiError {
     if let err(reason) = ctx.player_teleport(player, to) {
         // Dead players are still online. The respawn handler takes them back.
         if reason.code != STATUS_STALE_HANDLE and reason.code != STATUS_DENIED { fail reason }
+        return false
     }
+    return true
 }
 
 @on("player_teleport", priority: Priority.Late)
