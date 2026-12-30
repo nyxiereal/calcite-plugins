@@ -189,6 +189,11 @@ impl<K> Rest<K> {
         self.sent.insert(op, request);
     }
 
+    /// The operations that are under way.
+    pub fn under_way(&self) -> impl Iterator<Item = u64> {
+        self.sent.keys().copied()
+    }
+
     /// What the request of an operation is for.
     pub fn kind(&self, op: u64) -> Option<&K> {
         self.sent.get(&op).map(|request| &request.kind)

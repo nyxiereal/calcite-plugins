@@ -210,6 +210,8 @@ pub struct Bridge {
     read: (i64, usize),
     pace: Pace,
     rest: Rest<Kind>,
+    /// The messages still under way from before the token changed.
+    old_token: HashSet<u64>,
     links: Vec<Link>,
     guilds: HashMap<u64, Guild>,
     /// When a minute of asking for channels' names began, and how many were asked for.
@@ -280,6 +282,7 @@ impl Bridge {
             read: (0, 0),
             pace: read_pace(ctx),
             rest: Rest::default(),
+            old_token: HashSet::new(),
             links: Vec::new(),
             guilds: HashMap::new(),
             lookups: (0, 0),
@@ -336,6 +339,9 @@ impl Bridge {
         // A message that's under way goes on. Cancelled, it might be lost, and sent again it might come twice.
         for op in self.rest.clear(|kind| matches!(kind, Kind::Message(..))) {
             ctx.cancel(op);
+        }
+        if config.token != self.config.token {
+            self.old_token.extend(self.rest.under_way());
         }
         let restart = config.token != self.config.token
             || config.advanced != self.config.advanced
@@ -508,8 +514,11 @@ impl Bridge {
             _ => None,
         };
         let Some(outcome) = self.rest.answered(op, now, Answer::read(ctx.result(op))) else { return };
+        let old_token = self.old_token.remove(&op);
         match (outcome, listing) {
             (Outcome::Done(request, answer), _) => self.done(ctx, now, request.kind, answer),
+            // This says nothing of what the bot may do with the token it has now.
+            (Outcome::Failed(request, answer), _) if old_token && request.bot && matches!(answer.status, 401 | 403 | 404) => self.give_back(request),
             (Outcome::Failed(request, answer), _) => self.failed(ctx, now, request, answer),
             (Outcome::Again(_), Some(listing)) => {
                 // A moderator is waiting for this answer. Let them decide when to retry.
@@ -1969,6 +1978,52 @@ mod tests {
             later(&mut bridge, SECOND);
             assert_eq!(messages(), message("/channels/1/messages", "**Ann**: second"));
         }
+    }
+
+    /// `as_bot` with a message under way and one behind it, after a reload with a new token.
+    fn with_new_token(channel: u64) -> Bridge {
+        let mut bridge = as_bot();
+        say(&mut bridge, "first");
+        say(&mut bridge, "second");
+        set_config(config("new", &[(channel, None)]));
+        bridge.reload(CTX).unwrap();
+        bridge.app = Id::new_checked(8);
+        bridge.on_tick(CTX);
+        answer(&mut bridge, "GET", &format!("/channels/{channel}"), 200, json!({"type": 0, "name": "chat", "guild_id": "3"}));
+        answer(&mut bridge, "GET", &format!("/channels/{channel}/webhooks"), 403, json!({}));
+        assert_eq!(bridge.links[0].way, Way::Bot);
+        assert_eq!(messages(), message("/channels/1/messages", "**Ann**: first"));
+        bridge
+    }
+
+    #[test]
+    fn a_refusal_of_the_old_token_does_not_stop_the_new_one() {
+        for status in [401, 403, 404] {
+            let mut bridge = with_new_token(1);
+            answer(&mut bridge, "POST", "/channels/1/messages", status, json!({}));
+            assert!(bridge.has_bot() && bridge.links[0].way == Way::Bot, "after a {status}");
+            for text in ["**Ann**: first", "**Ann**: second"] {
+                assert_eq!(messages(), message("/channels/1/messages", text));
+                answer(&mut bridge, "POST", "/channels/1/messages", 200, json!({}));
+                later(&mut bridge, SECOND);
+            }
+            assert!(messages().is_empty());
+        }
+        // A message for a channel that was removed isn't sent anywhere else.
+        let mut bridge = with_new_token(2);
+        answer(&mut bridge, "POST", "/channels/1/messages", 401, json!({}));
+        assert!(bridge.has_bot() && messages().is_empty());
+    }
+
+    #[test]
+    fn a_message_the_old_token_sent_is_not_sent_twice() {
+        let mut bridge = with_new_token(1);
+        answer(&mut bridge, "POST", "/channels/1/messages", 200, json!({}));
+        later(&mut bridge, SECOND);
+        assert_eq!(messages(), message("/channels/1/messages", "**Ann**: second"));
+        // The new token can still be refused.
+        answer(&mut bridge, "POST", "/channels/1/messages", 401, json!({}));
+        assert!(!bridge.has_bot());
     }
 
     #[test]
