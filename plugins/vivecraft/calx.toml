@@ -1,6 +1,6 @@
 [package]
 name = "vivecraft"
-version = "0.1.1"
+version = "0.1.2"
 description = "Vivecraft VR support for Calcite servers"
 allow_unsafe_modules = ["calcite.abi"]
 

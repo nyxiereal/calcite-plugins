@@ -1,6 +1,6 @@
 id = "vivecraft"
 name = "Doublespar for Vivecraft"
-version = "0.1.1"
+version = "0.1.2"
 api_version = "1.22"
 capabilities = ["live", "modded_clients", "events", "commands", "persistence", "world_write"]
 
@@ -12,7 +12,7 @@ homepage = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/vivec
 source = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/vivecraft"
 issues = "https://github.com/nyxiereal/calcite-plugins/issues"
 license = "GPL-3.0-only"
-notes = "New name: Vivecraft for Calcite is now Doublespar. Its ID, settings and data stay the same."
+notes = "Doublespar checks teleport destinations more closely and keeps riders mounted when a teleport fails. It restores player scale and damage notifications after reload and improves hand aiming for projectiles. This release uses GPLv3."
 description_file = "assets/description.md"
 commands = ["/vivecraft"]
 
