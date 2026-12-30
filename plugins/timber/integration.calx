@@ -2,7 +2,7 @@ module test.timber_local
 
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.wasm.{WasmConfig}
-import protocol.play.{ServerboundUseItem, ServerboundMovePlayerRot, ServerboundPlayerAction, ServerboundPlayerInput}
+import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand, ServerboundSetCarriedItem, ServerboundUseItem, ServerboundMovePlayerRot, ServerboundPlayerAction, ServerboundPlayerInput}
 import protocol.state.{Bound, State}
 import protocol.ids.{packet_names}
 import protocol.wire.{Reader}
@@ -136,23 +136,31 @@ fn block_with_shield(rig: mut Rig, p: usize, seq: i32) {
 }
 
 // The tallest spruce in the SMP pack has 50 full layers and a single top log.
-fn interrupted(rig: mut Rig, p: usize, mode: String, seq: i32) {
+fn start_giant(rig: mut Rig, p: usize, seq: i32) {
     rig.console("fill -5 -60 1 5 -8 5 air")
     rig.console("fill 0 -60 2 1 -11 3 spruce_log")
     rig.console("setblock 0 -10 2 spruce_log")
     rig.console("fill -1 -9 1 2 -9 4 spruce_leaves[distance=1,persistent=false]")
     rig.console("setblock 0 -61 2 grass_block")
     rig.console("item replace entity Steve weapon.mainhand with diamond_axe")
-    let shield = mode == "shield" or mode == "changed"
-    if shield { rig.console("item replace entity Steve weapon.offhand with shield") }
     rig.tick_n(8)
     rig.send(p, packet(ServerboundPlayerInput { flags: 32u8 }, State.Play))
     rig.tick_n(12)
     dig(mut rig, p, START_DESTROY_BLOCK, -60, seq)
-    if mode == "log" { dig(mut rig, p, START_DESTROY_BLOCK, -59, seq + 1) }
+}
+
+fn cutting(rig: mut Rig) {
     rig.tick_n(2)
     check(mut rig, "block 0 -59 2 air")
     check(mut rig, "block 0 -10 2 spruce_log")
+}
+
+fn interrupted(rig: mut Rig, p: usize, mode: String, seq: i32) {
+    let shield = mode == "shield" or mode == "changed"
+    if shield { rig.console("item replace entity Steve weapon.offhand with shield") }
+    start_giant(mut rig, p, seq)
+    if mode == "log" { dig(mut rig, p, START_DESTROY_BLOCK, -59, seq + 1) }
+    cutting(mut rig)
     if shield {
         if mode == "changed" { rig.console("fill 0 -45 2 1 -45 3 birch_log") }
         block_with_shield(mut rig, p, seq + 1)
@@ -185,6 +193,47 @@ fn interrupted(rig: mut Rig, p: usize, mode: String, seq: i32) {
     rig.console("item replace entity Steve weapon.offhand with air")
     rig.console("setblock 0 -61 2 grass_block")
     rig.send(p, packet(ServerboundPlayerInput { flags: 0u8 }, State.Play))
+    rig.tick_n(4)
+}
+
+// Digging on with another axe ends the chop and costs that axe only its own dig.
+fn switched(rig: mut Rig, p: usize, mode: String, seq: i32) {
+    rig.console("item replace entity Steve hotbar.1 with diamond_axe")
+    start_giant(mut rig, p, seq)
+    cutting(mut rig)
+    if mode == "other slot" { rig.send(p, packet(ServerboundSetCarriedItem { slot: 1i16 }, State.Play)) }
+    else { rig.console(#"item replace entity Steve weapon.mainhand with diamond_axe[custom_name="Spare"]"#) }
+    dig(mut rig, p, START_DESTROY_BLOCK, -61, seq + 1)
+    rig.tick_n(45)
+    rig.accept_pending(p)
+    unfaulted(mut rig, mode)
+    check(mut rig, "block 0 -61 2 air")
+    check(mut rig, "block 0 -10 2 spruce_log")
+    check(mut rig, "items entity Steve weapon.mainhand diamond_axe[minecraft:damage=1]")
+    rig.send(p, packet(ServerboundSetCarriedItem { slot: 0i16 }, State.Play))
+    rig.console("item replace entity Steve hotbar.1 with air")
+    rig.send(p, packet(ServerboundPlayerInput { flags: 0u8 }, State.Play))
+    rig.tick_n(4)
+}
+
+// Dying ends the chop. It must not fault on the death screen or charge the next life.
+fn killed(rig: mut Rig, p: usize, wait: i32, seq: i32) {
+    start_giant(mut rig, p, seq)
+    cutting(mut rig)
+    rig.console("kill Steve")
+    rig.tick_n(wait)
+    unfaulted(mut rig, "death while chopping")
+    rig.send(p, packet(ServerboundClientCommand { action: PERFORM_RESPAWN }, State.Play))
+    rig.tick_n(3)
+    rig.accept_pending(p)
+    rig.send(p, packet(ServerboundPlayerInput { flags: 0u8 }, State.Play))
+    rig.tick_n(250 - wait.min(240))
+    unfaulted(mut rig, "respawn after a chop")
+    check(mut rig, "block 0 -10 2 spruce_log")
+    check(mut rig, #"data entity Steve {foodLevel:20,foodSaturationLevel:5.0f}"#)
+    rig.console("tp Steve 0.5 -60 0.5 0 23")
+    rig.console("attribute Steve minecraft:block_break_speed base set 1024")
+    rig.accept_pending(p)
     rig.tick_n(4)
 }
 
@@ -326,6 +375,23 @@ pub fn main() {
         interrupted(mut rig, p, "log", 46)
         interrupted(mut rig, p, "changed", 49)
         interrupted(mut rig, p, "shield", 52)
+        switched(mut rig, p, "other slot", 55)
+        switched(mut rig, p, "same slot", 57)
+        killed(mut rig, p, 1, 59)
+        killed(mut rig, p, 240, 60)
+    }
+    if variable("TOOLS") != none {
+        // Calcite only takes further breaks from an item with a tool component.
+        let oak = ["fill 0 -60 2 0 -55 2 oak_log", "fill -1 -54 1 1 -54 3 oak_leaves[distance=1,persistent=false]"]
+        var sequence = 5
+        for (held, fells) in [("iron_pickaxe", true), ("air", false), ("stick", false), ("diamond_axe[!tool]", false)] {
+            var build: List<String> = ["item replace entity Steve weapon.mainhand with {held}"]
+            for line in oak { build.push(String(line)) }
+            var after: List<String> = [String(if fells { "block 0 -55 2 air" } else { "block 0 -59 2 oak_log" })]
+            if fells { after.push(String("items entity Steve weapon.mainhand iron_pickaxe[minecraft:damage=6]")) }
+            chop(mut rig, p, peer, Case { name: "felling with {held}", build: build, outlined: if fells { 6 } else { 0 }, after: after }, sequence)
+            sequence += 1
+        }
     }
     if variable("MAXIMUM") != none {
         chop(mut rig, p, peer, Case { name: "1024 logs", build: [

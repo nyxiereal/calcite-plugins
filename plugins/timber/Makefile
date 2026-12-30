@@ -30,6 +30,7 @@ test: pack build/integration
 	  env $$1 TIMBER_TEST_DIR="$$tmp" "$(CURDIR)/build/integration"; }; \
 	run DEFAULTS=1 ''; \
 	run INTERRUPT=1 ''; \
+	run TOOLS=1 'require_axe = false'; \
 	run MAXIMUM=1 'max_logs = 1024'; \
 	run APPLES=1 'apple_percent = 100'; \
 	run LIMIT=1 'max_logs = 5'; \

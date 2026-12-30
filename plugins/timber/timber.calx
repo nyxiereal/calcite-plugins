@@ -1,4 +1,4 @@
-import calcite.{AbiError, STATUS_CONFLICT, BlockPos, Player, Uuid, RegionCtx, REGISTRY_ENTITY_TYPE, Vec3, World}
+import calcite.{AbiError, STATUS_CONFLICT, BlockPos, Player, Uuid, RegionCtx, REGISTRY_DATA_COMPONENT_TYPE, REGISTRY_ENTITY_TYPE, Vec3, World}
 import std.math.{PI, sin, cos}
 import calcite.{CAP_PERSISTENCE, CAP_VIRTUAL, Location, Task, VirtualObject, GAME_MODE_SURVIVAL, FEATURE_VIRTUAL, VIRTUAL_KIND_FAKE_ENTITY}
 import calcite.attrs.{Owner, session, config, nbt, on, plugin, task}
@@ -14,6 +14,7 @@ pub struct Timber {
     clear: Clear
     aim: Aim
     mined: Mined
+    died: Died
     settle: Settle
     decay: Decay
     reward: Reward
@@ -40,6 +41,7 @@ pub struct Job {
     pub world: i64
     pub ticket: i64
     pub player: Uuid
+    pub started: i64 = 0
     pub results: List<String> = []
     pub waiting: i64 = 0
     pub backoff: bool = false
@@ -68,12 +70,35 @@ fn wood_of(state: String) -> String? {
     return none
 }
 
-fn axe(ctx: RegionCtx, p: Player) -> bool ! AbiError {
-    let data = try ctx.inventory_get(try ctx.player_inventory(p), try ctx.player_selected_slot(p))
-    if data.is_empty() { return false }
-    let Tag.Compound(stack) = try from_bytes(data) else return false
-    let Tag.String(id) = stack["id"] else return false
-    return id.ends_with("_axe")
+// The hotbar slot and stack a chop started with. Wear is left out, since every cut adds some.
+@nbt
+pub struct Tool {
+    pub slot: i32 = -1
+    pub stack: List<u8> = []
+}
+
+fn same_tool(a: Tool, b: Tool) -> bool ! AbiError {
+    // Compounds are equal in any key order, but their bytes are not.
+    return a.slot == b.slot and (try from_bytes(a.stack)) == (try from_bytes(b.stack))
+}
+
+// The held item if it can fell a tree. Calcite gives a mining origin only to items with a tool component.
+fn held_tool(ctx: RegionCtx, p: Player, cfg: Config) -> Tool? ! AbiError {
+    let slot = try ctx.player_selected_slot(p)
+    let data = try ctx.inventory_get(try ctx.player_inventory(p), slot)
+    if data.is_empty() { return none }
+    let Tag.Compound(held) = try from_bytes(data) else return none
+    let Tag.String(id) = held["id"] else return none
+    if cfg.require_axe and not id.ends_with("_axe") { return none }
+    let component = try ctx.id_resolve(REGISTRY_DATA_COMPONENT_TYPE, "minecraft:tool")
+    if (try ctx.item_component(data, component)).is_empty() { return none }
+    var stack = held.copy()
+    if let Tag.Compound(parts) = stack.remove("components") {
+        var kept = parts.copy()
+        _ = kept.remove("minecraft:damage")
+        if not kept.is_empty() { stack.insert("components", Tag.Compound(kept)) }
+    }
+    return some(Tool { slot: i32.wrap(slot), stack: to_bytes(Tag.Compound(stack)) })
 }
 
 fn shift(a: BlockPos, x: i32, y: i32, z: i32) -> BlockPos {
@@ -116,7 +141,18 @@ pub struct Batch {
 pub struct Standing {
     pub world: i64 = 0
     pub origin: i64 = 0
+    pub tool: Tool = Tool {}
+    // The tick of the last death. Chops from before it are over.
+    pub died: i64 = -1
     pub batches: List<Batch> = []
+}
+
+// Calcite drops the mining origin on death, so nothing queued before it can finish.
+@on("player_death")
+pub fn died(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    if not (try ctx.has_capability(CAP_PERSISTENCE)) { return }
+    try (Standing { died: try ctx.server_tick() }).put(ctx, p)
 }
 
 // A zero state means harvested. A negative state stops the branch, including across batches.
@@ -164,13 +200,18 @@ pub fn mined(ctx: RegionCtx, e: Event) ! AbiError {
         old.batches = old.batches.filter(|b| b.until > now)
         try old.put(ctx, p)
     }
-    let unfinished = old.world == raw and not old.batches.is_empty()
+    var unfinished = old.world == raw and not old.batches.is_empty()
     if flags & 32 == 0 and not unfinished { return }
     let cfg = try Config.get(ctx)
-    if not cfg.enabled or (cfg.require_axe and not (try axe(ctx, p))) {
-        if unfinished { try Standing.clear(ctx, p) }
-        return
+    let held = if cfg.enabled { try held_tool(ctx, p, cfg) } else { none }
+    // This cut moved Calcite's origin to the tool in hand. A chop started with another one ends here.
+    if unfinished and (held == none or not (try same_tool(held!, old.tool))) {
+        old.batches.clear()
+        try old.put(ctx, p)
+        unfinished = false
     }
+    let tool = held else return
+    if flags & 32 == 0 and not unfinished { return }
     let Tag.Int(state) = e.fields["state"] else return
     let Tag.Long(origin) = e.fields["origin"] else return
     let Tag.IntArray(pos) = e.fields["pos"] else return
@@ -191,7 +232,7 @@ pub fn mined(ctx: RegionCtx, e: Event) ! AbiError {
         }
         try old.put(ctx, p)
     } else {
-        old = Standing { world: raw, origin: origin }
+        old = Standing { world: raw, origin: origin, tool: tool, died: old.died }
     }
     var targets = List<BreakTarget>()
     if flags & 32 != 0 {
@@ -216,7 +257,7 @@ pub fn mined(ctx: RegionCtx, e: Event) ! AbiError {
         targets = next_logs(ctx, world, mut pending)
     }
     let ok(ticket) = queue_breaks(ctx, p, world, origin, targets, cfg.reserve_durability.max(0)) else return
-    let job = Job { player: try ctx.player_uuid(p), world: raw, ticket: ticket, cut: [root] }
+    let job = Job { player: try ctx.player_uuid(p), world: raw, ticket: ticket, started: now, cut: [root] }
     if remembers {
         pending.ticket = ticket
         let ticks = i64.wrap(pending.logs.len() / usize.wrap(PER_TICK))
@@ -239,6 +280,8 @@ fn advance(ctx: RegionCtx, p: Player, job: mut Job) -> u32 ! AbiError {
     var tree = active.batches.remove(index)
     var delay = 1u32
     var denied = false
+    // Calcite checks the hand exactly, so it also sees a swap between two equal axes.
+    var changed = job.results.contains(String("tool_changed"))
     for i in 0..job.results.len() {
         let n = usize.wrap(tree.sent[i])
         if tree.states[n] == 0 { continue }
@@ -252,7 +295,14 @@ fn advance(ctx: RegionCtx, p: Player, job: mut Job) -> u32 ! AbiError {
     job.results.clear()
     job.cut.extend(tree.manual)
     tree.manual.clear()
-    if (try ctx.server_tick()) < tree.until {
+    if not changed {
+        // A player between lives or worlds holds nothing.
+        let ok(held) = held_tool(ctx, p, try Config.get(ctx)) else return 0
+        changed = held == none or not (try same_tool(held!, active.tool))
+    }
+    // Every batch here was started with the same tool.
+    if changed { active.batches.clear() }
+    else if (try ctx.server_tick()) < tree.until {
         if job.waiting == active.origin { return 4 }
         // Calcite also reports a skipped protection check as denied. Ask again on a quieter tick.
         if denied {
@@ -289,8 +339,7 @@ fn advance(ctx: RegionCtx, p: Player, job: mut Job) -> u32 ! AbiError {
             }
         }
     }
-    if active.batches.is_empty() { try Standing.clear(ctx, p) }
-    else { try active.put(ctx, p) }
+    try active.put(ctx, p)
     return 0
 }
 
@@ -299,6 +348,7 @@ pub fn settle(ctx: RegionCtx, captures: List<u8>) ! AbiError {
     let ok(saved) = Job.from_nbt(try from_bytes(captures)) else return
     var job = saved
     let ok(p) = ctx.player_by_uuid(job.player) else return
+    if (try ctx.has_capability(CAP_PERSISTENCE)) and (try Standing.of(ctx, p)).died >= job.started { return }
     if job.waiting == 0 and not job.backoff {
         let ok(page) = poll_breaks(ctx, job.ticket, i32.wrap(job.results.len())) else return
         for result in page.results {
@@ -318,7 +368,8 @@ pub fn settle(ctx: RegionCtx, captures: List<u8>) ! AbiError {
     if job.cut.len() < 2 { return }
     let cfg = try Config.get(ctx)
     if cfg.logs_per_food > 0 {
-        let food = try ctx.player_food(p)
+        // Without persistence there is no record of a death, only a missing entity.
+        let ok(food) = ctx.player_food(p) else return
         let cost = (f32.nearest(i32.wrap(job.cut.len())) / f32.nearest(cfg.logs_per_food)).min(f32.nearest(cfg.max_food.max(0)))
         let left = food.saturation - cost
         let loss = if left < 0.0f32 { i32.saturate(-left + 0.99999f32) } else { 0 }
@@ -608,7 +659,7 @@ pub fn aim(ctx: RegionCtx, captures: List<u8>) ! AbiError {
     if now < view.quiet { return }
     let at = try ctx.player_location(p)
     let w = World { raw: at.world }
-    let eligible = (try ctx.player_game_mode(p)) == GAME_MODE_SURVIVAL and (not cfg.require_axe or (try axe(ctx, p)))
+    let eligible = (try ctx.player_game_mode(p)) == GAME_MODE_SURVIVAL and (try held_tool(ctx, p, cfg)) != none
     let hit = if eligible { ray(ctx, w, at) } else { none }
     let (root, state, wood) = hit else {
         if view.refresh != 0 {
