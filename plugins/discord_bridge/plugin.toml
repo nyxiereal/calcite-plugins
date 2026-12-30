@@ -1,6 +1,6 @@
 id = "discord_bridge"
 name = "Causeway Discord Bridge"
-version = "0.1.2"
+version = "0.1.3"
 api_version = "1.20"
 capabilities = ["events", "commands", "persistence", "net_http", "sockets", "data_folder", "console"]
 data_folder = "discord_bridge"
@@ -13,7 +13,7 @@ homepage = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/disco
 source = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/discord_bridge"
 issues = "https://github.com/nyxiereal/calcite-plugins/issues"
 license = "GPL-3.0-only"
-notes = "Fixes a crash that turned the bridge off while the server lagged. It now keeps its Discord session and the messages that wait when Calcite stops it in a late tick."
+notes = "Causeway limits advancement checks after server lag. It keeps chat queued during Discord outages and stops retrying messages to channels you removed. A missing thread no longer sends chat to its parent channel. This release uses GPLv3."
 description_file = "assets/description.md"
 commands = ["/discord status", "/discord reload"]
 
