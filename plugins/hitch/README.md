@@ -12,8 +12,8 @@ Run `/plugin install hitch` in the server console to install it from the [store]
 
 Hitch runs on Wasmtime with Calcite plugin API 1.20. On servers with `require-trusted-plugins=true`, include `hitch` in `wasm-plugins`. Calcite grants `events`, `persistence`, `virtual` and `world_write` by default.
 
-Hitch uses session data for offers and pairs. Reloading the plugin clears both. Two block displays draw the rope without adding mobs to the world.
+Hitch uses session data for offers and pairs. Reloading the plugin or restarting with `/restart` clears both. Two block displays draw the rope without adding mobs to the world.
 
 ## Build and test
 
-Run `make setup` once at the repository root, then `make test-hitch`. The test loads the packed plugin on a local Calcite server. Three clients check the offer, both hands, rope length, pull direction, release, reload and disconnects.
+Run `make setup` once at the repository root, then `make test-hitch`. The test loads the packed plugin on a local Calcite server. Three clients check the offer, both hands, rope length, pull direction, release, reload, `/restart` and disconnects.

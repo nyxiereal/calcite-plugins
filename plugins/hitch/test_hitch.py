@@ -4,6 +4,7 @@ import os
 import shutil
 import socket
 import struct
+import time
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -58,6 +59,15 @@ class Player(Bot):
         wait(lambda: any(isinstance(m, dict) and m.get("translate") == "commands.list.players"
                          for m in self.system), 3, lambda: str(self.system))
 
+    def flood_then_crouch(self):
+        # 64 sprint changes fill this tick's action queue, so the server drops sneak_start.
+        frames = b""
+        for n in range(64):
+            body = varint(42) + varint(self.entity) + varint(1 + n % 2) + varint(0)
+            frames += varint(len(body)) + body
+        with self.lock:
+            self.sock.sendall(frames + b"\x02\x2b\x20")
+
     def click(self, other, hand=0):
         self._send(26, varint(other.entity) + varint(hand) + bytes(2))
 
@@ -103,6 +113,18 @@ def exercise(server, players):
     b._send(43, b"\0")
     a.place(server, 0)
     attach()
+    b.flood_then_crouch()
+    released()
+    # A pair made while crouched holds until that player stands and crouches again.
+    attach()
+    time.sleep(0.5)
+    assert all(p.displays for p in players) and not b.bar, b.bar
+    b._send(43, b"\0")
+    b.sync()
+    b._send(43, b"\x20")
+    released()
+    b._send(43, b"\0")
+    attach()
     a.place(server, 15)
     released()
     a.place(server, 0)
@@ -118,6 +140,63 @@ def exercise(server, players):
     server.run("plugin reload hitch", "Reloaded plugin")
     wait(lambda: not any(p.displays for p in players), 3)
     attach(1)
+    b._send(43, b"\x20")
+    released()
+    b._send(43, b"\0")
+
+    # A repeated offer is ignored while it stands, and replaced once the lead changes hands.
+    server.run("item replace entity Piper weapon.mainhand with minecraft:lead", "Replaced")
+    a.click(b)
+    b.expect("Piper offered")
+    a.click(b)
+    a.sync()
+    assert not b.bar, b.bar
+    server.run("item replace entity Piper weapon.mainhand with minecraft:air", "Replaced")
+    attach(1)
+    b._send(43, b"\x20")
+    released()
+    b._send(43, b"\0")
+    # Someone else may replace an offer whose lead is gone.
+    server.run("item replace entity Rowan weapon.mainhand with minecraft:lead", "Replaced")
+    a.click(b, 1)
+    b.expect("Piper offered")
+    server.run("item replace entity Piper weapon.offhand with minecraft:air", "Replaced")
+    c.click(b)
+    b.expect("Rowan offered")
+    # A respawn changes the holder's entity.
+    server.run("gamerule minecraft:keep_inventory true", "keep_inventory")
+    server.run("item replace entity Birch weapon.mainhand with minecraft:lead", "Replaced")
+    b.click(c)
+    b.expect("attached")
+    b._send(43, b"\x20")
+    released()
+    b._send(43, b"\0")
+    server.run("item replace entity Piper weapon.mainhand with minecraft:lead", "Replaced")
+    a.click(b)
+    b.expect("Piper offered")
+    a.ready.clear()
+    server.run("kill Piper", "Killed")
+    a.respawn()
+    assert a.ready.wait(5), a.kicked
+    a.place(server, 0)
+    attach()
+
+    # The new process numbers entities again. The old handles must not steer anyone.
+    b.pulls.clear()
+    a.place(server, 10)
+    wait(lambda: b.pulls, 3)
+    start = len(server.lines)
+    server.run("restart")
+    released()
+    a.expect("released")
+    for p in players:
+        p.pulls.clear()
+    time.sleep(0.5)
+    assert not any(p.pulls for p in players), [(p.name, p.pulls) for p in players]
+    assert "Plugin hitch failed" not in "\n".join(server.lines[start:]), server.log()
+    a.place(server, 0)
+    a.bar.clear()
+    attach()
     a.close()
     released([b, c])
     assert "Plugin hitch failed" not in server.log(), server.log()
