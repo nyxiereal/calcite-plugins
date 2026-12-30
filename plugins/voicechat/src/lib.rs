@@ -91,8 +91,11 @@ pub extern "C" fn calcite_v1_on_unload(ctx: u64) -> i32 {
 pub extern "C" fn calcite_v1_on_call(ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
     guarded(ctx, |ctx| {
         if (kind, target) == (CALL_LIVE, LIVE_START) {
-            let started = Game::start(ctx, stop().as_deref());
-            *game() = Some(Arc::new(started));
+            let old = stop();
+            if game::granted(ctx) {
+                let started = Game::start(ctx, old.as_deref());
+                *game() = Some(Arc::new(started));
+            }
             return 0;
         }
         let Some(current) = game().clone() else { return 0 };
@@ -122,4 +125,16 @@ pub extern "C" fn calcite_v1_on_call(ctx: u64, kind: u32, target: u64, input_len
         current.flush(ctx);
         0
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_starts_without_every_capability() {
+        // There's no host in a unit test, so none is granted.
+        assert_eq!(calcite_v1_on_call(0, CALL_LIVE, LIVE_START, 0), 0);
+        assert!(game().is_none());
+    }
 }

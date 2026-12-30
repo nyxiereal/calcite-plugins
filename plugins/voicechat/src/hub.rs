@@ -115,6 +115,8 @@ struct Link {
     address: SocketAddr,
     /// When it last answered a keep-alive.
     alive: Instant,
+    /// When a Plasmo client was sent a ping it hasn't answered yet.
+    pinged: Option<Instant>,
     limiter: Limiter,
 }
 
@@ -126,7 +128,8 @@ struct Source {
 struct Person {
     handle: u64,
     name: String,
-    place: Place,
+    /// None until the first tick that has the player.
+    place: Option<Place>,
     /// What the player's client speaks, once it has asked for a session.
     protocol: Option<Protocol>,
     plasmo: Option<plasmo::Keys>,
@@ -179,10 +182,21 @@ impl Person {
             None => Transport::Simple(Arc::new(Cipher::new(&key))),
         };
         self.session = Some(Session { id, key, cipher, used: false, again: 0, next: None });
-        self.link = None;
+        if self.link.take().is_some() {
+            self.reset_microphone();
+        }
         self.heard.clear();
         self.preview = None;
         id
+    }
+
+    /// Ends the broadcast or priority mode of a Simple Voice Chat microphone. Plasmo has a key of
+    /// its own for each, so what's selected there says nothing about the normal microphone.
+    fn reset_microphone(&mut self) {
+        if self.protocol.is_some() {
+            self.scope = None;
+            self.priority = None;
+        }
     }
 }
 
@@ -230,7 +244,10 @@ struct Test {
     sent: u32,
     received: u32,
     total: Duration,
+    /// The pings without an answer. Plasmo's answers don't say which they're for, so its clients
+    /// have one at a time.
     waiting: HashMap<u128, Instant>,
+    first: Option<Instant>,
     last: Option<Instant>,
 }
 
@@ -317,7 +334,7 @@ impl Hub {
             Person {
                 handle,
                 name,
-                place: Place::default(),
+                place: None,
                 protocol: old.as_ref().and_then(|old| old.protocol),
                 plasmo: None,
                 probe: self.config.enable_plasmo.then_some((now, 0)),
@@ -389,8 +406,8 @@ impl Hub {
     pub fn place(&mut self, handle: u64, place: Place) {
         let Some(id) = self.player(handle) else {return};
         let person = self.people.get_mut(&id).unwrap();
-        let changed = person.place.spectator != place.spectator;
-        person.place = place;
+        let changed = person.place.is_some_and(|old| old.spectator) != place.spectator;
+        person.place = Some(place);
         if changed {
             // A Plasmo source cannot change between a player and a fixed position in place.
             let previous = std::mem::replace(&mut person.sources, rand::random());
@@ -571,10 +588,7 @@ impl Hub {
             }
             if let Some(new) = group.and_then(|id| self.groups.get_mut(&id)) {
                 // SVC uses the same microphone for group chat and announcements.
-                if person.protocol.is_some() {
-                    person.scope = None;
-                    person.priority = None;
-                }
+                person.reset_microphone();
                 new.invites.remove(&player);
                 new.members.insert(player, person.name.clone());
             }
@@ -686,7 +700,22 @@ impl Hub {
     pub fn update_group(&mut self, id: u128, update: impl FnOnce(&mut Group) -> Result<(), Tag>) -> Result<(), Tag> {
         update(self.groups.get_mut(&id).ok_or_else(|| Tag::str("Group not found"))?)?;
         self.letters.push((None, Letter::Group(id)));
+        self.drop_absent_members();
+        self.drop_empty_groups();
         Ok(())
+    }
+
+    /// Only persistent groups keep members who are offline. Those who may still come back from a
+    /// reload stay too.
+    fn drop_absent_members(&mut self) {
+        for (&id, group) in self.groups.iter_mut().filter(|(_, group)| !group.persistent) {
+            let absent: Vec<u128> = group.members.keys().copied()
+                .filter(|player| self.people.get(player).is_none_or(|person| person.group != Some(id)) && self.remembered.get(player).is_none_or(|old| old.group != Some(id)))
+                .collect();
+            for player in absent {
+                group.remove_member(player);
+            }
+        }
     }
 
     fn remove_member(&mut self, id: u128, player: u128) {
@@ -794,7 +823,7 @@ impl Hub {
                 if let Some(link) = &person.link {
                     return if link.address == from { answer(wire::CHECKED.to_vec()) } else { Vec::new() };
                 }
-                person.link = Some(Link { address: from, alive: now, limiter: Limiter::new(DATAGRAMS, now) });
+                person.link = Some(Link { address: from, alive: now, pinged: None, limiter: Limiter::new(DATAGRAMS, now) });
                 self.log.push((false, format!("{} is connected to voice chat", person.name)));
                 self.letters.push((None, Letter::State(player)));
                 let group = person.group;
@@ -874,13 +903,16 @@ impl Hub {
         let ping: Arc<[u8]> = [plasmo::PING].into();
         let text: Arc<[u8]> = wire::KEEP_ALIVE.as_slice().into();
         let mut gone = Vec::new();
-        for (&player, person) in &self.people {
-            let (Some(link), Some(session)) = (&person.link, &person.session) else { continue };
+        for (&player, person) in &mut self.people {
+            let (Some(link), Some(session)) = (&mut person.link, &person.session) else { continue };
             let (due, interval, text) = if person.plasmo.is_some() { (pv_due, pv_every, &ping) } else { (svc_due, every, &text) };
             if !due { continue; }
             if now.saturating_duration_since(link.alive) >= interval * MISSED {
                 gone.push(player);
             } else if person.plasmo.is_none() || !self.tests.contains_key(&player) {
+                if person.plasmo.is_some() {
+                    link.pinged = Some(now);
+                }
                 out.push(Outgoing { to: link.address, cipher: session.cipher.clone(), text: text.clone() });
             }
         }
@@ -904,7 +936,7 @@ impl Hub {
         if self.tests.contains_key(&player) {
             return false;
         }
-        self.tests.insert(player, Test { asked_by, sent: 0, received: 0, total: Duration::ZERO, waiting: HashMap::new(), last: None });
+        self.tests.insert(player, Test { asked_by, sent: 0, received: 0, total: Duration::ZERO, waiting: HashMap::new(), first: None, last: None });
         true
     }
 
@@ -922,19 +954,28 @@ impl Hub {
         let mut out = Vec::new();
         let mut ended = Vec::new();
         for (&player, test) in &mut self.tests {
-            let Some(person) = self.people.get(&player) else { continue };
-            let (Some(link), Some(session)) = (&person.link, &person.session) else {
+            let Some(person) = self.people.get_mut(&player) else { continue };
+            let (Some(link), Some(session)) = (&mut person.link, &person.session) else {
                 ended.push((player, person.name.clone(), Tested::Left));
                 continue;
             };
             let since = test.last.map_or(Duration::MAX, |last| now.saturating_duration_since(last));
-            if test.sent < TEST_PINGS {
-                if since >= TEST_EVERY {
+            let plasmo = person.plasmo.is_some();
+            // Waiting for each answer mustn't make the test of a slow connection longer.
+            let over = plasmo && test.first.is_some_and(|first| now.saturating_duration_since(first) >= TEST_EVERY * TEST_PINGS);
+            if test.sent < TEST_PINGS && !over {
+                let free = !plasmo || link.pinged.is_none_or(|sent| now.saturating_duration_since(sent) >= TEST_WAIT);
+                if since >= TEST_EVERY && free {
                     let id = rand::random();
+                    if plasmo {
+                        test.waiting.clear();
+                        link.pinged = Some(now);
+                    }
                     test.waiting.insert(id, now);
+                    test.first.get_or_insert(now);
                     test.last = Some(now);
                     test.sent += 1;
-                    out.push(Outgoing { to: link.address, cipher: session.cipher.clone(), text: if person.plasmo.is_some() { [plasmo::PING].into() } else { wire::ping(id, 0).into() } });
+                    out.push(Outgoing { to: link.address, cipher: session.cipher.clone(), text: if plasmo { [plasmo::PING].into() } else { wire::ping(id, 0).into() } });
                 }
             } else if test.waiting.is_empty() || since >= TEST_WAIT {
                 let average = test.total.checked_div(test.received).unwrap_or_default();
@@ -995,6 +1036,7 @@ impl Hub {
     /// Forgets those who haven't come back since [`Hub::restore`], and groups that were theirs.
     pub fn settle(&mut self) {
         self.remembered.clear();
+        self.drop_absent_members();
         self.drop_empty_groups();
     }
 }
@@ -1063,6 +1105,26 @@ mod tests {
             self.deliver();
             self.connect(handle);
             handle
+        }
+
+        /// Joins and connects a Plasmo client, whose answer to the last ping is still on its way.
+        fn add_plasmo(&mut self, x: f64) -> u64 {
+            let handle = self.clients.len() as u64 + 1;
+            let address = SocketAddr::from(([127, 0, 0, 1], 1000 + handle as u16));
+            self.hub.join(uuid(handle), handle, format!("P{handle}"), self.now);
+            self.at(handle, 1, x);
+            self.hub.plasmo(handle, plasmo::Request::Info { keys: plasmo::Keys::for_test(), disabled: false, muted: false }, self.now);
+            let session = self.hub.people[&uuid(handle)].session.as_ref().unwrap().id;
+            self.clients.push(Client { handle, session, cipher: Arc::new(Cipher::new(&[0; 16])), address, got: Vec::new() });
+            self.pong(handle);
+            assert!(self.hub.is_connected(handle));
+            self.deliver();
+            handle
+        }
+
+        fn pong(&mut self, handle: u64) {
+            let client = &self.clients[handle as usize - 1];
+            self.hub.hear_plasmo(client.session, client.address, plasmo::Packet::Ping, self.now);
         }
 
         fn at(&mut self, handle: u64, world: u64, x: f64) {
@@ -1343,6 +1405,111 @@ mod tests {
         table.hub.start_test(a, None);
         table.hub.leave(a);
         assert_eq!(table.hub.tested, [(None, "P1".into(), Tested::Left)]);
+    }
+
+    #[test]
+    fn a_lost_plasmo_answer_costs_only_itself() {
+        // With 20 ms there's time for nearly all pings, and with 200 ms for fewer.
+        for (delay, lost, least) in [(20, 0, 80), (20, 1, 60), (200, 0, 20), (200, 1, 15), (20, 30, 60)] {
+            let mut table = Table::new("");
+            let a = table.add_plasmo(0.0);
+            let delay = Duration::from_millis(delay);
+            let mut answers = vec![table.now + delay];
+            let (started, mut pings) = (table.now, 0);
+            assert!(table.hub.start_test(a, None));
+            while table.hub.is_testing() {
+                let now = table.now;
+                let due = answers.extract_if(.., |at| *at <= now).count();
+                for _ in 0..due {
+                    table.pong(a);
+                }
+                for _ in table.hub.tick(now) {
+                    pings += 1;
+                    if pings != lost {
+                        answers.push(now + delay);
+                    }
+                }
+                table.now += Duration::from_millis(10);
+                assert!(table.now - started < Duration::from_secs(8), "the test goes on");
+            }
+            let [(None, _, Tested::Done { sent, received, average })] = &table.hub.tested[..] else { panic!("{:?}", table.hub.tested) };
+            assert_eq!((sent - received, *average), (u32::from(lost > 0), delay));
+            assert!(*sent >= least, "{sent}");
+        }
+    }
+
+    #[test]
+    fn a_plasmo_client_that_answers_nothing_ends_its_test() {
+        let mut table = Table::new("");
+        let a = table.add_plasmo(0.0);
+        table.hub.start_test(a, None);
+        for _ in 0..800 {
+            let now = table.now;
+            table.hub.tick(now);
+            table.now += Duration::from_millis(10);
+        }
+        assert!(matches!(table.hub.tested[..], [(None, _, Tested::Done { sent: 5, received: 0, .. })]), "{:?}", table.hub.tested);
+    }
+
+    #[test]
+    fn a_lost_connection_ends_broadcast_and_priority() {
+        let mut table = Table::new("");
+        let (a, far) = (table.add(20, 0.0), table.add(21, 100.0));
+        table.hub.access(a, Access { priority: true, server: true, ..Access::default() });
+        for (scope, priority, kind) in [(Some(Scope::Server), None, 3), (None, Some(120), 2)] {
+            table.hub.mode(a, scope, priority).unwrap();
+            assert_eq!(table.heard(a, false), [(far, kind)]);
+            while table.hub.is_connected(a) {
+                table.now += Duration::from_secs(1);
+                let now = table.now;
+                table.hub.tick(now);
+                table.says(far, &[8]);
+            }
+            table.deliver();
+            table.connect(a);
+            assert_eq!(table.heard(a, false), []);
+        }
+        // Plasmo's scope is only for its Broadcast key.
+        let b = table.add_plasmo(0.0);
+        table.hub.access(b, Access { server: true, ..Access::default() });
+        table.hub.mode(b, Some(Scope::Server), None).unwrap();
+        table.hub.renew(uuid(b));
+        assert!(table.hub.people[&uuid(b)].scope == Some(Scope::Server));
+    }
+
+    #[test]
+    fn nobody_is_near_a_player_who_has_no_place_yet() {
+        let mut table = Table::new("");
+        let (a, b, c) = (table.add(20, 0.0), table.add(21, 0.0), table.add(20, 0.0));
+        table.at(c, 0, 0.0);
+        for unplaced in [a, b] {
+            table.hub.people.get_mut(&uuid(unplaced)).unwrap().place = None;
+        }
+        assert_eq!(table.heard(a, false), []);
+        assert_eq!(table.heard(c, false), []);
+        table.hub.access(a, Access { groups: true, range: true, world: true, server: true, ..Access::default() });
+        table.hub.mode(a, Some(Scope::Range(100)), None).unwrap();
+        assert_eq!(table.heard(a, false), []);
+        table.hub.mode(a, Some(Scope::World(0)), None).unwrap();
+        assert_eq!(table.heard(a, false), [(c, 3)]);
+        table.hub.mode(a, Some(Scope::Server), None).unwrap();
+        assert_eq!(table.heard(a, false), [(b, 3), (c, 3)], "a place doesn't matter to these");
+        let id = table.create(a, "Ours", None, GroupKind::Open);
+        assert!(table.hub.join_group(b, id, None));
+        assert_eq!(table.heard(a, false), [(b, 3)]);
+        table.hub.leave_group(a);
+        table.at(a, 2, 0.0);
+        table.at(b, 2, 0.0);
+        assert_eq!(table.heard(a, false), [(b, 2)]);
+    }
+
+    #[test]
+    fn whispers_stay_within_the_voice_distance() {
+        let mut table = Table::new("max_voice_distance = 10");
+        let (a, b) = (table.add(20, 0.0), table.add(21, 20.0));
+        assert_eq!(table.heard(a, true), []);
+        table.at(b, 1, 10.0);
+        assert_eq!(table.heard(a, true), [(b, 2)]);
     }
 
     #[test]

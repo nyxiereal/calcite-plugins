@@ -25,8 +25,8 @@ $(WINDOWS): $(TARGET)/%/release/voicechat.dll: $(SOURCES)
 unit:
 	cargo test --locked -p voicechat -p calcite_nbt
 
-# Each scenario has a server and ports of its own, from 26100 to 26261, so they run side by side.
-SCENARIOS := vibrations persistent switches mixed activations talking spectators groups commands versions late_channels timeouts reloads restart fresh port_in_use hostile
+# Each scenario has a server and ports of its own, from 26100 to 26271, so they run side by side.
+SCENARIOS := vibrations persistent switches mixed activations talking spectators groups commands versions late_channels timeouts reloads restart fresh port_in_use hostile denied
 JOBS ?= 6
 test: unit
 	$(MAKE) pack

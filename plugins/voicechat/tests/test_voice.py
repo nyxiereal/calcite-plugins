@@ -225,6 +225,11 @@ def commands():
         line = lab.server.wait_log("Bob answered")
         assert "100 of 100" in line, line
         assert float(line.split(" ms on average")[0].split()[-1]) < 20, line
+        d = lab.plasmo("Dan")
+        lab.server.run("voicechat test Dan", "Testing their voice chat connection")
+        line = lab.server.wait_log(r"Dan answered (\d+) of \1 ")
+        assert float(line.split(" ms on average")[0].split()[-1]) < 20, line
+        d.close()
         lab.server.run("op Ann", "operator")
         a.command("voicechat test Bob")
         said(a, "Bob answered 100 of 100", 10)
@@ -567,7 +572,17 @@ def switches():
         assert not hears(b, a) and not hears(a, b)
 
 
-SCENARIOS = [vibrations, persistent, switches, mixed, activations, talking, spectators, groups, commands, versions, late_channels, timeouts, reloads, restart, fresh, port_in_use, hostile]
+def denied():
+    """Without one of its capabilities nothing listens, though the server still starts the plugin."""
+    with Lab("denied", 26270, files=[("capabilities.toml", '[plugins.voicechat]\ndeny = ["modded_clients"]\n')]) as lab:
+        lab.server.wait_log("doesn't grant voicechat modded_clients")
+        time.sleep(1)
+        assert "listens on UDP port" not in lab.server.log()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+            udp.bind(("127.0.0.1", 26271))
+
+
+SCENARIOS = [vibrations, persistent, switches, mixed, activations, talking, spectators, groups, commands, versions, late_channels, timeouts, reloads, restart, fresh, port_in_use, hostile, denied]
 
 if __name__ == "__main__":
     failed = []

@@ -53,12 +53,23 @@ const PERMISSIONS_EVERY: u32 = 10;
 /// How long players from before a reload have to be back, in ticks.
 const SETTLED: u32 = 20;
 
+/// The capabilities the plugin needs that the operator hasn't granted.
+fn missing(ctx: Ctx) -> Vec<&'static str> {
+    abi::CAPABILITIES.into_iter().filter(|&(number, _)| !ctx.has_capability(number)).map(|(_, name)| name).collect()
+}
+
+/// Whether voice chat can run. [`load`] registers nothing where it can't, so clients couldn't
+/// connect to it.
+pub fn granted(ctx: Ctx) -> bool {
+    missing(ctx).is_empty()
+}
+
 /// Registers what the server has to know before it starts.
 pub fn load(ctx: Ctx) -> abi::Result<()> {
     if ctx.write_default_config(config::DEFAULT).is_err() {
         ctx.log(WARN, &format!("config.toml couldn't be written: {}", ctx.last_error()));
     }
-    let missing: Vec<&str> = abi::CAPABILITIES.into_iter().filter(|&(number, _)| !ctx.has_capability(number)).map(|(_, name)| name).collect();
+    let missing = missing(ctx);
     if !missing.is_empty() {
         ctx.log(WARN, &format!("Voice chat won't work: plugins/capabilities.toml doesn't grant voicechat {}", missing.join(", ")));
         return Ok(());

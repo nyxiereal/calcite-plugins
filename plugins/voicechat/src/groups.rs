@@ -280,4 +280,41 @@ mod tests {
         restored.leave(11);
         assert!(restored.group(id).is_none());
     }
+
+    #[test]
+    fn a_group_that_stops_being_persistent_forgets_who_is_offline() {
+        let mut hub = hub();
+        let id = hub.create_group(Some(1), Group::create("Ann", "persistent:true", |_| true).unwrap());
+        for player in [2, 3] {
+            assert!(hub.join_group(player, id, None));
+        }
+        hub.leave(1);
+        hub.leave(3);
+        hub.update_group(id, |g| g.set("name", Some("Still here"))).unwrap();
+        assert_eq!(hub.group(id).unwrap().members.len(), 3);
+        hub.update_group(id, |g| g.set("persistent", Some("false"))).unwrap();
+        let group = hub.group(id).unwrap();
+        assert!(group.members.keys().eq([&2]) && group.owns(2), "someone who's there owns it");
+        hub.join(3, 13, "Cid".into(), Instant::now());
+        assert!(hub.group_of(13).is_none());
+        assert!(hub.join_group(13, id, None));
+    }
+
+    #[test]
+    fn a_reload_waits_for_members_before_it_forgets_them() {
+        let mut old = hub();
+        let id = old.create_group(Some(1), Group::create("Ann", "persistent:true", |_| true).unwrap());
+        for player in [2, 3] {
+            assert!(old.join_group(player, id, None));
+        }
+        let mut hub = Hub::new(Config::default());
+        hub.restore(&old.save());
+        hub.join(1, 11, "Ann".into(), Instant::now());
+        hub.update_group(id, |g| g.set("persistent", Some("false"))).unwrap();
+        hub.join(2, 12, "Bob".into(), Instant::now());
+        assert_eq!(hub.group_of(12).unwrap().0, id);
+        hub.settle();
+        hub.join(3, 13, "Cid".into(), Instant::now());
+        assert!(hub.group_of(13).is_none());
+    }
 }

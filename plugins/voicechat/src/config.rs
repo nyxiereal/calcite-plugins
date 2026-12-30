@@ -91,7 +91,7 @@ impl Config {
             return Err("a distance has to be a number".into());
         }
         config.max_voice_distance = config.max_voice_distance.clamp(1.0, 1_000_000.0);
-        config.whisper_distance = config.whisper_distance.clamp(1.0, 1_000_000.0);
+        config.whisper_distance = config.whisper_distance.clamp(1.0, config.max_voice_distance);
         config.mtu_size = config.mtu_size.clamp(512, 2048);
         config.keep_alive = config.keep_alive.clamp(1000, 60_000);
         if !(1..=100).contains(&config.whisper_percent) || !(1..=1024).contains(&config.priority_distance) {
@@ -140,6 +140,9 @@ mod tests {
     fn numbers_are_held_to_their_limits() {
         let config = Config::read("max_voice_distance = 0\nmtu_size = 9\nkeep_alive = 1").unwrap();
         assert_eq!((config.max_voice_distance, config.mtu_size, config.keep_alive), (1.0, 512, 1000));
+        for (settings, whisper) in [("max_voice_distance = 10", 10.0), ("max_voice_distance = 10\nwhisper_distance = 3", 3.0), ("max_voice_distance = 100", 24.0)] {
+            assert_eq!(Config::read(settings).unwrap().whisper_distance, whisper, "{settings}");
+        }
     }
 
     #[test]

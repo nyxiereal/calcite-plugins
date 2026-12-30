@@ -19,7 +19,7 @@ Phonolite listens on one UDP port. It decrypts each speaker's Opus frames and en
 - Operators can speak farther away with Priority or broadcast to a radius, world or the whole server.
 - Sculk sensors and wardens can react to speech. This is off by default.
 - Voice has a thread of its own, so a slow tick doesn't make it stutter.
-- Players stay in their groups when you reload the plugin or restart the server with `/restart`.
+- Players stay in their groups across a reload or `/restart`. After 20 ticks, Phonolite removes anyone still offline from non-persistent groups.
 
 ## Compatibility
 
@@ -60,7 +60,7 @@ Velocity and most tunnels carry only the game's TCP connection. Set `voice_host`
 | `enable_plasmo` | `true` | Accept Plasmo Voice clients on the same port |
 | `max_voice_distance` | `48.0` | How far away players hear each other, in blocks |
 | `enable_whisper` | `true` | Allow whispers on both mods |
-| `whisper_distance` | `24.0` | Simple Voice Chat whisper range in blocks |
+| `whisper_distance` | `24.0` | Simple Voice Chat whisper range in blocks, capped at `max_voice_distance` |
 | `whisper_percent` | `50` | Percentage of the speaker's current Plasmo proximity range, 1 to 100 |
 | `enable_priority` | `true` | Allow priority speech |
 | `priority_distance` | `128` | Maximum priority range, 1 to 1024 blocks |
@@ -87,7 +87,7 @@ Run `/groups create name: Miners password: rock`, then `/groups invite Alex`. Th
 
 - In Simple Voice Chat, the normal microphone goes to the group. In an open group, people nearby hear it too. In an isolated group, members hear only one another.
 - In Plasmo Voice, bind Groups to speak to the group. Proximity stays local. Isolated groups block proximity chat. The Groups volume list shows connected group members on either mod. Bind the two activations to different keys to avoid sending speech to both audiences.
-- Groups disappear when empty unless you set `persistent:true`. Members of persistent groups rejoin automatically. The server saves persistent group passwords as plain text in its plugin data. Use a password you do not use elsewhere.
+- Groups disappear when empty unless you set `persistent:true`. Members of persistent groups rejoin automatically. Setting `persistent` to `false` removes members who are offline. The server saves persistent group passwords as plain text in its plugin data. Use a password you do not use elsewhere.
 - Use `permissions: team.miner, team.builder` to require at least one of those permissions. For example, `/groups set permissions team.miner` changes the requirement. Use `/groups unset permissions` to remove it.
 
 ## Commands and permissions

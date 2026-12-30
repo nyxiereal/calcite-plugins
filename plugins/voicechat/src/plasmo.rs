@@ -95,6 +95,11 @@ impl Keys {
         let wrapped = public.encrypt(&mut OsRng, Pkcs1v15Encrypt, &aes).ok()?;
         Some(Self { aes, wrapped })
     }
+
+    #[cfg(test)]
+    pub fn for_test() -> Self {
+        Self { aes: [7; 16], wrapped: Vec::new() }
+    }
 }
 
 fn utf(out: &mut Vec<u8>, value: &str) {

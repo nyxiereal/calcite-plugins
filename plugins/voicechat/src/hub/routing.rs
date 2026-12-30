@@ -206,7 +206,7 @@ impl Hub {
         if person.link.is_none() && matches!(packet, plasmo::Packet::Ping) {
             let session = person.session.as_mut().unwrap();
             session.used = true;
-            person.link = Some(Link { address: from, alive: now, limiter: Limiter::new(DATAGRAMS, now) });
+            person.link = Some(Link { address: from, alive: now, pinged: Some(now), limiter: Limiter::new(DATAGRAMS, now) });
             let handle = person.handle;
             let cipher = session.cipher.clone();
             self.pv_payloads.push(Payload::pv(handle, plasmo::config(self.server_id, &self.config, keys, |line| person.access.allows(line))));
@@ -229,11 +229,11 @@ impl Hub {
         match packet {
             plasmo::Packet::Ping => {
                 link.alive = now;
+                link.pinged = None;
                 // Plasmo replies with its own clock instead of echoing an ID.
                 if let Some(test) = self.tests.get_mut(&player)
-                    && let Some((&id, &sent)) = test.waiting.iter().min_by_key(|(_, time)| **time)
+                    && let Some((_, sent)) = test.waiting.drain().next()
                 {
-                    test.waiting.remove(&id);
                     test.received += 1;
                     test.total += now.saturating_duration_since(sent);
                 }
@@ -256,6 +256,7 @@ impl Hub {
         }
         let pv = from.plasmo.is_some();
         let place = from.place;
+        let spectating = place.filter(|place| place.spectator);
         let scope = from.scope;
         let group = from.group;
         let kind = group.and_then(|id| self.groups.get(&id)).map(|g| g.kind);
@@ -281,7 +282,7 @@ impl Hub {
             from.preview = Some(distance as i16);
         }
         let sculk_line = if group_mic && !local { Groups } else { line };
-        if !place.spectator
+        if place.is_some_and(|place| !place.spectator)
             && self.config.enable_sculk
             && (local || group_mic || line == Broadcast)
             && self.config.sculk_activations.iter().any(|name| name == sculk_line.name())
@@ -309,7 +310,8 @@ impl Hub {
             let (Some(link), Some(session)) = (&listener.link, &listener.session) else { continue };
             let member = group.is_some() && group == listener.group;
             let near = |radius: f64| {
-                place.world == listener.place.world && (0..3).map(|i| (place.at[i] - listener.place.at[i]).powi(2)).sum::<f64>() <= radius * radius
+                let (Some(from), Some(to)) = (place, listener.place) else { return false };
+                from.world == to.world && (0..3).map(|i| (from.at[i] - to.at[i]).powi(2)).sum::<f64>() <= radius * radius
             };
             let route = if group_mic && member {
                 Groups
@@ -318,11 +320,11 @@ impl Hub {
             } else if line == Broadcast {
                 match scope {
                     Some(Scope::Range(r)) if near(f64::from(r)) => Broadcast,
-                    Some(Scope::World(world)) if listener.place.world == world => Broadcast,
+                    Some(Scope::World(world)) if listener.place.is_some_and(|place| place.world == world) => Broadcast,
                     Some(Scope::Server) => Broadcast,
                     _ => continue,
                 }
-            } else if local && near(range) && (!place.spectator || listener.place.spectator || self.config.spectator_interaction) {
+            } else if local && near(range) && (spectating.is_none() || listener.place.is_some_and(|place| place.spectator) || self.config.spectator_interaction) {
                 line
             } else {
                 continue;
@@ -341,7 +343,7 @@ impl Hub {
                     self.pv_payloads.push(Payload::pv(listener.handle, text.clone()));
                     continue;
                 }
-                let at = (place.spectator && !route.direct()).then_some(place.at);
+                let at = spectating.filter(|_| !route.direct()).map(|place| place.at);
                 if listener.heard.get(&source).is_none_or(|old| old.at != at) {
                     updates.push((id, source, route, at));
                 }
@@ -350,7 +352,7 @@ impl Hub {
                 svc[index].get_or_insert_with(|| {
                     let heard = if route.direct() {
                         Heard::Group
-                    } else if place.spectator && self.config.spectator_interaction {
+                    } else if let Some(place) = spectating.filter(|_| self.config.spectator_interaction) {
                         Heard::Place { at: [place.at[0], place.at[1] + 1.62, place.at[2]], distance: distance as f32 }
                     } else {
                         Heard::Player { distance: distance as f32, whispering: line == Whisper }

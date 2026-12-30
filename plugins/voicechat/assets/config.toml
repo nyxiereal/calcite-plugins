@@ -8,7 +8,7 @@ voice_host = ""
 
 # How far away players hear each other, in blocks.
 max_voice_distance = 48.0
-# How far away a whisper is heard, in blocks.
+# How far away a whisper is heard, in blocks. It's never farther than max_voice_distance.
 whisper_distance = 24.0
 # How far away audio is sent to, in blocks. -1 is as far as it can be heard.
 broadcast_range = -1.0
