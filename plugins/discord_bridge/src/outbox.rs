@@ -34,6 +34,17 @@ pub enum Line {
     Event { text: String, icon: Option<String>, color: u32 },
 }
 
+/// What a message is, which says how to make it plainer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Form {
+    /// One player's lines, where only the webhook's name says who it is.
+    Player,
+    /// Lines that say themselves who they're from.
+    Server,
+    /// As plain as it gets.
+    Simple,
+}
+
 /// How messages are made from lines.
 pub struct Format<'a> {
     pub server: &'a Sender,
@@ -82,7 +93,7 @@ impl Outbox {
     }
 
     /// The next message's body, or none when nothing waits.
-    pub fn next(&mut self, format: &Format) -> Option<Value> {
+    pub fn next(&mut self, format: &Format) -> Option<(Value, Form)> {
         if self.missed > 0 {
             let text = format!("{} messages from the game were dropped, as Discord couldn't take them in time", self.missed);
             self.missed = 0;
@@ -96,12 +107,12 @@ impl Outbox {
                     Line::Chat { sender: other, text, .. } if *other == sender => Some(text.clone()),
                     _ => None,
                 });
-                Some(message(&sender, json!({"content": content}), format))
+                Some((message(&sender, json!({"content": content}), format), Form::Player))
             }
-            Line::Event { .. } if format.cards && !crowded => Some(message(format.server, json!({"embeds": self.cards()}), format)),
+            Line::Event { .. } if format.cards && !crowded => Some((message(format.server, json!({"embeds": self.cards()}), format), Form::Server)),
             _ => {
                 let content = self.fill(|line| Some(plain(line)));
-                Some(message(format.server, json!({"content": content}), format))
+                Some((message(format.server, json!({"content": content}), format), Form::Server))
             }
         }
     }
@@ -115,7 +126,7 @@ impl Outbox {
     /// the newest stays.
     pub fn last(&mut self, format: &Format) -> Option<Value> {
         if self.lines.len() < 2 {
-            return self.next(format);
+            return self.next(format).map(|(body, _)| body);
         }
         let mut lines: Vec<String> = Vec::new();
         let mut room = MAX_MESSAGE;
@@ -202,7 +213,7 @@ mod tests {
     fn drain(outbox: &mut Outbox, webhook: bool, cards: bool) -> Vec<Value> {
         let server = Sender { name: "Server".into(), avatar: None };
         let mentions = mentions(false, false, false);
-        std::iter::from_fn(|| outbox.next(&Format { server: &server, webhook, cards, mentions: &mentions })).collect()
+        std::iter::from_fn(|| outbox.next(&Format { server: &server, webhook, cards, mentions: &mentions }).map(|(body, _)| body)).collect()
     }
 
     fn outbox(lines: Vec<Line>) -> Outbox {

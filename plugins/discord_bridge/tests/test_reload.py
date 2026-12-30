@@ -8,7 +8,7 @@ import signal
 import threading
 import time
 
-from fake_discord import shown
+from fake_discord import CHANNEL, EVENTS, THREAD, shown
 from lab import WASM, Lab, run, step
 from mc import Bot, wait
 
@@ -90,18 +90,48 @@ def reload():
         assert len(lost) <= told, f"{len(lost)} of {len(heard)} lines were lost, and the log says {told}: {lost[:10]}"
 
 
+def backlog():
+    """What waits for several channels is more than one of the host's records holds."""
+    channels = [CHANNEL, EVENTS, THREAD]
+    with Lab("backlog", PORT + 140, channels="".join(f'[[channels]]\nid = "{id_}"\nevents = false\n' for id_ in channels)) as lab:
+        discord, server = lab.discord, lab.server
+        maple = Bot(PORT + 140, "Maple")
+        assert maple.ready.wait(20)
+        maple.chat("before")
+        for id_ in channels:
+            discord.find("before", channel=id_)
+        discord.fail = 503
+        for number in range(480):
+            maple.chat(f"kept {number} " + "\u4e16" * 240)
+            time.sleep(0.02)
+        server.wait_log("kept 479 ", 20)
+        time.sleep(1)
+        server.run("plugin reload discord_bridge", "(?i)reloaded")
+        discord.limit = (50, 1.0)
+        discord.fail = None
+        for id_ in channels:
+            discord.find("kept 479 ", 40, channel=id_)
+            got = [int(number) for message in list(discord.messages) if message["channel"] == id_ for number in re.findall(r"kept (\d+)", shown(message))]
+            assert got == sorted(set(got)) and len(got) >= 475, (id_, len(got))
+        step(f"{len(got)} of 480 lines came to each of {len(channels)} channels")
+        maple.close()
+
+
 def lag():
     """Calcite stops plugins' calls in ticks that run late. The bridge has to work on after that."""
     with Lab("lag", PORT + 10) as lab:
         discord, server = lab.discord, lab.server
         maple = Bot(PORT + 10, "Maple")
         assert maple.ready.wait(20)
+        # The host's own copy of the config is from before this, and a crash brings it back.
+        lab.configure(channels=f'[[channels]]\nid = "{EVENTS}"\n')
+        lab.reload_config()
         done = threading.Event()
         def talk():
             count = 0
             while not done.is_set():
                 maple.chat(f"laggy {count}")
-                discord.say(f"laggy too {count}")
+                discord.say(f"laggy too {count}", channel=EVENTS)
                 count += 1
                 time.sleep(0.01)
         thread = threading.Thread(target=talk, daemon=True)
@@ -124,8 +154,11 @@ def lag():
         end = time.monotonic() + 45
         while not any("steady 2" in text for text in maple.texts()):
             assert time.monotonic() < end, "Discord's chat no longer comes"
-            discord.say("steady 2")
+            discord.say("steady 2", channel=EVENTS)
             time.sleep(0.5)
+        crashes = len(set(re.findall(r"\(fault \d+ of", server.log())))
+        step(f"after {crashes} crashes, chat still goes where the newest config says")
+        assert not [m for m in discord.messages if m["channel"] == CHANNEL and ("laggy" in shown(m) or "steady" in shown(m))]
         got = numbers(discord, "laggy")
         step(f"{heard - len(set(got))} never came, as the host stopped the calls that told of them")
         assert len(got) - len(set(got)) <= 5
@@ -193,4 +226,4 @@ def stop():
 
 
 if __name__ == "__main__":
-    run(reload, lag, late, stop)
+    run(reload, backlog, lag, late, stop)

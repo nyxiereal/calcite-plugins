@@ -29,7 +29,7 @@ use crate::{
     gateway::{Gateway, Pace, State, Step},
     incoming::{self, Guild, Limits, Role},
     names,
-    outbox::{Format, Line, Outbox, Sender, mentions},
+    outbox::{Form, Format, Line, Outbox, Sender, mentions},
     rest::{Answer, Outcome, Request, Rest},
     template::{fill, fill_text},
     text::{Allowed, cut, escape, printable, printable_lines},
@@ -42,9 +42,12 @@ pub const ON_ADVANCEMENTS: u32 = 3;
 /// Discord's code for a channel or a thread that isn't there.
 const UNKNOWN_CHANNEL: u64 = 10003;
 
+const CONFIG_FILE: &str = "config.toml";
 const TOKEN_FILE: &str = "token.txt";
-/// The record the queues are kept in over a reload.
+/// The record the queues are kept in over a reload. What doesn't fit is in `queues.1` and so on.
 const QUEUES: &str = "queues";
+/// How much of the queues a record holds. The host refuses a record over 1 MiB.
+const QUEUES_PART: usize = 512 * 1024;
 /// The record of how often new gateway sessions were started, which a crash doesn't clear, and of who the
 /// bot is, so that its webhooks can be found before the next session starts.
 const PACE: &str = "pace";
@@ -72,6 +75,10 @@ const MAX_READ: usize = 16_384;
 const READ_COST: usize = 1024;
 /// How many messages of the gateway's may wait to be read.
 const MAX_FRAMES: usize = 5000;
+/// How long to wait before the next try for what someone has to put right on Discord.
+const BLOCKED_MS: i64 = 5 * MINUTE;
+/// How long to wait before the next try for a list of roles that can't be used.
+const NO_ROLES_MS: i64 = 10 * MINUTE;
 /// The longest list of roles that's read.
 const MAX_ROLES_BYTES: usize = 400_000;
 /// How many channels' names are asked for in a minute, and for one message, and how many are kept.
@@ -95,8 +102,8 @@ pub enum Kind {
     NewWebhook(u64),
     /// Where a webhook from the config sends to.
     Hook(u64),
-    /// A message, and whether it's already in its simplest form.
-    Message(u64, bool),
+    /// A message, by its channel.
+    Message(u64, Form),
     Roles(u64),
     /// A channel that a message named, after its server.
     Named(u64, u64),
@@ -106,7 +113,7 @@ pub enum Kind {
     Pending(Listing),
     /// Mojang profile lookup for the requested name.
     Lookup(Listing),
-    Topic,
+    Topic(u64),
 }
 
 /// A name that someone on Discord wants on the whitelist.
@@ -152,8 +159,8 @@ struct Link {
     /// Whether a webhook of the bridge's own went missing once, so it isn't made over and over.
     remade_at: i64,
     outbox: Outbox,
-    /// A message to send before the rest, after the way it was to go was refused.
-    again: Option<(Value, bool)>,
+    /// A message to send before the rest, after it didn't get through.
+    again: Option<(Value, Form)>,
     topic: Option<String>,
     topic_at: i64,
     /// Whether its webhooks are to be looked at once the gateway has said who the bot is.
@@ -162,7 +169,7 @@ struct Link {
 
 impl Link {
     fn new(settings: Channel, id: Id<ChannelMarker>) -> Link {
-        let way = settings.webhook().map_or(Way::Asking, Way::Webhook);
+        let way = first_way(&settings);
         Link { id, settings, name: None, guild: None, parent: None, guessed: false, placed: false, way, remade_at: i64::MIN / 2, outbox: Outbox::default(), again: None, topic: None, topic_at: i64::MIN / 2, held: false }
     }
 
@@ -178,6 +185,11 @@ impl Link {
             Way::Asking | Way::Blocked(..) => None,
         }
     }
+}
+
+/// How messages go before anything is known: through the config's webhook, if it has one.
+fn first_way(settings: &Channel) -> Way {
+    settings.webhook().map_or(Way::Asking, Way::Webhook)
 }
 
 pub struct Bridge {
@@ -228,8 +240,8 @@ pub struct Bridge {
     nonce: u64,
     sent: u64,
     received: u64,
-    /// Whether the queues were just saved for the next version, which may not have loaded.
-    saved: bool,
+    /// How many records the queues were just saved in for the next version, which may not have loaded.
+    saved: usize,
     stopping: bool,
 }
 
@@ -247,7 +259,10 @@ fn read_pace(ctx: Ctx) -> Pace {
 
 impl Bridge {
     pub fn start(ctx: Ctx) -> Bridge {
-        let (config, problem) = match ctx.config().map_err(|_| "config.toml can't be read".into()).and_then(|text| read_config(ctx, &text)) {
+        // After a crash the host still has the config from when it loaded the plugin, which /discord
+        // reload may have replaced since. The file isn't there yet as the default is being written.
+        let text = ctx.read_file(CONFIG_FILE).or_else(|_| ctx.config());
+        let (config, problem) = match text.map_err(|_| "config.toml can't be read".into()).and_then(|text| read_config(ctx, &text)) {
             Ok(config) => (config, None),
             Err(problem) => (Config::default(), Some(problem)),
         };
@@ -290,7 +305,7 @@ impl Bridge {
             nonce: 0,
             sent: 0,
             received: 0,
-            saved: false,
+            saved: 0,
             stopping: false,
         };
         bridge.apply(ctx, config, problem);
@@ -344,7 +359,7 @@ impl Bridge {
             let Some(id) = settings.id() else { continue };
             let mut link = Link::new(settings, id);
             if let Some(before) = old.remove(&id) {
-                (link.outbox, link.again) = (before.outbox, before.again.map(|(body, _)| simplest(body)));
+                (link.outbox, link.again) = (before.outbox, before.again.map(|(body, form)| simplest(body, form)));
             }
             self.links.push(link);
         }
@@ -375,11 +390,16 @@ impl Bridge {
     /// Puts messages that wait for another try back with their channels.
     fn take_back(&mut self) {
         for request in self.rest.take(|kind| matches!(kind, Kind::Message(..))) {
-            if let Kind::Message(id, simple) = request.kind
-                && let Some(link) = self.link(id)
-            {
-                link.again = request.body.and_then(|body| serde_json::from_str(&body).ok()).map(|body| (body, simple));
-            }
+            self.give_back(request);
+        }
+    }
+
+    /// Puts a message back with its channel, to go before the rest in the way that's right by then.
+    fn give_back(&mut self, request: Request<Kind>) {
+        if let Kind::Message(id, form) = request.kind
+            && let Some(link) = self.link(id)
+        {
+            link.again = request.body.and_then(|body| serde_json::from_str(&body).ok()).map(|body| (body, form));
         }
     }
 
@@ -401,7 +421,9 @@ impl Bridge {
     fn ask(&mut self, kind: Kind, method: &'static str, path: String, body: Option<Value>) {
         // Discord counts each of these on its own, so one can't hold up another.
         let route = format!("{method} {path}");
-        self.rest.push(Request { kind, method, path, body: body.map(|body| body.to_string()), route, bot: true, expires: i64::MAX });
+        let request = Request { kind, method, path, body: body.map(|body| body.to_string()), route, bot: true, expires: i64::MAX };
+        // Only the last of these counts. The others each make something.
+        if method == "POST" { self.rest.push(request) } else { self.rest.renew(request) }
     }
 
     fn look_up(&mut self, at: usize) {
@@ -420,7 +442,7 @@ impl Bridge {
         let Link { id, way, placed: false, .. } = &self.links[at] else { return };
         let Way::Webhook(hook) = way else { return };
         let path = format!("/webhooks/{}/{}", hook.id, hook.token);
-        self.rest.push(Request { kind: Kind::Hook(id.get()), method: "GET", route: format!("GET {path}"), path, body: None, bot: false, expires: i64::MAX });
+        self.rest.renew(Request { kind: Kind::Hook(id.get()), method: "GET", route: format!("GET {path}"), path, body: None, bot: false, expires: i64::MAX });
     }
 
     fn look_for_webhook(&mut self, id: u64) {
@@ -494,8 +516,13 @@ impl Bridge {
                 self.rest.abandon(&listing.route());
                 self.finish(now, &listing, "Minecraft's accounts can't be looked up now. Try again in a minute.");
             }
-            (Outcome::Again(Some(problem)), None) => self.say(ctx, WARN, &format!("Discord can't be reached, so messages wait: {problem}")),
-            (Outcome::Again(None), None) => {}
+            (Outcome::Again(problem), None) => {
+                // The config may have changed since, so a message is sent anew rather than again.
+                self.take_back();
+                if let Some(problem) = problem {
+                    self.say(ctx, WARN, &format!("Discord can't be reached, so messages wait: {problem}"));
+                }
+            }
         }
         // The host doesn't stop this call when ticks run late, as it does with a tick's own.
         self.pump(ctx, now);
@@ -555,9 +582,11 @@ impl Bridge {
                 None => self.use_bot(ctx, id, "Discord made a webhook without a token"),
             },
             Kind::Hook(id) => {
-                let channel = number(&answer.json()["channel_id"]).and_then(Id::new_checked);
-                if let Some(link) = self.link(id) {
-                    link.parent = channel.filter(|channel| *channel != link.id);
+                let Some(channel) = number(&answer.json()["channel_id"]).and_then(Id::new_checked) else {
+                    return self.not_placed(ctx, now, id, "Discord didn't say which channel it's in");
+                };
+                if let Some(link) = self.link(id).filter(|link| !link.placed) {
+                    link.parent = Some(channel).filter(|channel| *channel != link.id);
                     (link.placed, link.guessed) = (true, true);
                 }
             }
@@ -567,6 +596,8 @@ impl Bridge {
                     && let Ok(roles) = serde_json::from_slice::<Vec<Role>>(&answer.body)
                 {
                     self.guilds.entry(guild).or_default().roles = roles.into_iter().map(|role| (role.id.get(), role)).collect();
+                } else {
+                    self.no_roles(now, guild);
                 }
             }
             Kind::Named(guild, id) => {
@@ -588,7 +619,7 @@ impl Bridge {
                 };
                 self.finish(now, &listing, &text);
             }
-            Kind::Command | Kind::Reply | Kind::Topic => {}
+            Kind::Command | Kind::Reply | Kind::Topic(_) => {}
         }
     }
 
@@ -613,7 +644,6 @@ impl Bridge {
     fn use_bot(&mut self, ctx: Ctx, id: u64, why: &str) {
         let Some(link) = self.link(id) else { return };
         link.way = Way::Bot;
-        link.again = link.again.take().map(|(body, _)| simplest(body));
         let name = link.name.clone().unwrap_or_else(|| id.to_string());
         self.say(ctx, WARN, &format!("Linked with #{name}, but chat is sent under the bot's own name: {why}. For players' names and faces, give the bot the Manage Webhooks permission and run /discord reload"));
     }
@@ -622,11 +652,7 @@ impl Bridge {
         let problem = answer.problem();
         if answer.status == 401 && request.bot {
             let known = !self.has_bot();
-            if let Kind::Message(id, simple) = request.kind
-                && let Some(link) = self.link(id)
-            {
-                link.again = request.body.and_then(|body| serde_json::from_str(&body).ok()).map(|body| (body, simple));
-            }
+            self.give_back(request);
             if let Some(gateway) = &mut self.gateway {
                 gateway.refuse("Discord doesn't accept the bot's token. Copy a new one from the Bot page of the developer portal".into());
             }
@@ -644,7 +670,7 @@ impl Bridge {
                     let at = self.links.iter().position(|link| link.id.get() == id);
                     at.into_iter().for_each(|at| self.place(at));
                 } else {
-                    link.way = Way::Blocked(format!("the bot can't see the channel ({problem})"), now + 5 * MINUTE);
+                    link.way = Way::Blocked(format!("the bot can't see the channel ({problem})"), now + BLOCKED_MS);
                 }
                 self.say(ctx, WARN, &format!("The bot can't see channel {id} ({problem}). Check its ID, and that the bot is in the server and has View Channel"));
             }
@@ -652,66 +678,86 @@ impl Bridge {
                 let why = if answer.status == 403 { "it may not manage webhooks".to_owned() } else { problem };
                 self.use_bot(ctx, id, &why);
             }
-            // Sending says more plainly what's wrong with the webhook.
-            Kind::Hook(id) => self.link(id).into_iter().for_each(|link| link.placed = true),
+            // The webhook is gone, and sending says so more plainly.
+            Kind::Hook(id) if matches!(answer.status, 401 | 404) => self.link(id).into_iter().for_each(|link| link.placed = true),
+            Kind::Hook(id) => self.not_placed(ctx, now, id, &problem),
             Kind::Named(..) => {}
-            Kind::Message(id, simple) => self.message_failed(ctx, now, id, simple, request.body.as_deref(), &answer),
+            Kind::Message(id, form) => self.message_failed(ctx, now, id, form, request, &answer),
             Kind::Lookup(listing) => {
                 let text = if answer.status == 404 { no_player(&listing.name) } else { format!("Minecraft's accounts can't be looked up now ({}).", answer.status) };
                 self.finish(now, &listing, &text);
             }
-            Kind::Roles(_) | Kind::Command | Kind::Reply | Kind::Pending(_) | Kind::Topic => {
+            Kind::Roles(guild) => {
+                self.no_roles(now, guild);
+                self.say(ctx, WARN, &format!("Discord didn't give the names of the server's roles ({problem})"));
+            }
+            Kind::Command | Kind::Reply | Kind::Pending(_) | Kind::Topic(_) => {
                 let what = match request.kind {
                     Kind::Command => "Discord refused a slash command",
                     Kind::Reply | Kind::Pending(_) => "Discord refused an answer to a slash command",
-                    Kind::Topic => "Discord refused a new channel topic. The bot needs the Manage Channels permission",
-                    _ => "Discord didn't give the names of the server's roles",
+                    _ => "Discord refused a new channel topic. The bot needs the Manage Channels permission",
                 };
                 self.say(ctx, WARN, &format!("{what} ({problem})"));
             }
         }
     }
 
-    fn message_failed(&mut self, ctx: Ctx, now: i64, id: u64, simple: bool, body: Option<&str>, answer: &Answer) {
-        let problem = answer.problem();
-        let has_bot = self.has_bot();
-        let body: Option<Value> = body.and_then(|body| serde_json::from_str(body).ok());
+    /// A server's roles can't be read, so they aren't asked for with every message.
+    fn no_roles(&mut self, now: i64, guild: u64) {
+        self.guilds.entry(guild).or_default().asked_at = Some(now + NO_ROLES_MS - MINUTE);
+    }
+
+    /// Holds messages back while it isn't known where the webhook sends to. For a thread that would be
+    /// the channel it's in, where others may read them.
+    fn not_placed(&mut self, ctx: Ctx, now: i64, id: u64, why: &str) {
+        let Some(link) = self.link(id).filter(|link| !link.placed && matches!(link.way, Way::Webhook(_))) else { return };
+        link.way = Way::Blocked(format!("its webhook can't be looked up ({why})"), now + BLOCKED_MS);
+        self.say(ctx, WARN, &format!("The webhook for channel {id} can't be looked up ({why}), so messages wait"));
+    }
+
+    fn message_failed(&mut self, ctx: Ctx, now: i64, id: u64, form: Form, request: Request<Kind>, answer: &Answer) {
+        let gone = answer.json()["code"] == UNKNOWN_CHANNEL;
+        if gone || matches!(answer.status, 401 | 403 | 404) {
+            // Sent before a reload, it says nothing of how messages go now.
+            let current = self.link(id).and_then(|link| link.path()).is_some_and(|(path, _)| path == request.path);
+            self.give_back(request);
+            if current {
+                self.way_failed(ctx, now, id, gone, &answer.problem());
+            }
+            return;
+        }
+        let body: Option<Value> = request.body.and_then(|body| serde_json::from_str(&body).ok());
         let Some(link) = self.link(id) else { return };
-        let by_webhook = matches!(link.way, Way::Webhook(_));
-        match answer.status {
-            // It was sent before a reload, and how to send it now is still being found out.
-            401 | 403 | 404 if link.way == Way::Asking => link.again = body.map(|body| (body, simple)),
-            400 | 404 if by_webhook && link.guessed && link.parent.is_some() && answer.json()["code"] == UNKNOWN_CHANNEL => {
-                link.parent = None;
-                link.again = body.map(|body| (body, simple));
-                self.say(ctx, WARN, &format!("Channel {id} isn't a thread in its webhook's channel, so messages go to the channel itself. Check the ID in config.toml"));
-            }
-            401 | 403 | 404 if by_webhook => {
-                link.again = body.map(|body| (body, simple));
-                let own = link.settings.webhook().is_none();
-                if own && now - link.remade_at > 10 * MINUTE {
-                    // Someone deleted it, so find or make another.
-                    link.remade_at = now;
-                    link.way = Way::Asking;
-                    self.look_for_webhook(id);
-                    self.say(ctx, WARN, &format!("The bridge's webhook is gone ({problem}), so it's making another"));
-                } else if has_bot {
-                    self.use_bot(ctx, id, &format!("its webhook doesn't work ({problem})"));
-                } else {
-                    link.way = Way::Blocked(format!("its webhook doesn't work ({problem})"), i64::MAX);
-                    self.say(ctx, WARN, &format!("The webhook for channel {id} doesn't work ({problem}). Put a new one in config.toml"));
-                }
-            }
-            401 | 403 | 404 => {
-                link.way = Way::Blocked(format!("the bot can't write there ({problem})"), now + 5 * MINUTE);
-                self.say(ctx, WARN, &format!("The bot can't write in channel {id} ({problem}). It needs the Send Messages permission"));
-            }
+        match body {
             // Discord didn't like something in it, which may be the name or the picture.
-            _ if !simple && body.is_some() => link.again = body.map(simplest),
-            _ => {
-                link.again = None;
-                self.say(ctx, WARN, &format!("Discord refused a message, so it was dropped ({problem})"));
-            }
+            Some(body) if form != Form::Simple => link.again = Some(simplest(body, form)),
+            _ => self.say(ctx, WARN, &format!("Discord refused a message, so it was dropped ({})", answer.problem())),
+        }
+    }
+
+    /// Finds another way to a channel, or waits. `gone` is whether Discord doesn't know the channel.
+    fn way_failed(&mut self, ctx: Ctx, now: i64, id: u64, gone: bool, problem: &str) {
+        let has_bot = self.has_bot();
+        let Some(link) = self.link(id) else { return };
+        let own = link.settings.webhook().is_none();
+        if !matches!(link.way, Way::Webhook(_)) {
+            link.way = Way::Blocked(format!("the bot can't write there ({problem})"), now + BLOCKED_MS);
+            self.say(ctx, WARN, &format!("The bot can't write in channel {id} ({problem}). It needs the Send Messages permission"));
+        } else if gone && (own || link.guessed) {
+            // Without the thread's ID the webhook would send to the channel it's in, where others may read it.
+            link.way = Way::Blocked(format!("the thread isn't there ({problem})"), now + BLOCKED_MS);
+            self.say(ctx, WARN, &format!("Channel {id} isn't in its webhook's channel ({problem}), so messages wait. Check that it still exists, and its ID in config.toml"));
+        } else if own && now - link.remade_at > 10 * MINUTE {
+            // Someone deleted it, so find or make another.
+            link.remade_at = now;
+            link.way = Way::Asking;
+            self.look_for_webhook(id);
+            self.say(ctx, WARN, &format!("The bridge's webhook is gone ({problem}), so it's making another"));
+        } else if has_bot {
+            self.use_bot(ctx, id, &format!("its webhook doesn't work ({problem})"));
+        } else {
+            link.way = Way::Blocked(format!("its webhook doesn't work ({problem})"), i64::MAX);
+            self.say(ctx, WARN, &format!("The webhook for channel {id} doesn't work ({problem}). Put a new one in config.toml"));
         }
     }
 
@@ -726,7 +772,12 @@ impl Bridge {
         let problem = self.gateway.as_ref().and_then(|gateway| gateway.problem.clone()).unwrap_or_default();
         self.frames.clear();
         for at in 0..self.links.len() {
-            if matches!(self.links[at].way, Way::Webhook(_)) {
+            let link = &mut self.links[at];
+            // One from the config needs no bot, whatever was tried since.
+            if !matches!(link.way, Way::Webhook(_)) {
+                link.way = first_way(&link.settings);
+            }
+            if matches!(link.way, Way::Webhook(_)) {
                 self.place(at);
             } else {
                 self.links[at].way = Way::Blocked("the bot isn't connected".into(), i64::MAX);
@@ -957,7 +1008,8 @@ impl Bridge {
     /// Asks for the names of channels a message named, for the next one that does. The list of all of a
     /// server's channels can be too long to read in a tick.
     fn learn_channels(&mut self, now: i64, guild: u64, ids: &[u64]) {
-        if now - self.lookups.0 >= MINUTE {
+        // While Discord doesn't answer, the first ones wait and no more are asked for.
+        if now - self.lookups.0 >= MINUTE && !self.rest.any(|kind| matches!(kind, Kind::Named(..))) {
             self.lookups = (now, 0);
         }
         for &id in ids.iter().take(MAX_NAMED) {
@@ -1327,13 +1379,19 @@ impl Bridge {
 
     fn send_chat(&mut self, now: i64) {
         for at in 0..self.links.len() {
-            let Link { outbox, again, way, .. } = &self.links[at];
+            let Link { id, outbox, again, way, .. } = &self.links[at];
             if let Way::Blocked(_, until) = way && now >= *until {
-                self.links[at].way = Way::Asking;
+                let link = &mut self.links[at];
+                // Without the bot's word on where the channel is, only its webhook can tell.
+                link.way = if link.guessed || !link.placed { first_way(&link.settings) } else { Way::Asking };
                 self.look_up(at);
                 continue;
             }
             if outbox.is_empty() && again.is_none() {
+                continue;
+            }
+            // One at a time, also when a reload changed the way, as the one before may have to go again.
+            if self.rest.any(|kind| matches!(kind, Kind::Message(of, _) if *of == id.get())) {
                 continue;
             }
             let Some((path, route)) = self.links[at].path() else { continue };
@@ -1343,10 +1401,11 @@ impl Bridge {
             }
             let link = &mut self.links[at];
             let format = Format { server: &self.server, webhook: matches!(link.way, Way::Webhook(_)), cards: self.config.events.cards, mentions: &self.mentions };
-            let Some((mut body, simple)) = link.again.take().or_else(|| link.outbox.next(&format).map(|body| (body, false))) else { continue };
-            let kind = Kind::Message(link.id.get(), simple);
             let bot = link.way == Way::Bot;
-            if bot {
+            let again = link.again.take().map(|(body, form)| suited(body, form, bot));
+            let Some((mut body, form)) = again.or_else(|| link.outbox.next(&format)) else { continue };
+            let kind = Kind::Message(link.id.get(), form);
+            if bot && body.get("nonce").is_none() {
                 // Sent again after an answer that got lost, Discord knows it by this. Webhooks have no such thing.
                 self.nonce += 1;
                 (body["nonce"], body["enforce_nonce"]) = (format!("{now}-{}", self.nonce).into(), true.into());
@@ -1361,10 +1420,8 @@ impl Bridge {
         if self.stopping {
             return;
         }
-        if std::mem::take(&mut self.saved) {
-            // The next version didn't take over, so this one still has its queues.
-            ctx.remove_record(QUEUES);
-        }
+        // The next version didn't take over, so this one still has its queues.
+        remove_queues(ctx, std::mem::take(&mut self.saved));
         let now = ctx.now();
         self.ticks += 1;
         if self.ticks % 20 == 1 {
@@ -1422,7 +1479,7 @@ impl Bridge {
             }
         }
         for id in due {
-            self.ask(Kind::Topic, "PATCH", format!("/channels/{id}"), Some(json!({"topic": topic})));
+            self.ask(Kind::Topic(id.get()), "PATCH", format!("/channels/{id}"), Some(json!({"topic": topic})));
         }
     }
 
@@ -1446,13 +1503,14 @@ impl Bridge {
                 continue;
             };
             let room = self.rest.room(&route, now);
-            let mut bodies: Vec<_> = link.again.take().map(|(body, _)| body).into_iter().collect();
+            let bot = link.way == Way::Bot;
+            let mut bodies: Vec<_> = link.again.take().map(|(body, form)| suited(body, form, bot).0).into_iter().collect();
             while bodies.len() + 1 < room && !link.outbox.fits() {
-                bodies.extend(link.outbox.next(&format));
+                bodies.extend(link.outbox.next(&format).map(|(body, _)| body));
             }
             bodies.extend(link.outbox.last(&format));
             lost += link.outbox.dropped - dropped;
-            let (kind, bot) = (Kind::Message(link.id.get(), true), link.way == Way::Bot);
+            let kind = Kind::Message(link.id.get(), Form::Simple);
             for (at, body) in bodies.into_iter().enumerate() {
                 let request = Request { kind: kind.clone(), method: "POST", path: path.clone(), body: Some(body.to_string()), route: route.clone(), bot, expires: i64::MAX };
                 // Discord likely refuses what goes over its limit, and there's no later to try again in.
@@ -1464,7 +1522,7 @@ impl Bridge {
             if !topic.is_empty() && !self.config.bot.topic.is_empty() && self.links[at].settings.events && self.has_bot() {
                 let id = self.links[at].id;
                 let body = json!({"topic": cut(topic, 1024)}).to_string();
-                let request = Request { kind: Kind::Topic, method: "PATCH", path: format!("/channels/{id}"), body: Some(body), route: String::new(), bot: true, expires: i64::MAX };
+                let request = Request { kind: Kind::Topic(id.get()), method: "PATCH", path: format!("/channels/{id}"), body: Some(body), route: String::new(), bot: true, expires: i64::MAX };
                 let _ = self.submit(ctx, &request, LAST_WORDS_MS);
             }
         }
@@ -1484,31 +1542,59 @@ impl Bridge {
         self.keep_pace(ctx, Pace { short: self.pace.short.min(1), ..self.pace });
         self.take_back();
         let waits = |link: &&Link| !link.outbox.is_empty() || link.again.is_some();
-        let queues: HashMap<_, _> = self.links.iter().filter(waits).map(|link| (link.id.get(), (link.again.as_ref().map(|(body, _)| body), link.outbox.lines()))).collect();
+        let queues: HashMap<_, _> = self.links.iter().filter(waits).map(|link| (link.id.get(), (link.again.clone().map(|(body, form)| simplest(body, form).0), link.outbox.lines()))).collect();
         if queues.is_empty() {
             return;
         }
-        if let Ok(data) = serde_json::to_vec(&queues) {
-            self.saved = ctx.write_record(QUEUES, &Tag::map([("lines", Tag::Bytes(data))])).is_ok();
+        let data = match serde_json::to_vec(&queues) {
+            Ok(data) => data,
+            Err(error) => return self.say(ctx, WARN, &format!("The messages that wait for Discord can't be kept over the reload: {error}")),
+        };
+        let parts = data.len().div_ceil(QUEUES_PART);
+        for (part, lines) in data.chunks(QUEUES_PART).enumerate() {
+            let record = Tag::map([("parts", Tag::Int(parts as i32)), ("lines", Tag::Bytes(lines.to_vec()))]);
+            if ctx.write_record(&queues_record(part), &record).is_err() {
+                let why = ctx.last_error();
+                remove_queues(ctx, part);
+                return self.say(ctx, WARN, &format!("The messages that wait for Discord can't be kept over the reload: {why}"));
+            }
         }
+        self.saved = parts;
     }
 
     pub fn restore(&mut self, ctx: Ctx) {
-        let Some(record) = ctx.read_record(QUEUES) else { return };
-        let Some(Tag::Bytes(data)) = record.get("lines") else { return };
-        let queues: HashMap<u64, (Option<Value>, Vec<Line>)> = serde_json::from_slice(data).unwrap_or_default();
+        let Some(first) = ctx.read_record(QUEUES) else { return };
+        // Up to 0.1.2 there was only one, which didn't say so.
+        let parts = first.int("parts").and_then(|parts| usize::try_from(parts).ok()).unwrap_or(1);
+        let mut data = Some(Vec::new());
+        for record in std::iter::once(Some(first)).chain((1..parts).map(|part| ctx.read_record(&queues_record(part)))) {
+            data = data.zip(record).and_then(|(mut data, record)| match record.get("lines") {
+                Some(Tag::Bytes(lines)) => {
+                    data.extend(lines);
+                    Some(data)
+                }
+                _ => None,
+            });
+        }
+        remove_queues(ctx, parts);
+        let Some(queues) = data.and_then(|data| serde_json::from_slice::<HashMap<u64, (Option<Value>, Vec<Line>)>>(&data).ok()) else {
+            return self.say(ctx, WARN, "The messages that waited for Discord before the reload can't be read, so they're lost");
+        };
         for (id, (again, lines)) in queues {
             if let Some(link) = self.link(id) {
-                link.again = again.map(simplest);
+                // Up to 0.1.2 a message was kept as it was, and only its picture says it's a player's.
+                link.again = again.map(|body| {
+                    let form = if body["avatar_url"].is_string() { Form::Player } else { Form::Server };
+                    simplest(body, form)
+                });
                 lines.into_iter().for_each(|line| link.outbox.push(line));
             }
         }
-        ctx.remove_record(QUEUES);
     }
 
     /// Reads the config again. Gives what went wrong, with the old settings still in use.
     pub fn reload(&mut self, ctx: Ctx) -> Result<(), String> {
-        let text = ctx.read_file("config.toml").map_err(|_| format!("config.toml can't be read: {}", ctx.last_error()))?;
+        let text = ctx.read_file(CONFIG_FILE).map_err(|_| format!("config.toml can't be read: {}", ctx.last_error()))?;
         let config = read_config(ctx, &text)?;
         self.pace.short = self.pace.short.min(1);
         self.apply(ctx, config, None);
@@ -1577,21 +1663,40 @@ fn webhook(hook: &Value) -> Option<Webhook> {
     Some(Webhook { id: Id::new_checked(number(&hook["id"])?)?, token: hook["token"].as_str()?.to_owned() })
 }
 
+fn queues_record(part: usize) -> String {
+    if part == 0 { QUEUES.into() } else { format!("{QUEUES}.{part}") }
+}
+
+fn remove_queues(ctx: Ctx, parts: usize) {
+    (0..parts).for_each(|part| ctx.remove_record(&queues_record(part)));
+}
+
+/// A message that was made for one way, as the way it goes now takes it.
+fn suited(mut body: Value, form: Form, bot: bool) -> (Value, Form) {
+    if bot && body.get("username").is_some() {
+        return simplest(body, form);
+    }
+    if !bot && let Some(fields) = body.as_object_mut() {
+        fields.retain(|name, _| name != "nonce" && name != "enforce_nonce");
+    }
+    (body, form)
+}
+
 /// A message in its plainest form: only text, under the server's own name.
-fn simplest(mut body: Value) -> (Value, bool) {
+fn simplest(mut body: Value, form: Form) -> (Value, Form) {
     let name = body["username"].as_str().map(|name| escape(name, Allowed::default()));
     if let Some(cards) = body["embeds"].as_array() {
         let lines: Vec<_> = cards.iter().filter_map(|card| card["author"]["name"].as_str()).map(|text| escape(text, Allowed::default())).collect();
         body["content"] = cut(&lines.join("\n"), 2000).into();
-    } else if let (Some(name), Some(text)) = (name, body["content"].as_str())
-        && body["avatar_url"].is_string()
+    } else if form == Form::Player
+        && let (Some(name), Some(text)) = (name, body["content"].as_str())
     {
         body["content"] = cut(&format!("**{name}**: {text}"), 2000).into();
     }
     if let Some(fields) = body.as_object_mut() {
         fields.retain(|name, _| name == "content" || name == "allowed_mentions");
     }
-    (body, true)
+    (body, Form::Simple)
 }
 
 /// How many lines of the outbox a message has, as far as can be told from it.
@@ -1610,6 +1715,306 @@ fn allows(allowed: &str, line: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fake_host::{Sent, host};
+
+    const CTX: Ctx = Ctx(0);
+    const THREAD: u64 = 11;
+    const PARENT: u64 = 10;
+
+    /// A config with channels, each with a webhook if it's given one's ID.
+    fn config(token: &str, channels: &[(u64, Option<u64>)]) -> String {
+        let channels: String = channels
+            .iter()
+            .map(|(id, hook)| format!("[[channels]]\nid = \"{id}\"\nwebhook_url = \"{}\"\n", hook.map_or(String::new(), |hook| format!("https://discord.com/api/webhooks/{hook}/secret{hook}"))))
+            .collect();
+        format!("token = \"{token}\"\n{channels}[advanced]\napi_url = \"https://d\"\n")
+    }
+
+    fn set_config(text: String) {
+        host(|host| host.files.insert(CONFIG_FILE.into(), text));
+    }
+
+    /// A bridge with this config, on a host where nothing has happened.
+    fn started(text: String) -> Bridge {
+        host(|host| *host = Default::default());
+        set_config(text);
+        let mut bridge = Bridge::start(CTX);
+        bridge.on_tick(CTX);
+        bridge
+    }
+
+    /// Lets time pass, and a tick after it.
+    fn later(bridge: &mut Bridge, ms: i64) {
+        host(|host| host.now += ms);
+        bridge.on_tick(CTX);
+    }
+
+    fn say(bridge: &mut Bridge, text: &str) {
+        let sender = Sender { name: "Ann".into(), avatar: None };
+        bridge.push(Line::Chat { sender, player: "Ann".into(), text: text.into() });
+        bridge.on_tick(CTX);
+    }
+
+    fn sent() -> Vec<Sent> {
+        host(|host| host.sent.clone())
+    }
+
+    /// The messages under way, as where they go and what they say.
+    fn messages() -> Vec<(String, String)> {
+        let posts = sent().into_iter().filter(|sent| sent.method == "POST" && (sent.url.contains("/messages") || sent.url.contains("wait=true")));
+        posts.map(|sent| (sent.url.trim_start_matches("https://d").into(), sent.body["content"].as_str().unwrap_or_default().into())).collect()
+    }
+
+    fn message(url: &str, content: &str) -> Vec<(String, String)> {
+        vec![(url.into(), content.into())]
+    }
+
+    /// Answers the one request to `path`.
+    fn answer(bridge: &mut Bridge, method: &str, path: &str, status: i32, body: Value) {
+        let found: Vec<_> = sent().into_iter().filter(|sent| sent.method == method && sent.url == format!("https://d{path}")).collect();
+        assert_eq!(found.len(), 1, "{method} {path} among {:?}", sent());
+        host(|host| host.answer(found[0].op, status, &body));
+        bridge.on_http(CTX, found[0].op);
+    }
+
+    fn unknown_channel() -> Value {
+        json!({"message": "Unknown Channel", "code": UNKNOWN_CHANNEL})
+    }
+
+    fn blocked(bridge: &Bridge) -> bool {
+        matches!(bridge.links[0].way, Way::Blocked(..))
+    }
+
+    const IN_THREAD: &str = "/webhooks/5/secret5?wait=true&thread_id=11";
+
+    #[test]
+    fn a_thread_that_is_gone_holds_its_messages_until_it_is_back() {
+        let mut bridge = started(config("", &[(THREAD, Some(5))]));
+        answer(&mut bridge, "GET", "/webhooks/5/secret5", 200, json!({"channel_id": PARENT.to_string()}));
+        say(&mut bridge, "secret plans");
+        for _ in 0..3 {
+            assert_eq!(messages(), message(IN_THREAD, "secret plans"));
+            answer(&mut bridge, "POST", IN_THREAD, 400, unknown_channel());
+            later(&mut bridge, BLOCKED_MS - SECOND);
+            assert!(blocked(&bridge) && messages().is_empty());
+            // One tick finds that the wait is over, and the next sends.
+            later(&mut bridge, SECOND);
+            later(&mut bridge, SECOND);
+        }
+        answer(&mut bridge, "POST", IN_THREAD, 200, json!({}));
+        say(&mut bridge, "more");
+        assert_eq!(messages(), message(IN_THREAD, "more"));
+    }
+
+    #[test]
+    fn nothing_is_sent_while_the_webhooks_channel_is_not_known() {
+        let mut bridge = started(config("", &[(THREAD, Some(5))]));
+        say(&mut bridge, "secret plans");
+        for (status, body) in [(403, json!({})), (200, json!({}))] {
+            answer(&mut bridge, "GET", "/webhooks/5/secret5", status, body);
+            assert!(blocked(&bridge));
+            later(&mut bridge, BLOCKED_MS);
+            later(&mut bridge, SECOND);
+            assert!(messages().is_empty());
+        }
+        answer(&mut bridge, "GET", "/webhooks/5/secret5", 200, json!({"channel_id": PARENT.to_string()}));
+        assert_eq!(messages(), message(IN_THREAD, "secret plans"));
+    }
+
+    #[test]
+    fn a_bridge_that_starts_over_has_the_newest_config() {
+        let old = config("", &[(1, Some(5))]);
+        let mut bridge = started(old.clone());
+        host(|host| host.config = Some(old));
+        set_config(config("", &[(2, Some(6))]));
+        assert_eq!(bridge.reload(CTX), Ok(()));
+        // The host starts a crashed plugin over with the config from when it was loaded.
+        let bridge = Bridge::start(CTX);
+        assert_eq!(bridge.links.iter().map(|link| link.id.get()).collect::<Vec<_>>(), [2]);
+        // The file isn't there yet as the host writes the first one.
+        host(|host| host.files.clear());
+        assert_eq!(Bridge::start(CTX).links[0].id.get(), 1);
+    }
+
+    fn line(text: String) -> Line {
+        Line::Chat { sender: Sender { name: "Ann".into(), avatar: None }, player: "Ann".into(), text }
+    }
+
+    #[test]
+    fn a_long_backlog_outlives_a_reload() {
+        let text = config("", &[(1, Some(5)), (2, Some(6)), (3, Some(7))]);
+        let mut bridge = started(text);
+        for number in 0..400 {
+            bridge.push(line(format!("{number} {}", "\u{e9}".repeat(1000))));
+        }
+        let wanted: Vec<_> = bridge.links.iter().map(|link| (link.id, link.outbox.lines())).collect();
+        bridge.save(CTX);
+        assert!(host(|host| host.records.len()) > 4, "it fits in fewer records than the test is for");
+        let mut next = Bridge::start(CTX);
+        next.restore(CTX);
+        assert_eq!(next.links.iter().map(|link| (link.id, link.outbox.lines())).collect::<Vec<_>>(), wanted);
+        let left = host(|host| host.records.keys().cloned().collect::<Vec<_>>());
+        assert_eq!(left, [PACE], "records stayed behind");
+        // When the next version doesn't load, this one takes its records away.
+        bridge.save(CTX);
+        bridge.on_tick(CTX);
+        assert_eq!(host(|host| host.records.len()), 1);
+    }
+
+    #[test]
+    fn a_backlog_that_cannot_be_kept_is_reported() {
+        let mut bridge = started(config("", &[(1, Some(5))]));
+        (0..400).for_each(|_| bridge.push(line("x".repeat(1900))));
+        host(|host| host.refused_record = Some("queues.1".into()));
+        bridge.save(CTX);
+        assert!(host(|host| host.log.iter().any(|line| line.contains("can't be kept over the reload: refused by the test"))));
+        assert!(!host(|host| host.records.contains_key(QUEUES)));
+        // A part that's missing is told of too.
+        host(|host| host.refused_record = None);
+        bridge.save(CTX);
+        host(|host| host.records.remove("queues.1"));
+        bridge.restore(CTX);
+        assert!(host(|host| host.log.iter().any(|line| line.contains("can't be read, so they're lost"))));
+        assert!(!host(|host| host.records.contains_key(QUEUES)));
+    }
+
+    #[test]
+    fn the_record_of_an_older_version_is_read() {
+        let mut bridge = started(config("", &[(1, Some(5))]));
+        let again = json!({"content": "first", "username": "Ann", "avatar_url": "https://x.org/a", "allowed_mentions": {"parse": []}});
+        let queues = HashMap::from([(1, (Some(again), vec![line("second".into())]))]);
+        CTX.write_record(QUEUES, &Tag::map([("lines", Tag::Bytes(serde_json::to_vec(&queues).unwrap()))])).unwrap();
+        bridge.restore(CTX);
+        assert_eq!(bridge.links[0].again.as_ref().unwrap().0["content"], "**Ann**: first");
+        assert_eq!(bridge.links[0].outbox.lines(), [line("second".into())]);
+    }
+
+    /// A bridge with a message under way through webhook 5 in channel 1.
+    fn sending() -> Bridge {
+        let mut bridge = started(config("", &[(1, Some(5))]));
+        answer(&mut bridge, "GET", "/webhooks/5/secret5", 200, json!({"channel_id": "1"}));
+        say(&mut bridge, "under way");
+        assert_eq!(messages(), message("/webhooks/5/secret5?wait=true", "under way"));
+        bridge
+    }
+
+    #[test]
+    fn a_message_under_way_is_not_sent_again_to_a_channel_that_was_removed() {
+        let mut bridge = sending();
+        set_config(config("", &[(2, Some(6))]));
+        bridge.reload(CTX).unwrap();
+        answer(&mut bridge, "POST", "/webhooks/5/secret5?wait=true", 503, json!({}));
+        for _ in 0..5 {
+            later(&mut bridge, MINUTE);
+            assert!(messages().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_message_under_way_goes_to_the_new_webhook_and_before_the_rest() {
+        for (status, body) in [(503, json!({})), (429, json!({"retry_after": 1})), (404, json!({"code": 10015}))] {
+            let mut bridge = sending();
+            set_config(config("", &[(1, Some(6))]));
+            bridge.reload(CTX).unwrap();
+            answer_new_hook(&mut bridge);
+            say(&mut bridge, "behind it");
+            assert_eq!(messages(), message("/webhooks/5/secret5?wait=true", "under way"));
+            answer(&mut bridge, "POST", "/webhooks/5/secret5?wait=true", status, body);
+            assert_eq!(messages(), message("/webhooks/6/secret6?wait=true", "under way"), "after a {status}");
+            answer(&mut bridge, "POST", "/webhooks/6/secret6?wait=true", 200, json!({}));
+            later(&mut bridge, SECOND);
+            assert_eq!(messages(), message("/webhooks/6/secret6?wait=true", "behind it"));
+        }
+    }
+
+    fn answer_new_hook(bridge: &mut Bridge) {
+        bridge.on_tick(CTX);
+        answer(bridge, "GET", "/webhooks/6/secret6", 200, json!({"channel_id": "1"}));
+    }
+
+    #[test]
+    fn the_gateway_is_looked_for_however_many_channels_there_are() {
+        let channels: Vec<_> = (1..=250).map(|id| (id, None)).collect();
+        let mut bridge = started(config("token", &channels));
+        bridge.on_tick(CTX);
+        let urls: Vec<_> = sent().into_iter().map(|sent| sent.url).collect();
+        assert_eq!(urls.iter().filter(|url| url.starts_with("https://d/channels/")).count(), 250);
+        assert!(urls.contains(&"https://d/gateway/bot".into()));
+    }
+
+    /// A bridge that writes as the bot in channel 1, which has no webhook.
+    fn as_bot() -> Bridge {
+        let mut bridge = started(config("token", &[(1, None)]));
+        bridge.app = Id::new_checked(7);
+        answer(&mut bridge, "GET", "/channels/1", 200, json!({"type": 0, "name": "chat", "guild_id": "3"}));
+        bridge.on_tick(CTX);
+        answer(&mut bridge, "GET", "/channels/1/webhooks", 403, json!({}));
+        assert_eq!(bridge.links[0].way, Way::Bot);
+        bridge
+    }
+
+    #[test]
+    fn a_message_the_bot_may_not_send_yet_is_kept() {
+        for status in [403, 404] {
+            let mut bridge = as_bot();
+            say(&mut bridge, "first");
+            say(&mut bridge, "second");
+            answer(&mut bridge, "POST", "/channels/1/messages", status, json!({"message": "Missing Permissions"}));
+            assert!(blocked(&bridge) && messages().is_empty());
+            later(&mut bridge, BLOCKED_MS);
+            answer(&mut bridge, "GET", "/channels/1", 200, json!({"type": 0, "name": "chat", "guild_id": "3"}));
+            answer(&mut bridge, "GET", "/channels/1/webhooks", 403, json!({}));
+            assert_eq!(messages(), message("/channels/1/messages", "**Ann**: first"));
+            answer(&mut bridge, "POST", "/channels/1/messages", 200, json!({}));
+            later(&mut bridge, SECOND);
+            assert_eq!(messages(), message("/channels/1/messages", "**Ann**: second"));
+        }
+    }
+
+    #[test]
+    fn a_message_that_is_tried_again_keeps_the_nonce_discord_knows_it_by() {
+        let mut bridge = as_bot();
+        say(&mut bridge, "hello");
+        let nonce = || sent().into_iter().find(|sent| sent.url.ends_with("/messages")).map(|sent| sent.body["nonce"].clone()).unwrap();
+        let first = nonce();
+        answer(&mut bridge, "POST", "/channels/1/messages", 503, json!({}));
+        later(&mut bridge, MINUTE);
+        assert_eq!(nonce(), first);
+        // A webhook has no use for it.
+        assert_eq!(suited(json!({"content": "x", "nonce": first, "enforce_nonce": true}), Form::Server, false).0, json!({"content": "x"}));
+    }
+
+    #[test]
+    fn a_player_without_a_picture_is_still_named_by_the_bot() {
+        let server = Sender { name: "Server".into(), avatar: Some("https://x.org/s".into()) };
+        let nobody = mentions(false, false, false);
+        let format = Format { server: &server, webhook: true, cards: true, mentions: &nobody };
+        let plain = |lines: usize| {
+            let mut outbox = Outbox::default();
+            (0..lines).for_each(|_| outbox.push(line("hi".into())));
+            let (body, form) = outbox.next(&format).unwrap();
+            let (body, form) = suited(body, form, true);
+            assert_eq!((form, body.get("username")), (Form::Simple, None));
+            body["content"].as_str().unwrap().to_owned()
+        };
+        assert_eq!(plain(1), "**Ann**: hi");
+        // These name their players already, whatever picture the server has.
+        assert_eq!(plain(30).lines().next(), Some("**Ann**: hi"));
+    }
+
+    #[test]
+    fn roles_that_cannot_be_read_are_not_asked_for_with_every_message() {
+        let mut bridge = as_bot();
+        let asked = || sent().iter().filter(|sent| sent.url.ends_with("/roles")).count();
+        bridge.on_tick(CTX);
+        answer(&mut bridge, "GET", "/guilds/3/roles", 403, json!({}));
+        let now = host(|host| host.now);
+        for (wait, wanted) in [(MINUTE, 0), (NO_ROLES_MS - 1, 0), (NO_ROLES_MS, 1)] {
+            bridge.learn(now + wait, 3);
+            bridge.on_tick(CTX);
+            assert_eq!(asked(), wanted, "after {wait} ms");
+        }
+    }
 
     #[test]
     fn delayed_advancement_tasks_share_one_tick_limit() {

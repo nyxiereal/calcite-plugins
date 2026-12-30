@@ -171,6 +171,7 @@ Tell your players that their chat goes to Discord.
 
 - Discord takes about 5 messages from a webhook every 2 seconds. When a player says several things quickly, they share a message. When more than 20 lines wait, all players share messages from the server, with a name before each line.
 - When Discord is down, up to 500 lines wait for each channel. After that the oldest are dropped, and Discord is told how many. Lines that wait survive `/plugin reload`, but not a restart. One that is being sent at that moment isn't sent again if it fails.
+- When a linked thread is gone, or the bot may no longer write in a channel, its lines wait. The bridge tries again every 5 minutes. It doesn't send a thread's lines to the channel the thread is in.
 - When Discord takes a message but its answer gets lost, the bridge sends the message again. A webhook's message can then appear twice.
 - As the server stops, the bridge sends the lines that still wait, as far as Discord's limit allows. The log says how many were left out. These go out at once, so the last few messages can arrive in another order.
 - The first time a message mentions a channel you didn't link, the game shows it as `#a channel`, as the bridge only then asks for its name.

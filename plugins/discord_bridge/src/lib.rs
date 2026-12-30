@@ -10,6 +10,8 @@ pub mod abi;
 pub mod bridge;
 pub mod config;
 pub mod etf;
+#[cfg(test)]
+mod fake_host;
 pub mod game;
 pub mod gateway;
 pub mod incoming;

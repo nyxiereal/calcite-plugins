@@ -40,9 +40,10 @@ macro_rules! host_functions {
                 $(pub fn $name(ctx: u64, $($arg: $ty),*) -> i32;)*
             }
         }
-        // Unit tests run outside a server, where every call says it's unsupported.
+        // Outside a server every call says it's unsupported. Unit tests have a host for some of them.
         #[cfg(not(target_arch = "wasm32"))]
-        mod raw {
+        #[cfg_attr(test, allow(dead_code))]
+        pub(crate) mod unsupported {
             $(pub unsafe fn $name(_: u64, $(_: $ty),*) -> i32 { -4 })*
         }
     };
@@ -87,6 +88,11 @@ host_functions! {
     fn async_result(op: u64, out: *mut u8, cap: usize);
     fn async_cancel(op: u64);
 }
+
+#[cfg(test)]
+use crate::fake_host as raw;
+#[cfg(all(not(target_arch = "wasm32"), not(test)))]
+use unsupported as raw;
 
 /// A failed call's status, such as -9 for something that isn't there.
 #[derive(Clone, Copy, Debug, PartialEq)]

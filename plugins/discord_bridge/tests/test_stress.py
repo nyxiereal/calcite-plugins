@@ -159,6 +159,12 @@ def thread_webhook():
             said = lab.discord.find("for the thread")
             where = {shown(m): "thread" if m["channel"] == THREAD else "parent" for m in lab.discord.messages}
             step(f"{'with' if token else 'without'} a token: {where}")
+            # What's written in a thread that's gone waits for it, and no one else sees it.
+            lab.discord.channels.pop(THREAD)
+            maple.chat("not for the channel")
+            lab.server.wait_log("messages wait|can't write in channel", 15)
+            time.sleep(3)
+            assert not [m for m in lab.discord.messages if "not for the channel" in shown(m)]
             maple.close()
         assert all(m["channel"] == THREAD for m in lab.discord.messages), "it went to the thread's channel"
 

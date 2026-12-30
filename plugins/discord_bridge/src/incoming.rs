@@ -52,7 +52,7 @@ pub struct Shown {
     pub username: String,
     pub role: String,
     pub message: Vec<Tag>,
-    /// Whether it named a role that `Guild` doesn't have.
+    /// Whether it named a role that `Guild` doesn't have, or its author has one.
     pub unknown_role: bool,
     /// The channels it named that `Guild` doesn't have.
     pub unknown_channels: Vec<u64>,
@@ -179,7 +179,9 @@ pub fn show(message: &Message, raw: &Value, guild: &Guild, limits: &Limits) -> S
     }
 
     let roles = message.member.as_ref().map(|member| &member.roles[..]).unwrap_or_default();
+    let had = roles.len();
     let mut roles: Vec<&Role> = roles.iter().filter_map(|id| guild.roles.get(&id.get())).collect();
+    let unknown_role = names.unknown_role.get() || roles.len() < had;
     roles.sort_by_key(|role| (std::cmp::Reverse(role.position), role.id));
     let color = roles.iter().map(|role| role.color).find(|&color| color != 0).filter(|_| limits.role_colors);
     let username = printable(&message.author.name);
@@ -189,7 +191,7 @@ pub fn show(message: &Message, raw: &Value, guild: &Guild, limits: &Limits) -> S
         username,
         role: roles.first().map(|role| printable(&role.name)).unwrap_or_default(),
         message: spans.iter().map(Span::component).collect(),
-        unknown_role: names.unknown_role.get(),
+        unknown_role,
         unknown_channels: names.unknown_channels.into_inner(),
     }
 }
@@ -272,6 +274,14 @@ mod tests {
         assert_eq!((text(&found), found.unknown_role, &found.unknown_channels[..]), ("@Bobby @Mods #general".into(), false, &[][..]));
         assert_eq!(shown(json!({"content": "<#31>"})).unknown_channels, [31]);
         assert!(shown(json!({"content": "<@&31>"})).unknown_role);
+    }
+
+    #[test]
+    fn a_role_of_the_author_that_is_not_known_is_noticed() {
+        let member = |roles: Value| json!({"member": {"roles": roles, "nick": null, "joined_at": null, "deaf": false, "mute": false, "flags": 0}});
+        assert!(!shown(member(json!([]))).unknown_role && !shown(member(json!(["20"]))).unknown_role);
+        let found = shown(member(json!(["20", "22"])));
+        assert_eq!((found.unknown_role, found.role.as_str()), (true, "Mods"));
     }
 
     #[test]

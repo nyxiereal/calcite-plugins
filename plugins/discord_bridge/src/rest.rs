@@ -5,7 +5,7 @@ use std::collections::{HashMap, VecDeque};
 
 use calcite_nbt::Tag;
 
-/// The most requests that wait besides chat, which waits in its channel's own queue.
+/// The most answers to people on Discord that wait. Anyone can ask for them, any number of times.
 const MAX_WAITING: usize = 200;
 const MAX_BACKOFF_MS: i64 = 60_000;
 const MAX_ROUTES: usize = 64;
@@ -120,13 +120,27 @@ impl<K> Default for Rest<K> {
 }
 
 impl<K> Rest<K> {
-    /// Queues a request, and says whether there was room.
-    pub fn push(&mut self, request: Request<K>) -> bool {
-        let room = self.waiting.len() < MAX_WAITING;
-        if room {
+    /// Queues a request. Past `MAX_WAITING`, one that expires is dropped. The others are chat and what
+    /// the bridge can't work without, and it limits those itself.
+    pub fn push(&mut self, request: Request<K>) {
+        let expires = |request: &Request<K>| request.expires != i64::MAX;
+        if !expires(&request) || self.waiting.iter().filter(|request| expires(request)).count() < MAX_WAITING {
             self.waiting.push_back(request);
         }
-        room
+    }
+
+    /// Queues a request in place of one for the same thing that still waits.
+    pub fn renew(&mut self, request: Request<K>)
+    where
+        K: PartialEq,
+    {
+        self.waiting.retain(|waiting| waiting.kind != request.kind);
+        self.waiting.push_back(request);
+    }
+
+    /// Whether a request of a kind that `wanted` picks is under way or waiting.
+    pub fn any(&self, wanted: impl Fn(&K) -> bool) -> bool {
+        self.waiting.iter().chain(self.sent.values()).any(|request| wanted(&request.kind))
     }
 
     pub fn len(&self) -> usize {
@@ -325,7 +339,7 @@ mod tests {
     fn a_route_sends_one_at_a_time_in_order() {
         let mut rest = Rest::default();
         for (kind, route) in [(1, "a"), (2, "a"), (3, "b")] {
-            assert!(rest.push(request(kind, route)));
+            rest.push(request(kind, route));
         }
         assert_eq!(kinds(&mut rest, 0), [1, 3]);
         assert!(!rest.idle("a"));
@@ -448,11 +462,31 @@ mod tests {
     }
 
     #[test]
-    fn old_requests_and_too_many_are_dropped() {
+    fn old_answers_and_too_many_are_dropped_but_nothing_else() {
         let mut rest = Rest::default();
         rest.push(Request { expires: 3000, ..request(1, "a") });
         assert!(kinds(&mut rest, 3000).is_empty());
-        assert_eq!((0..300).filter(|&kind| rest.push(request(kind, "a"))).count(), 200);
+        for kind in 0..300 {
+            rest.push(Request { expires: 3000, ..request(kind, "a") });
+            rest.push(request(1000 + kind, "b"));
+        }
+        assert_eq!(rest.take(|&kind| kind < 1000).len(), 200);
+        assert_eq!(rest.len(), 300);
+    }
+
+    #[test]
+    fn a_renewed_request_takes_the_place_of_the_one_that_waits() {
+        let mut rest = Rest::default();
+        rest.push(request(1, "a"));
+        assert_eq!(kinds(&mut rest, 0), [1]);
+        for body in ["old", "new"] {
+            rest.renew(Request { body: Some(body.into()), ..request(1, "a") });
+        }
+        // One that's under way stays.
+        assert_eq!(rest.len(), 2);
+        rest.answered(1, 0, answer(200, &[]));
+        assert_eq!(rest.next(0).and_then(|request| request.body).as_deref(), Some("new"));
+        assert!(rest.is_empty());
     }
 
     #[test]
