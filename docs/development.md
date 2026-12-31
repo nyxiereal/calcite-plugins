@@ -22,10 +22,13 @@ Install Git, curl, Make and Python 3.11 or newer. For Rust plugins, install [rus
 | [Doublespar](../plugins/vivecraft/README.md#build-and-test) | Native Calx | A server with a VR player, a desktop Vivecraft player and a vanilla player |
 | [Causeway](../plugins/discord_bridge/README.md#build-and-test) | Rust to WebAssembly, with Clang for one assembly file | Calcite and a local Discord stand-in. Install Python's `websockets` package |
 | [Phonolite](../plugins/voicechat/README.md#build-and-test) | Native Rust | Calcite with simulated voice clients. Install OpenSSL |
+| [Isthmus](../plugins/isthmus/README.md#build-and-test) | Native Rust with an embedded Go 1.27 bridge, Linux x64 only | Local Calcite servers and NetherNet clients. Install a C compiler for the Go race detector and `flock` for packaging |
 | [Ridgeline](../plugins/ridgeline/README.md#verify) | C with Clang and wasm-ld | Node.js simulates the host. The terrain baker also needs zlib, libzstd and Node.js with Zstandard support |
 | [Aragonite](../plugins/aragonite/README.md#build) | Native C with Clang | Storage and codec tests with simulated disk failures. Install zstd |
 
-Hitch and the Rust plugins run their server tests through [testing/mc.py](../testing/mc.py). The Rust plugins use [rust-toolchain.toml](../rust-toolchain.toml) and share [NBT code](../crates/nbt). Keep their host bindings separate. Phonolite calls a native function table. Causeway imports WebAssembly functions.
+Hitch, Phonolite and Causeway run their server tests through [testing/mc.py](../testing/mc.py). All Rust plugins use [rust-toolchain.toml](../rust-toolchain.toml). Phonolite and Causeway share [NBT code](../crates/nbt). Phonolite and Isthmus call native function tables. Causeway imports WebAssembly functions.
+
+Isthmus uses its own clients. Run `make isthmus` to build the installable bundle and `make test-isthmus JOBS=2` to run the suites on separate loopback ports. Test bundles under `plugins/isthmus/build/tests/` are for local tests only. After changing Rust or Go dependencies, run `python3 tools/third_party.py isthmus` to update the notices.
 
 ## Run a focused check
 
@@ -35,6 +38,8 @@ make -C plugins/discord_bridge reload.stop
 make -C plugins/discord_bridge stress.many_players
 make -C plugins/voicechat pack
 make -C plugins/voicechat late_channels
+make -C plugins/isthmus restart
+make -C plugins/isthmus e2e
 make -C plugins/ridgeline test-bake
 ```
 

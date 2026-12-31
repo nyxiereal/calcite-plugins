@@ -1,0 +1,348 @@
+// Package session translates one pair of Java and Bedrock connections.
+package session
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"time"
+
+	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/bedrock"
+	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/control"
+	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/java"
+	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/skin"
+	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/text"
+	"github.com/sandertv/gophertunnel/minecraft/protocol/packet"
+	"golang.org/x/time/rate"
+)
+
+const self = 1
+
+// One movement per client tick, with up to 200 ms of credit for delayed packets.
+// The existing 16-packet input queue preserves order with inventory and block actions.
+const movesPerSecond = 20
+const moveBurst = 4
+
+type tick struct{}
+type rawInput struct{ packet *packet.PlayerAuthInput }
+type worldReset struct{ KeepTerrain bool }
+type spawned struct{}
+type worldStarted struct{}
+
+type session struct {
+	local                                     *actor
+	clientTick                                uint64
+	rockets                                   int
+	language                                  text.Language
+	grounded                                  bool
+	backend                                   backend
+	skins                                     *skin.Cache
+	riding                                    bool
+	results                                   chan any
+	ctx                                       context.Context
+	bed                                       *bedrock.Player
+	writePacket                               func(packet.Packet) error
+	java                                      *java.Client
+	config                                    control.Settings
+	locale                                    string
+	terrain                                   terrain
+	inventory                                 *inventory
+	handlers                                  map[reflect.Type][]func(any)
+	input                                     chan packet.Packet
+	joined                                    java.Joined
+	pos                                       java.Position
+	started, positioned, ready, spawned, dead bool
+	waiting                                   []java.Event
+	waitingBytes                              int
+	deadline                                  time.Time
+	err                                       error
+	reason                                    string
+}
+
+var features []func(*session)
+
+func register(install func(*session)) { features = append(features, install) }
+
+func on[T any](s *session, fn func(T)) {
+	key := reflect.TypeFor[T]()
+	s.handlers[key] = append(s.handlers[key], func(v any) { fn(v.(T)) })
+}
+
+// post is for optional, immutable worker results only. Drop on overload.
+func (s *session) post(result any) bool {
+	select {
+	case s.results <- result:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *session) runtimeID(id int32) uint64 {
+	if id == s.joined.EntityID {
+		return self
+	}
+	return uint64(uint32(id)) + 2
+}
+
+func (s *session) dispatch(v any) {
+	for _, f := range s.handlers[reflect.TypeOf(v)] {
+		if s.err != nil {
+			return
+		}
+		f(v)
+	}
+}
+
+func (s *session) send(packets ...packet.Packet) {
+	for _, pk := range packets {
+		if s.err != nil {
+			return
+		}
+		s.err = s.writePacket(pk)
+	}
+}
+
+func (s *session) forward(err error) {
+	if s.err == nil && !errors.Is(err, java.ErrNotPlaying) {
+		s.err = err
+	}
+}
+
+// Run owns all feature state. Only the transport readers run concurrently.
+func Run(parent context.Context, p *bedrock.Player, c control.Settings, skins *skin.Cache, log func(string)) {
+	if !p.Identity.Verified && !c.Unverified {
+		_ = p.Disconnect("Xbox verification is required")
+		return
+	}
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	defer p.Close()
+	locale := p.ClientData.LanguageCode
+	if locale == "" || len(locale) > 16 {
+		locale = "en_us"
+	}
+	s := &session{
+		ctx: ctx, bed: p, writePacket: p.WritePacket, config: c, skins: skins,
+		locale: locale, language: text.For(ctx, locale),
+		results: make(chan any, 16), handlers: make(map[reflect.Type][]func(any)),
+		deadline: time.Now().Add(45 * time.Second),
+	}
+	if err := s.dial(); err != nil {
+		s.retry("Cannot connect to Calcite")
+	}
+	defer func() {
+		if s.java != nil {
+			_ = s.java.Close()
+		}
+	}()
+	leave := s.joinSkins()
+	defer leave()
+	for _, install := range features {
+		install(s)
+	}
+	s.loop()
+	if p.Context().Err() != nil {
+		return
+	}
+	if s.err != nil {
+		log("Session ended: " + s.err.Error())
+	}
+	if s.reason == "" {
+		s.reason = "Connection to Calcite closed"
+	}
+	_ = p.Disconnect(s.reason)
+}
+
+func (s *session) loop() {
+	moves := rate.NewLimiter(movesPerSecond, moveBurst)
+	clock := time.NewTicker(time.Second / movesPerSecond)
+	defer clock.Stop()
+	for s.err == nil {
+		input := s.input
+		if s.ready && moves.Tokens() < 1 {
+			// Backpressure only the Bedrock reader. Java corrections and ticks must still run.
+			input = nil
+		}
+		select {
+		case <-s.ctx.Done():
+			s.reason = "Server closed"
+			if cause := context.Cause(s.ctx); cause != nil && !errors.Is(cause, context.Canceled) {
+				s.reason = cause.Error()
+			}
+			return
+		case <-s.bed.Context().Done():
+			return
+		case e, ok := <-s.backend.events:
+			if !ok {
+				if !s.backend.playing {
+					s.retry("")
+					continue
+				}
+				s.err = s.java.Err()
+				return
+			}
+			s.handle(e)
+		case result := <-s.results:
+			s.dispatch(result)
+		case pk := <-input:
+			s.receive(pk, moves)
+		case now := <-clock.C:
+			if !s.connectTick(now) {
+				return
+			}
+			if !s.ready && s.backend.until.IsZero() && now.After(s.deadline) {
+				s.reason = "Timed out waiting for terrain"
+				return
+			}
+			if s.ready {
+				s.dispatch(tick{})
+			}
+		}
+	}
+}
+
+func (s *session) receive(pk packet.Packet, moves *rate.Limiter) {
+	switch pk := pk.(type) {
+	case *packet.PlayerAuthInput:
+		if s.ready && moves.Allow() {
+			s.clientTick = pk.Tick
+			s.dispatch(rawInput{pk})
+		}
+	case *packet.ModalFormResponse, *packet.SetLocalPlayerAsInitialised:
+		s.dispatch(pk)
+	default:
+		if s.ready {
+			s.dispatch(pk)
+		}
+	}
+}
+
+func (s *session) readBedrock() {
+	for {
+		pk, err := s.bed.ReadPacket()
+		if err != nil {
+			return
+		}
+		select {
+		case s.input <- pk:
+		case <-s.ctx.Done():
+			return
+		case <-s.bed.Context().Done():
+			return
+		}
+	}
+}
+
+func (s *session) reset(keep bool) {
+	s.ready, s.positioned, s.grounded = false, false, false
+	s.waiting = nil
+	s.waitingBytes = 0
+	s.deadline = time.Now().Add(90 * time.Second)
+	s.dispatch(worldReset{KeepTerrain: keep})
+}
+
+func (s *session) handle(e java.Event) {
+	switch v := e.(type) {
+	case java.Dialog, java.CodeOfConduct:
+		s.dispatch(v)
+		return
+	case java.Disconnect:
+		if v.Phase == "login" || v.Phase == "configuration" {
+			s.retry(v.Reason)
+			return
+		}
+		s.reason = v.Reason
+		s.err = errors.New("Java disconnect")
+		return
+	case java.Transfer:
+		if sameServer(s.config.JavaAddress, v) {
+			s.backend.cookies = v.Cookies
+			if s.backend.cookies == nil {
+				s.backend.cookies = make(map[string][]byte)
+			}
+			s.retry("")
+			return
+		}
+		s.reason = "This Bedrock bridge cannot transfer you to a different server"
+		s.err = errors.New("unsupported Java login requirement")
+		return
+	case java.Reconfiguring:
+		s.backend.playing = false
+		s.reset(false)
+	case java.Joined:
+		s.backend = backend{events: s.backend.events, playing: true}
+		s.reason = ""
+		s.deadline = time.Now().Add(90 * time.Second)
+		s.joined = v
+	case java.Respawn:
+		s.reset(v.Dimension == s.joined.Dimension)
+		s.joined.Dimension = v.Dimension
+		s.joined.GameMode = v.GameMode
+	case java.Position:
+		s.pos = v
+		if !s.positioned {
+			s.positioned = true
+			s.enterWorld()
+			if s.err != nil {
+				return
+			}
+			for _, event := range s.waiting {
+				s.dispatch(event)
+			}
+			s.waiting = nil
+			s.waitingBytes = 0
+		}
+	default:
+		if !s.positioned {
+			if len(s.handlers[reflect.TypeOf(e)]) == 0 {
+				return
+			}
+			s.waitingBytes += eventBytes(reflect.ValueOf(e))
+			if len(s.waiting) >= 4096 || s.waitingBytes > 16<<20 {
+				s.err = errors.New("too many events before position")
+				return
+			}
+			s.waiting = append(s.waiting, e)
+			return
+		}
+	}
+	s.dispatch(e)
+}
+
+// Only early, decoded Java events need an allocation budget. They contain
+// plain, acyclic data. Count backing arrays too, without serialising chunks.
+func eventBytes(v reflect.Value) int {
+	if !v.IsValid() {
+		return 0
+	}
+	size := int(v.Type().Size())
+	switch v.Kind() {
+	case reflect.Pointer, reflect.Interface:
+		size += eventBytes(v.Elem())
+	case reflect.String:
+		size += v.Len()
+	case reflect.Slice, reflect.Array:
+		n := v.Len()
+		if v.Kind() == reflect.Slice {
+			n = v.Cap()
+		}
+		size += n * int(v.Type().Elem().Size())
+		switch v.Type().Elem().Kind() {
+		case reflect.Pointer, reflect.Struct, reflect.Interface, reflect.String, reflect.Slice, reflect.Map:
+			for i := 0; i < v.Len(); i++ {
+				size += eventBytes(v.Index(i))
+			}
+		}
+	case reflect.Struct:
+		for i := 0; i < v.NumField(); i++ {
+			size += eventBytes(v.Field(i))
+		}
+	case reflect.Map:
+		it := v.MapRange()
+		for it.Next() {
+			size += eventBytes(it.Key()) + eventBytes(it.Value())
+		}
+	}
+	return size
+}

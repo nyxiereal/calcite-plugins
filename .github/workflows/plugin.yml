@@ -73,8 +73,27 @@ jobs:
         if: inputs.plugin == 'ridgeline'
         with:
           node-version: 24
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: inputs.plugin == 'isthmus'
+        with:
+          go-version-file: plugins/isthmus/go.mod
+          cache: true
+          cache-dependency-path: plugins/isthmus/go.sum
+      # Each test creates a fresh world. Give them one copy of Calcite's pinned vanilla data.
+      - name: Fetch the game data for Isthmus tests
+        if: inputs.plugin == 'isthmus'
+        run: |
+          source versions.env
+          pin=.toolchain/calcite/oracle/versions.json
+          jar="$RUNNER_TEMP/.minecraft/versions/$MINECRAFT_VERSION/$MINECRAFT_VERSION.jar"
+          mkdir -p "$(dirname "$jar")"
+          url=$(jq -er --arg v "$MINECRAFT_VERSION" '.[$v].client.url' "$pin")
+          sha=$(jq -er --arg v "$MINECRAFT_VERSION" '.[$v].client.sha1' "$pin")
+          curl -fsSL --retry 3 "$url" -o "$jar"
+          echo "$sha  $jar" | sha1sum -c -
+          echo "APPDATA=$RUNNER_TEMP" >> "$GITHUB_ENV"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: contains(fromJSON('["discord_bridge", "voicechat"]'), inputs.plugin)
+        if: contains(fromJSON('["discord_bridge", "isthmus", "voicechat"]'), inputs.plugin)
         with:
           path: |
             ~/.cargo/registry

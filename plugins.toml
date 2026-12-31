@@ -16,6 +16,11 @@ banner = "Causeway: a causeway of basalt columns between two shores, with a spee
 [hitch]
 banner = "Hitch: two hikers hold opposite ends of a lead across a mountain ravine"
 
+[isthmus]
+release = false
+why = "Isthmus is a prototype. It needs more testing with Bedrock clients before release."
+banner = "Isthmus: a winding strip of land between two bays connects two wooded shores"
+
 [ridgeline]
 banner = "Ridgeline: five mountain ranges behind each other, each one fainter"
 
