@@ -29,6 +29,7 @@ test: pack build/integration
 	run() { echo "timber: $$1 $$2"; if [ -n "$$2" ]; then echo "$$2" > "$$tmp/plugins/timber/config.toml"; fi; \
 	  env $$1 TIMBER_TEST_DIR="$$tmp" "$(CURDIR)/build/integration"; }; \
 	run DEFAULTS=1 ''; \
+	run OVERRUN=1 ''; \
 	run INTERRUPT=1 ''; \
 	run TOOLS=1 'require_axe = false'; \
 	run MAXIMUM=1 'max_logs = 1024'; \

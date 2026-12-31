@@ -1,5 +1,6 @@
 module test.timber_local
 
+import plugin.isolation.{CLOCK_OVER, Clocked}
 import plugin.loader.{Notice, PluginHost, Settings}
 import plugin.wasm.{WasmConfig}
 import protocol.play.{PERFORM_RESPAWN, ServerboundClientCommand, ServerboundSetCarriedItem, ServerboundUseItem, ServerboundMovePlayerRot, ServerboundPlayerAction, ServerboundPlayerInput}
@@ -74,6 +75,8 @@ fn cases() -> List<Case> {
         // More logs than 64, farther up than 16 blocks, and more logs than a full food bar pays for.
         Case { name: "giant spruce", build: ["fill 0 -60 2 1 -31 3 spruce_log", "fill -1 -30 1 2 -30 4 spruce_leaves[distance=1,persistent=false]"], outlined: 120,
             after: ["block 1 -31 3 air", "block 0 -45 2 air", "block 2 -30 4 air", #"data entity Steve {foodLevel:18}"#] },
+        Case { name: "dense spruce", build: ["fill -3 -37 1 4 -30 6 spruce_leaves[distance=7,persistent=false]", "fill 0 -60 2 1 -31 3 spruce_log"], outlined: 120,
+            after: ["block 1 -31 3 air", "block 0 -30 2 air", "block 4 -30 6 air", "block -3 -37 1 air"] },
         Case { name: "branched giant", build: ["fill 0 -60 2 1 -19 3 acacia_log", "setblock 0 -18 2 acacia_log",
             "fill 2 -23 2 3 -23 2 acacia_log[axis=x]", "fill 4 -22 2 5 -22 2 acacia_log[axis=x]",
             "fill -1 -17 1 2 -17 4 acacia_leaves[distance=1,persistent=false]"], outlined: 173,
@@ -97,7 +100,7 @@ fn cases() -> List<Case> {
 
 fn chop(rig: mut Rig, p: usize, peer: usize, c: Case, sequence: i32) {
     rig.console("fill -5 -60 1 5 -45 5 air")
-    rig.console("fill -5 -44 1 5 -29 5 air")
+    rig.console("fill -5 -44 1 5 -29 6 air")
     rig.console("kill @e[type=item]")
     rig.console("item replace entity Steve weapon.mainhand with diamond_axe")
     for line in c.build { rig.console(line) }
@@ -105,7 +108,7 @@ fn chop(rig: mut Rig, p: usize, peer: usize, c: Case, sequence: i32) {
     rig.clients[p].play_bytes = some([])
     rig.clients[peer].play_bytes = some([])
     rig.send(p, packet(ServerboundPlayerInput { flags: 32u8 }, State.Play))
-    rig.tick_n(if c.outlined > 256 { 40 } else { 9 })
+    rig.tick_n(if c.outlined > 256 { 100 } else if c.outlined > 64 { 22 } else { 9 })
     unfaulted(mut rig, c.name)
     print("{c.name}\n")
     displays(mut rig, p, c.outlined, 0)
@@ -145,7 +148,7 @@ fn start_giant(rig: mut Rig, p: usize, seq: i32) {
     rig.console("item replace entity Steve weapon.mainhand with diamond_axe")
     rig.tick_n(8)
     rig.send(p, packet(ServerboundPlayerInput { flags: 32u8 }, State.Play))
-    rig.tick_n(12)
+    rig.tick_n(20)
     dig(mut rig, p, START_DESTROY_BLOCK, -60, seq)
 }
 
@@ -155,13 +158,62 @@ fn cutting(rig: mut Rig) {
     check(mut rig, "block 0 -10 2 spruce_log")
 }
 
+fn fault_task(rig: mut Rig) {
+    unfaulted(mut rig, "before overrun")
+    if let d = mut rig.server.driver.value {
+        let timber = d.host.find("timber")!
+        d.host.force_clock(timber, some(Clocked { ms: 11, fault: CLOCK_OVER }))
+    }
+    rig.tick_n(1)
+    var faults = 0
+    if let d = mut rig.server.driver.value {
+        for n in d.host.take_notices() {
+            if let Notice.Faulted(f) = n {
+                assert(f.handler == "task", "{f.handler}: {f.message}")
+                faults += 1
+            }
+        }
+    }
+    assert(faults == 1, "expected a single task overrun, got {faults}")
+}
+
+// A task that starts and overruns loses its writes and any follow-up it scheduled.
+fn overrun(rig: mut Rig, p: usize) {
+    rig.console("item replace entity Steve weapon.offhand with shield")
+    start_giant(mut rig, p, 30)
+    rig.tick_n(3)
+    rig.send(p, packet(ServerboundPlayerInput { flags: 0u8 }, State.Play))
+    rig.tick_n(16)
+    check(mut rig, "block 0 -35 2 air")
+    check(mut rig, "block 0 -10 2 spruce_log")
+    rig.send(p, packet(ServerboundUseItem { hand: 1, sequence: 31, y_rot: 0.0f32, x_rot: 23.0f32 }, State.Play))
+    fault_task(mut rig)
+    dig(mut rig, p, RELEASE_USE_ITEM, 0, 32)
+    for _ in 0..30 {
+        rig.tick_n(1)
+        if answer(mut rig, "execute if block 0 -10 2 air").contains("Test passed") { break }
+    }
+    check(mut rig, "block 0 -10 2 air")
+    // Ten ticks to start decay and two passes to reach the tip.
+    rig.tick_n(11)
+    check(mut rig, "block 0 -9 2 spruce_leaves")
+    fault_task(mut rig)
+    check(mut rig, "block 0 -9 2 spruce_leaves")
+    rig.tick_n(3)
+    unfaulted(mut rig, "after overrun")
+    check(mut rig, #"data entity Steve {foodLevel:18}"#)
+    check(mut rig, "block 0 -9 2 air")
+    check(mut rig, "items entity Steve weapon.mainhand diamond_axe[minecraft:damage=201]")
+}
+
 fn interrupted(rig: mut Rig, p: usize, mode: String, seq: i32) {
-    let shield = mode == "shield" or mode == "changed"
+    let shield = mode == "shield" or mode == "changed" or mode == "corner"
     if shield { rig.console("item replace entity Steve weapon.offhand with shield") }
     start_giant(mut rig, p, seq)
     if mode == "log" { dig(mut rig, p, START_DESTROY_BLOCK, -59, seq + 1) }
     cutting(mut rig)
     if shield {
+        if mode == "corner" { rig.console("setblock 0 -45 2 birch_log") }
         if mode == "changed" { rig.console("fill 0 -45 2 1 -45 3 birch_log") }
         block_with_shield(mut rig, p, seq + 1)
         check(mut rig, "block 0 -10 2 spruce_log")
@@ -185,7 +237,8 @@ fn interrupted(rig: mut Rig, p: usize, mode: String, seq: i32) {
     } else {
         let dirt = not shield and mode != "log"
         if dirt { check(mut rig, "block 0 -61 2 air") }
-        let wear = if dirt { 202 } else { 201 }
+        if mode == "corner" { check(mut rig, "block 0 -45 2 birch_log") }
+        let wear = if dirt { 202 } else if mode == "corner" { 200 } else { 201 }
         check(mut rig, "items entity Steve weapon.mainhand diamond_axe[minecraft:damage={wear}]")
         check(mut rig, "block 0 -10 2 air")
         check(mut rig, "block 0 -9 2 air")
@@ -201,10 +254,21 @@ fn switched(rig: mut Rig, p: usize, mode: String, seq: i32) {
     rig.console("item replace entity Steve hotbar.1 with diamond_axe")
     start_giant(mut rig, p, seq)
     cutting(mut rig)
-    if mode == "other slot" { rig.send(p, packet(ServerboundSetCarriedItem { slot: 1i16 }, State.Play)) }
+    if mode == "paused" {
+        rig.tick_n(10)
+        rig.console("item replace entity Steve weapon.offhand with shield")
+        rig.send(p, packet(ServerboundUseItem { hand: 1, sequence: seq + 1, y_rot: 0.0f32, x_rot: 23.0f32 }, State.Play))
+        rig.tick_n(1)
+        dig(mut rig, p, RELEASE_USE_ITEM, 0, seq + 2)
+    }
+    if mode == "other slot" or mode == "paused" { rig.send(p, packet(ServerboundSetCarriedItem { slot: 1i16 }, State.Play)) }
     else { rig.console(#"item replace entity Steve weapon.mainhand with diamond_axe[custom_name="Spare"]"#) }
-    dig(mut rig, p, START_DESTROY_BLOCK, -61, seq + 1)
+    dig(mut rig, p, START_DESTROY_BLOCK, -61, seq + 3)
     rig.tick_n(45)
+    if mode == "paused" {
+        check(mut rig, #"data entity Steve {foodLevel:18}"#)
+        rig.console("item replace entity Steve weapon.offhand with air")
+    }
     rig.accept_pending(p)
     unfaulted(mut rig, mode)
     check(mut rig, "block 0 -61 2 air")
@@ -369,12 +433,15 @@ pub fn main() {
             outlined: 24, after: ["block 0 -42 2 air", "block 0 -41 2 oak_log", "block 0 -37 2 oak_log",
                 "items entity Steve weapon.mainhand diamond_axe[minecraft:damage=19]"] }, 6)
     }
+    if variable("OVERRUN") != none { overrun(mut rig, p) }
     if variable("INTERRUPT") != none {
+        switched(mut rig, p, "paused", 35)
         interrupted(mut rig, p, "immediate", 40)
         interrupted(mut rig, p, "slow", 43)
         interrupted(mut rig, p, "log", 46)
         interrupted(mut rig, p, "changed", 49)
         interrupted(mut rig, p, "shield", 52)
+        interrupted(mut rig, p, "corner", 54)
         switched(mut rig, p, "other slot", 55)
         switched(mut rig, p, "same slot", 57)
         killed(mut rig, p, 1, 59)

@@ -15,6 +15,7 @@ pub struct Timber {
     aim: Aim
     mined: Mined
     died: Died
+    follow: Follow
     settle: Settle
     decay: Decay
     reward: Reward
@@ -41,10 +42,7 @@ pub struct Job {
     pub world: i64
     pub ticket: i64
     pub player: Uuid
-    pub started: i64 = 0
-    pub results: List<String> = []
-    pub waiting: i64 = 0
-    pub backoff: bool = false
+    pub offset: i32 = 0
     pub cut: List<BlockPos>
 }
 
@@ -124,6 +122,7 @@ const PER_TICK: i32 = 8
 
 @nbt
 pub struct Batch {
+    pub world: i64
     pub ticket: i64
     pub until: i64
     pub logs: List<BlockPos> = []
@@ -133,7 +132,10 @@ pub struct Batch {
     pub limit: i32 = PER_TICK
     pub first: i32 = 0
     pub sent: List<i32> = []
-    pub manual: List<BlockPos> = []
+    pub root: BlockPos
+    pub due: i64 = 0
+    pub waiting: i64 = 0
+    pub backoff: bool = false
 }
 
 // A second direct break replaces Calcite's mining origin, even during a paused batch.
@@ -142,22 +144,58 @@ pub struct Standing {
     pub world: i64 = 0
     pub origin: i64 = 0
     pub tool: Tool = Tool {}
-    // The tick of the last death. Chops from before it are over.
-    pub died: i64 = -1
+    pub timer: i64 = 0
     pub batches: List<Batch> = []
+    pub canopies: List<Canopy> = []
 }
 
-// Calcite drops the mining origin on death, so nothing queued before it can finish.
+fn save(ctx: RegionCtx, p: Player, active: mut Standing) ! AbiError {
+    if active.batches.is_empty() and active.canopies.is_empty() and active.timer != 0 {
+        if let err(_) = ctx.task_cancel(Task { raw: u64.wrap(active.timer) }) {}
+        active.timer = 0
+    }
+    try active.put(ctx, p)
+}
+
 @on("player_death")
 pub fn died(ctx: RegionCtx, e: Event) ! AbiError {
     let p = e.player("player") else return
     if not (try ctx.has_capability(CAP_PERSISTENCE)) { return }
-    try (Standing { died: try ctx.server_tick() }).put(ctx, p)
+    var active = try Standing.of(ctx, p)
+    active.batches.clear()
+    active.canopies.clear()
+    try save(ctx, p, mut active)
+}
+
+// A missing corner in a wide trunk need not sever all four columns above it.
+fn alternate(tree: Batch, pos: BlockPos, harvested: mut Set<i64>) -> u32? {
+    for j in 0..tree.sent.len() {
+        let b = tree.logs[usize.wrap(tree.sent[j])]
+        if (b.x - pos.x).abs() <= 1 and (b.y - pos.y).abs() <= 1 and (b.z - pos.z).abs() <= 1 {
+            return some(u32.wrap(j + 1))
+        }
+    }
+    if harvested.is_empty() {
+        harvested.insert(key(tree.root))
+        for i in 0..tree.logs.len() {
+            if tree.states[i] == 0 { harvested.insert(key(tree.logs[i])) }
+        }
+    }
+    for y in (-1)..2 {
+        for x in (-1)..2 {
+            for z in (-1)..2 {
+                if harvested.contains(key(shift(pos, x, y, z))) { return some(0u32) }
+            }
+        }
+    }
+    return none
 }
 
 // A zero state means harvested. A negative state stops the branch, including across batches.
 fn next_logs(ctx: RegionCtx, world: World, tree: mut Batch) -> List<BreakTarget> {
     tree.sent.clear()
+    var harvested = Set<i64>()
+    var deferred = false
     var targets = List<BreakTarget>()
     for i in usize.wrap(tree.first)..tree.logs.len() {
         if tree.states[i] <= 0 { continue }
@@ -168,8 +206,13 @@ fn next_logs(ctx: RegionCtx, world: World, tree: mut Batch) -> List<BreakTarget>
                 if tree.sent[j] == parent { link = u32.wrap(j + 1) }
             }
             if link == 0 {
-                tree.states[i] = -1
-                continue
+                let other = alternate(tree, tree.logs[i], mut harvested) else {
+                    // A later log in this scan can open another route on the next pass.
+                    if not deferred and targets.is_empty() { tree.first = i32.wrap(i) }
+                    deferred = true
+                    continue
+                }
+                link = other
             }
         }
         let pos = tree.logs[i]
@@ -178,7 +221,7 @@ fn next_logs(ctx: RegionCtx, world: World, tree: mut Batch) -> List<BreakTarget>
             tree.states[i] = -1
             continue
         }
-        if targets.is_empty() { tree.first = i32.wrap(i) }
+        if not deferred and targets.is_empty() { tree.first = i32.wrap(i) }
         tree.sent.push(i32.wrap(i))
         targets.push(BreakTarget { pos: pos, expected: expected, parent: link })
         if targets.len() == usize.wrap(tree.limit) { break }
@@ -196,17 +239,13 @@ pub fn mined(ctx: RegionCtx, e: Event) ! AbiError {
     let now = try ctx.server_tick()
     let remembers = try ctx.has_capability(CAP_PERSISTENCE)
     var old = if remembers { try Standing.of(ctx, p) } else { Standing {} }
-    if old.batches.any(|b| b.until <= now) {
-        old.batches = old.batches.filter(|b| b.until > now)
-        try old.put(ctx, p)
-    }
-    var unfinished = old.world == raw and not old.batches.is_empty()
+    var unfinished = old.batches.any(|b| b.until > now)
     if flags & 32 == 0 and not unfinished { return }
     let cfg = try Config.get(ctx)
     let held = if cfg.enabled { try held_tool(ctx, p, cfg) } else { none }
     // This cut moved Calcite's origin to the tool in hand. A chop started with another one ends here.
-    if unfinished and (held == none or not (try same_tool(held!, old.tool))) {
-        old.batches.clear()
+    if unfinished and (old.world != raw or held == none or not (try same_tool(held!, old.tool))) {
+        stop_chops(mut old)
         try old.put(ctx, p)
         unfinished = false
     }
@@ -217,14 +256,14 @@ pub fn mined(ctx: RegionCtx, e: Event) ! AbiError {
     let Tag.IntArray(pos) = e.fields["pos"] else return
     let world = World { raw: u64.wrap(raw) }
     let root = BlockPos { x: pos[0], y: pos[1], z: pos[2] }
+    old.origin = origin
     if unfinished {
-        old.origin = origin
         // The player can cut a queued log themselves before Calcite reaches it.
         for b in 0..old.batches.len() {
+            if old.batches[b].until <= now { continue }
             for i in 0..old.batches[b].logs.len() {
                 if old.batches[b].logs[i] == root and old.batches[b].states[i] == state {
                     old.batches[b].states[i] = 0
-                    old.batches[b].manual.push(root)
                     try old.put(ctx, p)
                     return
                 }
@@ -232,7 +271,8 @@ pub fn mined(ctx: RegionCtx, e: Event) ! AbiError {
         }
         try old.put(ctx, p)
     } else {
-        old = Standing { world: raw, origin: origin, tool: tool, died: old.died }
+        old.world = raw
+        old.tool = tool
     }
     var targets = List<BreakTarget>()
     if flags & 32 != 0 {
@@ -246,7 +286,7 @@ pub fn mined(ctx: RegionCtx, e: Event) ! AbiError {
         }
     }
     if targets.is_empty() { return }
-    var pending = Batch { ticket: 0, until: now + 200 }
+    var pending = Batch { world: raw, ticket: 0, until: now + 200, root: root }
     if remembers {
         for target in targets {
             pending.logs.push(target.pos)
@@ -257,147 +297,190 @@ pub fn mined(ctx: RegionCtx, e: Event) ! AbiError {
         targets = next_logs(ctx, world, mut pending)
     }
     let ok(ticket) = queue_breaks(ctx, p, world, origin, targets, cfg.reserve_durability.max(0)) else return
-    let job = Job { player: try ctx.player_uuid(p), world: raw, ticket: ticket, started: now, cut: [root] }
-    if remembers {
-        pending.ticket = ticket
-        let ticks = i64.wrap(pending.logs.len() / usize.wrap(PER_TICK))
-        old.batches.push(pending)
-        try old.put(ctx, p)
-        var view = try Preview.of(ctx, p)
-        view.quiet = now + ticks + 4
-        try view.put(ctx, p)
+    let player = try ctx.player_uuid(p)
+    if not remembers {
+        let job = Job { player: player, world: raw, ticket: ticket, cut: [root] }
+        _ = try Settle.after(ctx, TaskOn.Player(p), 1, 0, to_bytes(job.to_nbt()))
+        return
     }
-    _ = try Settle.after(ctx, TaskOn.Player(p), 1, 0, to_bytes(job.to_nbt()))
+    pending.ticket = ticket
+    let ticks = i64.wrap(pending.logs.len() / usize.wrap(PER_TICK))
+    old.batches.push(pending)
+    // Calcite discards a faulting task's writes. A repeating task survives to poll the same ticket.
+    if old.timer == 0 {
+        let timer = try Follow.after(ctx, TaskOn.Player(p), 1, 1, to_bytes(player.to_nbt()))
+        old.timer = i64.wrap(timer.raw)
+    }
+    try old.put(ctx, p)
+    var view = try Preview.of(ctx, p)
+    view.quiet = now + ticks + 4
+    try view.put(ctx, p)
 }
 
-fn advance(ctx: RegionCtx, p: Player, job: mut Job) -> u32 ! AbiError {
-    if not (try ctx.has_capability(CAP_PERSISTENCE)) { return 0 }
-    var active = try Standing.of(ctx, p)
-    if active.world != job.world { return 0 }
-    var index = 0usize
-    while index < active.batches.len() and active.batches[index].ticket != job.ticket { index += 1 }
-    if index == active.batches.len() { return 0 }
-    var tree = active.batches.remove(index)
-    var delay = 1u32
+// Keep the last ticket so the player still pays for logs already harvested.
+fn stop_chops(active: mut Standing) {
+    for b in mut active.batches { b.until = 0 }
+}
+
+// A completed ticket stays readable for 200 ticks. Only advance once all outcomes are in.
+fn advance(ctx: RegionCtx, p: Player, active: mut Standing, tree: mut Batch, now: i64, cfg: Config) -> bool ! AbiError {
+    var delay = 1
     var denied = false
-    // Calcite checks the hand exactly, so it also sees a swap between two equal axes.
-    var changed = job.results.contains(String("tool_changed"))
-    for i in 0..job.results.len() {
-        let n = usize.wrap(tree.sent[i])
-        if tree.states[n] == 0 { continue }
-        if job.results[i] == "mined" { tree.states[n] = 0 }
-        else if job.results[i] == "interrupted" { delay = 4 }
-        else if job.results[i] == "denied" and tree.denials[n] < 2 {
-            tree.denials[n] += 1
-            denied = true
-        } else if job.results[i] != "blocked" { tree.states[n] = -1 }
-    }
-    job.results.clear()
-    job.cut.extend(tree.manual)
-    tree.manual.clear()
-    if not changed {
-        // A player between lives or worlds holds nothing.
-        let ok(held) = held_tool(ctx, p, try Config.get(ctx)) else return 0
-        changed = held == none or not (try same_tool(held!, active.tool))
-    }
-    // Every batch here was started with the same tool.
-    if changed { active.batches.clear() }
-    else if (try ctx.server_tick()) < tree.until {
-        if job.waiting == active.origin { return 4 }
-        // Calcite also reports a skipped protection check as denied. Ask again on a quieter tick.
-        if denied {
-            tree.limit = (tree.limit / 2).max(1)
-            job.backoff = true
-            active.batches.push(tree)
-            try active.put(ctx, p)
-            return 3
-        }
-        if not job.backoff { tree.limit = (tree.limit + 1).min(PER_TICK) }
-        job.backoff = false
-        let world = World { raw: u64.wrap(job.world) }
-        let targets = next_logs(ctx, world, mut tree)
-        if not targets.is_empty() {
-            let reserve = (try Config.get(ctx)).reserve_durability.max(0)
-            match queue_breaks(ctx, p, world, active.origin, targets, reserve) {
-                ok(ticket) => {
-                    job.ticket = ticket
-                    tree.ticket = ticket
-                    job.waiting = 0
-                },
-                err(e) => {
-                    // Older servers clear the origin at dig start. Wait for the next harvest.
-                    if e.code == STATUS_CONFLICT {
-                        job.waiting = active.origin
-                        delay = 4
-                    } else { delay = 0 }
-                },
-            }
-            if delay > 0 {
-                active.batches.push(tree)
-                try active.put(ctx, p)
-                return delay
+    var changed = false
+    if tree.waiting == 0 and not tree.backoff {
+        let ok(page) = poll_breaks(ctx, tree.ticket) else return false
+        if not page.complete() { return now < tree.until or tree.until == 0 }
+        for i in 0..page.results.len() {
+            let n = usize.wrap(tree.sent[i])
+            if tree.states[n] == 0 { continue }
+            let reason = page.results[i].reason.copy()
+            if reason == "mined" { tree.states[n] = 0 }
+            else if reason == "interrupted" { delay = 4 }
+            else if reason == "denied" and tree.denials[n] < 2 {
+                tree.denials[n] += 1
+                denied = true
+            } else if reason != "blocked" {
+                if reason == "tool_changed" { changed = true }
+                tree.states[n] = -1
             }
         }
     }
-    try active.put(ctx, p)
-    return 0
+    if now >= tree.until { return false }
+    let held = match held_tool(ctx, p, cfg) { ok(tool) => tool, err(_) => none }
+    if changed or held == none or not (try same_tool(held!, active.tool)) {
+        stop_chops(mut active)
+        return false
+    }
+    if tree.waiting == active.origin { tree.due = now + 4; return true }
+    // A skipped protection check also comes back as denied.
+    if denied {
+        tree.limit = (tree.limit / 2).max(1)
+        tree.backoff = true
+        tree.due = now + 3
+        return true
+    }
+    if not tree.backoff { tree.limit = (tree.limit + 1).min(PER_TICK) }
+    tree.backoff = false
+    let world = World { raw: u64.wrap(active.world) }
+    let targets = next_logs(ctx, world, mut tree)
+    if targets.is_empty() { return false }
+    match queue_breaks(ctx, p, world, active.origin, targets, cfg.reserve_durability.max(0)) {
+        ok(ticket) => {
+            tree.ticket = ticket
+            tree.waiting = 0
+            tree.due = now + i64(delay)
+        },
+        err(e) => {
+            // Older servers clear the origin at dig start. Wait for the next harvest.
+            if e.code != STATUS_CONFLICT { return false }
+            tree.waiting = active.origin
+            tree.due = now + 4
+        },
+    }
+    return true
 }
 
+@task
+pub fn follow(ctx: RegionCtx, captures: List<u8>) ! AbiError {
+    let ok(player) = Uuid.from_nbt(try from_bytes(captures)) else return
+    let ok(p) = ctx.player_by_uuid(player) else return
+    var active = try Standing.of(ctx, p)
+    let now = try ctx.server_tick()
+    // Share the per-player break budget across overlapping chops.
+    for index in 0..active.batches.len() {
+        if active.batches[index].due > now { continue }
+        var tree = active.batches.remove(index)
+        if try advance(ctx, p, mut active, mut tree, now, try Config.get(ctx)) {
+            active.batches.push(tree)
+        } else {
+            var job = Job { player: player, world: tree.world, ticket: tree.ticket, cut: [tree.root] }
+            for i in 0..tree.logs.len() {
+                if tree.states[i] == 0 { job.cut.push(tree.logs[i]) }
+            }
+            if let canopy = try finish(ctx, p, job) { active.canopies.push(canopy) }
+        }
+        try save(ctx, p, mut active)
+        return
+    }
+    for i in 0..active.canopies.len() {
+        if active.canopies[i].due > now { continue }
+        let canopy = active.canopies.remove(i)
+        if let more = try clear_leaves(ctx, canopy) { active.canopies.push(more) }
+        try save(ctx, p, mut active)
+        return
+    }
+}
+
+// Without session storage there is only one ticket, which can span several pages.
 @task
 pub fn settle(ctx: RegionCtx, captures: List<u8>) ! AbiError {
     let ok(saved) = Job.from_nbt(try from_bytes(captures)) else return
     var job = saved
     let ok(p) = ctx.player_by_uuid(job.player) else return
-    if (try ctx.has_capability(CAP_PERSISTENCE)) and (try Standing.of(ctx, p)).died >= job.started { return }
-    if job.waiting == 0 and not job.backoff {
-        let ok(page) = poll_breaks(ctx, job.ticket, i32.wrap(job.results.len())) else return
-        for result in page.results {
-            if result.reason == "mined" { job.cut.push(result.pos) }
-            job.results.push(result.reason.copy())
-        }
-        if not page.complete() {
-            _ = try Settle.after(ctx, TaskOn.Player(p), 1, 0, to_bytes(job.to_nbt()))
-            return
-        }
+    let ok(page) = poll_breaks(ctx, job.ticket, job.offset) else return
+    for result in page.results {
+        if result.reason == "mined" { job.cut.push(result.pos) }
     }
-    let delay = try advance(ctx, p, mut job)
-    if delay > 0 {
-        _ = try Settle.after(ctx, TaskOn.Player(p), delay, 0, to_bytes(job.to_nbt()))
+    if not page.complete() {
+        job.offset += i32.wrap(page.results.len())
+        _ = try Settle.after(ctx, TaskOn.Player(p), 1, 0, to_bytes(job.to_nbt()))
         return
     }
-    if job.cut.len() < 2 { return }
+    if let canopy = try finish(ctx, p, job) {
+        _ = try Decay.after(ctx, TaskOn.Player(p), 10, 0, to_bytes(canopy.to_nbt()))
+    }
+}
+
+fn finish(ctx: RegionCtx, p: Player, job: Job) -> Canopy? ! AbiError {
+    if job.cut.len() < 2 { return none }
     let cfg = try Config.get(ctx)
     if cfg.logs_per_food > 0 {
         // Without persistence there is no record of a death, only a missing entity.
-        let ok(food) = ctx.player_food(p) else return
+        let ok(food) = ctx.player_food(p) else return none
         let cost = (f32.nearest(i32.wrap(job.cut.len())) / f32.nearest(cfg.logs_per_food)).min(f32.nearest(cfg.max_food.max(0)))
         let left = food.saturation - cost
         let loss = if left < 0.0f32 { i32.saturate(-left + 0.99999f32) } else { 0 }
         try ctx.player_set_food(p, (food.food - loss).max(0), left.max(0.0f32))
     }
-    if cfg.fast_decay {
-        _ = try Decay.after(ctx, TaskOn.Player(p), 10, 0, to_bytes(job.to_nbt()))
-    }
+    if not cfg.fast_decay { return none }
+    return some(Canopy { world: job.world, player: job.player, queue: job.cut.copy(),
+        left: cfg.max_leaves.max(1).min(512), due: (try ctx.server_tick()) + 10 })
+}
+
+@nbt
+pub struct Canopy {
+    pub due: i64 = 0
+    pub world: i64
+    pub player: Uuid
+    pub queue: List<BlockPos>
+    pub left: i32
 }
 
 @task
 pub fn decay(ctx: RegionCtx, captures: List<u8>) ! AbiError {
-    let ok(job) = Job.from_nbt(try from_bytes(captures)) else return
+    let ok(job) = Canopy.from_nbt(try from_bytes(captures)) else return
+    if let more = try clear_leaves(ctx, job) {
+        let p = try ctx.player_by_uuid(job.player)
+        _ = try Decay.after(ctx, TaskOn.Player(p), 1, 0, to_bytes(more.to_nbt()))
+    }
+}
+
+fn clear_leaves(ctx: RegionCtx, job: Canopy) -> Canopy? ! AbiError {
     let world = World { raw: u64.wrap(job.world) }
     let cfg = try Config.get(ctx)
     let chance = cfg.apple_percent.max(0).min(100)
-    var queue = job.cut.copy()
-    var seen = SortedMap<i64, bool>()
+    var queue = job.queue.copy()
+    var seen = Set<i64>()
     var hits = List<BlockPos>()
     var i = 0usize
-    let limit = queue.len() + usize.wrap(cfg.max_leaves.max(1).min(512))
-    while i < queue.len() and queue.len() < limit {
+    let limit = queue.len() + usize.wrap(job.left)
+    while i < queue.len() and i < 96 and queue.len() < limit {
         let a = queue[i]
         i += 1
         for (x, y, z) in [(0, 1, 0), (0, -1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)] {
             let b = shift(a, x, y, z)
-            if seen.get(key(b)) != none { continue }
-            seen.insert(key(b), true)
+            if seen.contains(key(b)) { continue }
+            seen.insert(key(b))
             let ok(id) = ctx.block_get(world, b) else continue
             if id == 0 { continue }
             let name = try ctx.block_state_name(id)
@@ -413,6 +496,8 @@ pub fn decay(ctx: RegionCtx, captures: List<u8>) ! AbiError {
         let p = try ctx.player_by_uuid(job.player)
         _ = try Reward.after(ctx, TaskOn.Player(p), 1, 0, to_bytes(bonus.to_nbt()))
     }
+    if i >= queue.len() or queue.len() >= limit { return none }
+    return some(Canopy { world: job.world, player: job.player, queue: queue[i..].copy(), left: i32.wrap(limit - queue.len()) })
 }
 
 @task
@@ -627,11 +712,13 @@ fn crouching(ctx: RegionCtx, p: Player) -> bool {
     return now.flags & 2 != 0
 }
 
+const OUTLINE_STEP: usize = 48
+
 // A large outline takes several samples. Reuse the scan until the whole outline is visible.
 fn extend_outline(ctx: RegionCtx, p: Player, w: World, view: mut Preview, now: i64) ! AbiError {
     let dim = try ctx.world_name(w)
     let start = view.handles.len()
-    let end = (start + 128).min(view.positions.len())
+    let end = (start + OUTLINE_STEP).min(view.positions.len())
     for i in start..end {
         let k = view.positions[i]
         let pos = BlockPos { x: i32.wrap(k >> 38), y: i32.wrap((k << 52) >> 52), z: i32.wrap((k << 26) >> 38) }
@@ -691,7 +778,7 @@ pub fn aim(ctx: RegionCtx, captures: List<u8>) ! AbiError {
     view.world = i64.wrap(w.raw)
     view.root = key(root)
     view.refresh = now + 20
-    if not targets.is_empty() and targets.len() < 256 {
+    if not targets.is_empty() and targets.len() < OUTLINE_STEP {
         let dim = try ctx.world_name(w)
         var logs: List<(BlockPos, u32)> = [(root, state)]
         for target in targets { logs.push((target.pos, target.expected)) }
@@ -712,5 +799,7 @@ pub fn aim(ctx: RegionCtx, captures: List<u8>) ! AbiError {
     for (_, h) in kept {
         if let err(_) = ctx.virtual_destroy(VirtualObject { raw: u64.wrap(h) }) { continue }
     }
-    try view.put(ctx, p)
+    if view.handles.len() < view.positions.len() and view.positions.len() <= 256 {
+        try extend_outline(ctx, p, w, mut view, now)
+    } else { try view.put(ctx, p) }
 }
