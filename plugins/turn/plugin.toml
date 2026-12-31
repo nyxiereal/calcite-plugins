@@ -1,6 +1,6 @@
 id = "turn"
 name = "Turn"
-version = "0.1.0"
+version = "0.1.1"
 api_version = "1.20"
 capabilities = ["events", "persistence", "world_write"]
 

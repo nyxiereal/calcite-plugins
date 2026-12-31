@@ -10,7 +10,7 @@ Turn leaves the server difficulty alone. Peaceful still removes hostile mobs and
 
 Put the packed `.calcite` file from the [releases](https://github.com/nyxiereal/calcite-plugins/releases) in `plugins/` and start Calcite. If `require-trusted-plugins=true`, add `turn` to `wasm-plugins` first. Players need no mod.
 
-Turn uses Wasmtime and Calcite plugin API 1.20. It needs `events` to see the hit and death, `persistence` to remember the attacker for that tick and `world_write` to spawn the zombie villager.
+Turn uses Wasmtime and Calcite plugin API 1.20. It needs `events` to see the hit and death, `persistence` to match the last hit to a death on the same tick or the next and `world_write` to spawn the zombie villager.
 
 ## How it works
 
@@ -18,4 +18,4 @@ Calcite handles its own successful conversions. If a zombie kills a villager and
 
 ## Build and test
 
-Run `make setup` once at the repository root, then `make test-turn`. The test loads the plugin during a local hot restart, lets a zombie attack a librarian and checks the trades after curing. It also checks baby villagers, each zombie variant and unrelated deaths.
+Run `make setup` once at the repository root, then `make test-turn`. The test loads the plugin during a local hot restart, lets a zombie attack a full-health librarian in a boat and checks the trades after curing. It also checks baby villagers, each zombie variant and unrelated deaths.

@@ -10,5 +10,7 @@ build/turn.wasm: $(SOURCES)
 	calx build --release --target wasm32 turn.calx -o $@
 
 unit:
-test: pack
+	calx test turn.calx
+
+test: unit pack
 	python3 test_turn.py

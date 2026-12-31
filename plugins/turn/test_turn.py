@@ -7,7 +7,7 @@ import socket
 from mc import Bot, Server, wait
 
 
-def entity(server, kind, tag):
+def entity(server, kind, tag, timeout=5):
     target = f"@e[type={kind},tag={tag}]"
 
     def found():
@@ -16,7 +16,7 @@ def entity(server, kind, tag):
             assert line.endswith("Count: 1"), line
             return server.run(f"data get entity {target[:-1]},limit=1]", "following entity data")
 
-    return wait(found, timeout=5, why=f"Missing {target}")
+    return wait(found, timeout=timeout, why=f"Missing {target}")
 
 
 def check(server):
@@ -24,12 +24,13 @@ def check(server):
     run("tp Birch 0 -58 0", "Teleported")
     run("gamerule spawn_mobs false", "spawn_mobs")
     run("time set midnight")
-    run('summon villager 2 -60 2 {Health:1f,NoAI:1b,Tags:[seller],CustomName:"Aster",'
+    run('summon oak_boat 2 -60 2 {Passengers:[{id:zombie,Tags:[hunter],PersistenceRequired:1b},'
+        '{id:villager,Tags:[seller],CustomName:"Aster",PersistenceRequired:1b,'
         'VillagerData:{profession:librarian,level:3,type:plains},Xp:88,'
-        'Offers:{Recipes:[{buy:{id:emerald,count:10},sell:{id:bread,count:6},maxUses:12,uses:3}]}}', "Summoned")
-    run("summon zombie 2 -60 3 {Tags:[hunter],PersistenceRequired:1b}", "Summoned")
-    infected = entity(server, "zombie_villager", "seller")
+        'Offers:{Recipes:[{buy:{id:emerald,count:10},sell:{id:bread,count:6},maxUses:12,uses:3}]}}]}', "Summoned")
+    infected = entity(server, "zombie_villager", "seller", timeout=20)
     run("kill @e[tag=hunter]", "Killed")
+    run("execute if entity @e[type=villager,tag=seller]", "Test failed")
     run("data merge entity @e[tag=seller,limit=1] {ConversionTime:1}", "Modified")
     cured = entity(server, "villager", "seller")
     for record in (infected, cured):

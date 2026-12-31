@@ -3,7 +3,7 @@ import calcite.attrs.{Owner, on, plugin, session}
 import calcite.kit.{Event, from_bytes, to_bytes}
 import std.nbt.{Tag}
 
-@plugin(id: "turn", name: "Turn", version: "0.1.0", api: "1.20")
+@plugin(id: "turn", name: "Turn", version: "0.1.1", api: "1.20")
 pub struct Turn {
     bite: Bite
     hit: Hit
@@ -14,6 +14,25 @@ pub struct Turn {
 pub struct Bite {
     pub tick: i64 = -1
     pub source: u64 = 0
+}
+
+impl Bite {
+    fn matches(self, tick: i64, source: u64?) -> bool {
+        // Calcite can report a mob's kill one tick after the lethal hit.
+        return self.tick >= 0 and tick >= self.tick and tick - self.tick <= 1 and source == some(self.source)
+    }
+}
+
+@test
+fn death_must_match_the_last_bite() {
+    let bite = Bite { tick: 40, source: 7 }
+    assert(bite.matches(40, some(7u64)))
+    assert(bite.matches(41, some(7u64)))
+    assert(not bite.matches(42, some(7u64)))
+    assert(not bite.matches(39, some(7u64)))
+    assert(not bite.matches(41, some(8u64)))
+    assert(not bite.matches(41, none))
+    assert(not Bite().matches(0, some(0u64)))
 }
 
 // Only the damage event identifies a mob attacker. Death reports players only.
@@ -46,7 +65,7 @@ pub fn died(ctx: RegionCtx, e: Event) ! AbiError {
     let s = try ctx.entity_snapshot(victim)
     if s.kind != (try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:villager")).raw { return }
     let bite = try Bite.of(ctx, victim)
-    if bite.tick != (try ctx.server_tick()) or e.get<u64>("source") != some(bite.source) { return }
+    if not bite.matches(try ctx.server_tick(), e.get<u64>("source")) { return }
 
     let Tag.Compound(old) = try from_bytes(try ctx.entity_nbt_read(victim)) else return
     var data = LinkedMap<String, Tag>()
