@@ -1,0 +1,77 @@
+World mapping inputs
+
+Run go generate ./internal/world with Java 25, unzip, gzip and sha256sum.
+Set JAVA, JAVA_SERVER and GEYSER_JAR to override the local paths in generate.sh.
+The generator runs the vanilla --reports provider in a temporary directory.
+Only the derived ID tables belong in the repository. All digests below are SHA-256.
+
+Mojang Studios, Minecraft Java Edition 26.4.1, protocol 779
+https://www.minecraft.net/en-us/eula
+The Minecraft EULA applies to the server, reports and vanilla game data.
+server-26.4.1.jar
+ca9ff6a1b27e603d4abb3660eb00884019675471f8cfe99a4f4659d2c79ffa96
+
+GeyserMC/mappings, MIT for original contributions
+https://github.com/GeyserMC/mappings
+The bundled mappings/README.md identifies Java 26.4.1 and Bedrock 1.26.70.
+GeyserMC does not relicense material owned by Mojang or Microsoft.
+The generator reads data from Geyser-Velocity 2.13.0-b1354, commit
+c1372cfba503766264a34f7a87c8576973e93f49, without executing the plugin.
+https://github.com/GeyserMC/Geyser
+eb20b629909274f4fd9020995911d3c1d2622757f81dc7fdc1b009d3e3cb7dd4  Geyser-Velocity.jar
+bf4e1df51d7f1736f7d1968f1867c3c5db68193b011871ded46ef6a20b2de78d  mappings/blocks.nbt
+136d9cd98ee361468f2e4a5fcc9a86c2244f1b14c30c7c007516381ca58266b4  mappings/interactions.json
+3aa3533fa84ab75e731d84cdd769d278d9ecdf3f1a232dbf66f583821079b2aa  mappings/biomes.json
+83dd32cb7d43d76d9968f32f255351e7695236a71eeb71c6462783b57583198d  bedrock/block_palette.26_70.nbt
+
+Dragonfly, MIT, Bedrock 1.26.70, protocol 2259
+https://github.com/df-mc/dragonfly/tree/0c07324ab0b81a36fd4db54c55d3ed72ebc403cb
+The generator verifies the order, typed properties and network hashes against
+the pinned Go module's registry. StartGame uses the module's block definitions.
+51dd86845922794a3973aeed9b84a88be596b048255757dd9f880112aac9c9d6  server/world/block_states.nbt
+7957ee3e6ce37885bf0f51cdd33fc598daac070c9352b16a7bb165e82114be94  server/world/data_driven_blocks.nbt
+481f8e36f0eed573e929333fc8a209ae5235493cab9fdee1d9dca6ceb51d0afb  server/world/voxel_shapes.nbt
+
+The MIT License
+
+Copyright (c) 2019-2026 GeyserMC. http://geysermc.org
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+MIT License
+
+Copyright (c) 2019 Dragonfly Tech
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

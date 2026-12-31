@@ -113,6 +113,63 @@ def hitch():
     return np.asarray(image)
 
 
+def isthmus():
+    """A low spit of sand between wooded cliffs, seen across the nearer bay."""
+    y, x = np.mgrid[:HIGH, :WIDE]
+    # The far bay and its headlands.
+    tone = np.zeros_like(y, float)
+    ridge = np.interp(x // 4 * 4, np.arange(9) * 40, (107, 100, 119, 106, 117, 98, 109, 102, 110))
+    tone[y > ridge] = .19
+    tone[y >= 119] = .58
+    tone[y >= 151] = .76
+    image = Image.fromarray(dither(tone))
+    pen = ImageDraw.Draw(image)
+    rng = np.random.default_rng(42)
+    for _ in range(240):
+        u, v = rng.integers(320), rng.integers(120, 180)
+        pen.line((u, v, u + rng.integers(2, 9), v), PAPER if u % 3 == 0 else INK)
+
+    # Each step of the coastline has a dry top, a cut bank and a line of surf.
+    for u in range(0, WIDE, 4):
+        back = round(np.interp(u, (0, 60, 104, 151, 196, 226, 280, 320),
+                              (121, 127, 147, 145, 130, 123, 116, 117)))
+        edge = round(np.interp(u, (0, 42, 84, 125, 166, 204, 256, 320),
+                              (173, 165, 157, 155, 151, 138, 148, 157)))
+        bank = 3 + max(0, 70 - min(u, 320 - u)) // 6
+        pen.rectangle((u, back, u + 3, edge + bank + 2), PAPER)
+        pen.rectangle((u, edge, u + 3, edge + bank), NAVY)
+        coast = min(u, 316 - u)
+        if coast < 86:
+            turf = min(edge - 5, back + (90 - coast) // 2 + rng.integers(-2, 4))
+            pen.rectangle((u, back, u + 3, turf), INK)
+            pen.line((u, turf + 2, u + 3, turf + 2), SHADE)
+        if bank > 4:
+            pen.rectangle((u, edge, u + 2, edge + bank - 2), INK)
+        if u % 12 == 0:
+            pen.line((u, edge - 2, u + 3, edge - 2), SHADE)
+    for base, ground, height in ((4, 141, 49), (21, 143, 36), (43, 142, 49), (64, 144, 30),
+                                (77, 146, 21), (251, 134, 24), (265, 133, 35), (289, 133, 44),
+                                (308, 141, 38), (318, 136, 46)):
+        pen.rectangle((base - 1, ground - height, base + 1, ground), NAVY)
+        for k in range(5):
+            top = ground - height + k * height // 7
+            radius = (k + 2) * height // 24
+            pen.rectangle((base - radius, top + 2, base + radius, top + height // 6 + 2), NAVY)
+            pen.rectangle((base - radius, top + 2, base - 1, top + height // 6 + 2), INK)
+    # A walker on the narrowest part of the beach.
+    pen.rectangle((153, 127, 161, 135), PAPER)
+    pen.rectangle((154, 128, 160, 134), NAVY)
+    pen.rectangle((158, 131, 160, 133), PAPER)
+    pen.rectangle((153, 135, 159, 142), INK)
+    pen.rectangle((151, 136, 154, 141), NAVY)
+    pen.rectangle((159, 137, 161, 141), NAVY)
+    for u, v in ((152, 143), (158, 143), (150, 146), (160, 146)):
+        pen.rectangle((u, v, u + 3, v + 3), NAVY)
+    for u, v in ((109, 98), (127, 93), (135, 101)):
+        pen.line((u - 3, v, u - 1, v, u - 1, v + 1, u + 1, v + 1, u + 1, v, u + 3, v), INK)
+    return np.asarray(image)
+
+
 def timber():
     """A stump and its felled trunk, a wood behind them, and a bare peak above the timberline."""
     v = np.zeros((220, 74, 190), np.uint8)
@@ -371,6 +428,28 @@ def icon_discord_bridge():
     return i
 
 
+def icon_isthmus():
+    """The two shores and their winding neck of land, seen from above."""
+    i = Icon()
+    for x in range(0, 64, 2):
+        top = round(np.interp(x, (0, 8, 16, 24, 34, 41, 47, 54, 64),
+                              (24, 28, 36, 36, 30, 20, 7, 0, 0)))
+        low = round(np.interp(x, (0, 10, 17, 26, 34, 44, 52, 64),
+                              (64, 64, 57, 45, 40, 31, 29, 35)))
+        i.rect(x, top - 3, x + 2, low + 5, NAVY)
+        i.rect(x, top, x + 2, low + 2, SHADE)
+        i.rect(x, top, x + 2, low, PAPER)
+    for x, y in ((10, 49), (53, 19)):
+        i.rect(x - 1, y - 10, x + 2, y + 5, NAVY)
+        for k in range(3):
+            width = 2 + k * 2
+            i.rect(x - width, y - 9 + k * 4, x + width + 1, y - 5 + k * 4, NAVY)
+            i.rect(x - width, y - 9 + k * 4, x, y - 5 + k * 4, INK)
+    for x, y in ((5, 9), (17, 17), (25, 10), (37, 53), (46, 45), (54, 55)):
+        i.rect(x, y, x + 7, y + 2, SHADE)
+    return i
+
+
 def icon_hitch():
     """A loop of braided lead with a sliding knot and a loose end."""
     i = Icon()
@@ -399,6 +478,7 @@ ART = {
     "aragonite": (icon_aragonite, aragonite, "Aragonite", "Worlds in a sixth of the space"),
     "discord_bridge": (icon_discord_bridge, discord_bridge, "Causeway", "Chat between Minecraft and Discord"),
     "hitch": (icon_hitch, hitch, "Hitch", "Use a lead on another player"),
+    "isthmus": (icon_isthmus, isthmus, "Isthmus", "Bedrock players on a Java server"),
     "ridgeline": (icon_ridgeline, ridgeline, "Ridgeline", "Distant Horizons and Voxy terrain"),
     "timber": (icon_timber, timber, "Timberline", "One chop fells the whole tree"),
     "touchstone": (icon_touchstone, touchstone, "Touchstone", "Anti-cheat for survival servers"),

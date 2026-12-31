@@ -125,7 +125,8 @@ class ReleaseTest(unittest.TestCase):
             self.submit()
 
     def test_a_plugin_held_back_is_not_sent(self):
-        self.assertIn("held back", store.release(self.store, "aragonite", self.bundle))
+        for plugin in ("aragonite", "isthmus"):
+            self.assertIn("held back", store.release(self.store, plugin, self.bundle))
         self.assertEqual(self.store.log, [])
 
 
@@ -239,6 +240,9 @@ class PluginsTest(unittest.TestCase):
         self.assertEqual(plugins.affected(["plugins/LICENSE"]), every)
         self.assertEqual(plugins.affected(["plugins/NOTICE"]), every)
         self.assertEqual(plugins.affected(["crates/nbt/src/lib.rs"]), ["discord_bridge", "voicechat"])
+        self.assertEqual(plugins.affected(["Cargo.lock"]), ["discord_bridge", "isthmus", "voicechat"])
+        for name in ("go.mod", "go.sum", "cmd/bridge/main.go", "internal/control/bridge.go"):
+            self.assertEqual(plugins.affected([f"plugins/isthmus/{name}"]), ["isthmus"])
         self.assertEqual(plugins.affected(["testing/mc.py"]), ["discord_bridge", "hitch", "voicechat"])
         self.assertEqual(plugins.affected(["plugins/aragonite/src/store.c"]), ["aragonite", "ridgeline"])
         self.assertEqual(plugins.affected(["plugins/timber/timber.calx", "README.md"]), ["timber"])
@@ -246,9 +250,9 @@ class PluginsTest(unittest.TestCase):
 
     def test_plan_releases_what_has_no_tag(self):
         versions = {id_: m["version"] for id_, m in plugins.manifests().items()}
-        tags = [plugins.tag(id_, v) for id_, v in versions.items() if id_ not in ("timber", "aragonite")]
-        with mock.patch.object(plugins, "git", lambda *a: tags if a[0] == "tag" else []):
-            self.assertEqual(plugins.plan("HEAD"), {"test": ["timber"], "release": ["timber"]}, "Aragonite is held back")
+        tags = [plugins.tag(id_, v) for id_, v in versions.items() if id_ not in ("timber", "aragonite", "isthmus")]
+        with mock.patch.object(plugins, "git", lambda *a: tags if a[0] == "tag" else ["plugins/isthmus/go.mod"]):
+            self.assertEqual(plugins.plan("HEAD"), {"test": ["isthmus", "timber"], "release": ["timber"]})
 
 
 if __name__ == "__main__":

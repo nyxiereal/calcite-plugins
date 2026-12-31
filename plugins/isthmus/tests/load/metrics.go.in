@@ -1,0 +1,117 @@
+package session
+
+import (
+	"fmt"
+	"os"
+	"runtime"
+	"runtime/pprof"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/sandertv/gophertunnel/minecraft/protocol/packet"
+)
+
+var loadMode string
+
+// This test-only overlay samples the actual session clock. Count time over
+// the 50 ms interval, including delays when a ticker coalesces missed ticks.
+var delays [1001]atomic.Uint64
+
+var maxPackets, maxBytes, writeErrors atomic.Int64
+
+func recordPeak(peak *atomic.Int64, n int64) {
+	for old := peak.Load(); n > old; old = peak.Load() {
+		if peak.CompareAndSwap(old, n) {
+			return
+		}
+	}
+}
+
+func init() {
+	register(func(s *session) {
+		write := s.writePacket
+		s.writePacket = func(pk packet.Packet) error {
+			err := write(pk)
+			count, size := s.bed.SendQueue()
+			recordPeak(&maxPackets, int64(count))
+			recordPeak(&maxBytes, size)
+			if err != nil {
+				writeErrors.Add(1)
+			}
+			return err
+		}
+		var previous time.Time
+		on(s, func(tick) {
+			now := time.Now()
+			if !previous.IsZero() {
+				delays[min(1000, max(0, (now.Sub(previous)-50*time.Millisecond).Milliseconds()))].Add(1)
+			}
+			previous = now
+		})
+	})
+	go recordLoad()
+}
+
+func recordLoad() {
+	file, err := os.OpenFile("metrics.csv", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		panic(err)
+	}
+	defer file.Close()
+	if info, err := file.Stat(); err == nil && info.Size() == 0 {
+		fmt.Fprintln(file, "unix,pid,cpu_seconds,rss_bytes,heap_bytes,goroutines,ticks,p95_late_ms,p99_late_ms,max_late_ms,peak_packets,peak_bytes,write_errors")
+	}
+	clock := time.NewTicker(10 * time.Second)
+	defer clock.Stop()
+	for sample := 0; ; sample++ {
+		persona := sample == 3 && loadMode == "--persona"
+		if sample == 0 || sample == 62 || persona {
+			runtime.GC()
+		}
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		var r syscall.Rusage
+		_ = syscall.Getrusage(syscall.RUSAGE_SELF, &r)
+		stat, _ := os.ReadFile("/proc/self/statm")
+		var size, rss int64
+		fmt.Sscan(string(stat), &size, &rss)
+		var counts [len(delays)]uint64
+		var total uint64
+		for i := range delays {
+			counts[i] = delays[i].Swap(0)
+			total += counts[i]
+		}
+		percentile := func(n uint64) int {
+			var seen uint64
+			for i, count := range counts {
+				seen += count
+				if 100*seen >= n*total {
+					return i
+				}
+			}
+			return 0
+		}
+		fmt.Fprintf(file, "%d,%d,%.4f,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d\n", time.Now().Unix(), os.Getpid(), float64(r.Utime.Nano()+r.Stime.Nano())/1e9, rss*int64(os.Getpagesize()), m.HeapAlloc, runtime.NumGoroutine(), total, percentile(95), percentile(99), percentile(100), maxPackets.Swap(0), maxBytes.Swap(0), writeErrors.Swap(0))
+		if sample == 6 || sample == 24 || sample == 54 {
+			go func(sample int) {
+				out, err := os.Create(fmt.Sprintf("cpu-%d.pprof", sample))
+				if err != nil {
+					return
+				}
+				defer out.Close()
+				if pprof.StartCPUProfile(out) == nil {
+					<-time.After(30 * time.Second)
+					pprof.StopCPUProfile()
+				}
+			}(sample)
+		}
+		if sample == 10 || sample == 58 || persona {
+			if out, err := os.Create(fmt.Sprintf("heap-%d.pprof", sample)); err == nil {
+				_ = pprof.WriteHeapProfile(out)
+				out.Close()
+			}
+		}
+		<-clock.C
+	}
+}

@@ -1,0 +1,30 @@
+# The bridge uses this IP and port for both TCP and UDP.
+bind = "127.0.0.1"
+port = 19132
+# Wildcard binds need one or more public IPs of the same family.
+advertised = []
+# Set both paths or leave both empty. Paths start at the server directory.
+tls_cert = ""
+tls_key = ""
+view_distance = 8
+# Allow Nether travel through Y 255 with the End sky and red Nether fog.
+nether_roof_workaround = false
+motd = "A Calcite server"
+player_limit = 20
+# Keep the bridge after losing contact with Calcite for this many seconds.
+grace_seconds = 60
+# Tests only. Requires a loopback bind.
+unverified = false
+# Set only for a forced version change. This disconnects online players.
+force_upgrade = false
+# Link Bedrock accounts to Java accounts. Leave link_file empty for no local overrides.
+global_linking = true
+link_file = ""
+# Trusted forwarders only. Use CIDR prefixes such as "10.0.0.1/32".
+relays = []
+# Require PROXY v2 headers on TCP connections from trusted relays.
+proxy_protocol = false
+# By default, player_limit and view_distance set the memory budget.
+# Uncomment either value to override it. The cap applies to resident memory.
+# memory_limit_mib = 512
+# memory_cap_mib = 768

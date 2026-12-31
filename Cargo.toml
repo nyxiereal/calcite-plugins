@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/nbt", "plugins/discord_bridge", "plugins/voicechat"]
+members = ["crates/nbt", "plugins/discord_bridge", "plugins/isthmus", "plugins/voicechat"]
 resolver = "3"
 
 [workspace.package]
