@@ -54,7 +54,8 @@ func (m networkMode) column(col model.Column, dim model.Dimension, regs model.Re
 	e.buf = e.buf[:0]
 	e.actors = e.actors[:0]
 	// Java dimension limits are multiples of 16. Use absolute section Y in v9.
-	var sections [24]*model.Section
+	var sections [64]*model.Section
+	var ends [65]int
 	count := (b.maxY - b.minY) >> 4
 	for i := range count {
 		y := b.minY + i*16
@@ -63,6 +64,7 @@ func (m networkMode) column(col model.Column, dim model.Dimension, regs model.Re
 			sections[i] = &col.Sections[j]
 		}
 		e.blocks(sections[i], byte(y>>4), m)
+		ends[i+1] = len(e.buf)
 	}
 	var prev *model.Section
 	for i, s := range sections[:count] {
@@ -75,6 +77,18 @@ func (m networkMode) column(col model.Column, dim model.Dimension, regs model.Re
 	}
 	// A zero border count precedes the uncounted network NBT stream.
 	e.buf = append(e.buf, 0)
+	if len(e.buf) > MaxPayload {
+		// Dense extended worlds can exceed the transport limit. Keep all biome
+		// storages and drop only whole subchunks and their actors from the top.
+		biomes := e.buf[ends[count]:]
+		for count > 0 && ends[count]+len(biomes) > MaxPayload {
+			count--
+		}
+		e.buf = append(e.buf[:ends[count]], biomes...)
+		for len(e.actors) > 0 && int32(e.actors[len(e.actors)-1].y) >= b.minY+count*16 {
+			e.actors = e.actors[:len(e.actors)-1]
+		}
+	}
 	if len(e.actors) > 0 {
 		e.writeActors(col, h)
 	}

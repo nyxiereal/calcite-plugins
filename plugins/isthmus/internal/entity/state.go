@@ -41,6 +41,7 @@ func (c Context) unique(id int32) int64 {
 
 // State belongs to one Java entity. Apply merges partial updates only after validation.
 type State struct {
+	Speed, FlyingSpeed                        float32
 	LocalRider, BoatSeat, GhastSeat, wasRider bool
 	row                                       [2]float32
 	LocalPlayer                               bool

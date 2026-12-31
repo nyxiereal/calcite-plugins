@@ -142,7 +142,12 @@ func TestChestRecheck(t *testing.T) {
 	a.terrain.set(model.BlockChange{State: id}, 0)
 	lids := make(openLids)
 	var events []int32
-	a.writePacket = func(pk packet.Packet) error { events = append(events, pk.(*packet.BlockEvent).EventData); return nil }
+	rules := bedrockRules{t: t}
+	a.writePacket = func(pk packet.Packet) error {
+		rules.check(pk)
+		events = append(events, pk.(*packet.BlockEvent).EventData)
+		return nil
+	}
 	for _, n := range []byte{1, 1, 2, 1, 0, 1} {
 		a.blockEvent(java.BlockEvent{BlockID: world.Info(id).BlockID, Action: 1, Param: n}, lids)
 	}
@@ -160,7 +165,9 @@ func TestUpperDoor(t *testing.T) {
 	a.terrain.set(model.BlockChange{State: lower}, 0)
 	upper := world.WithProperty(world.WithProperty(lower, "half", "upper"), "open", "true")
 	var pk *packet.UpdateBlock
+	rules := bedrockRules{t: t}
 	a.writePacket = func(x packet.Packet) error {
+		rules.check(x)
 		if pk == nil {
 			pk = x.(*packet.UpdateBlock)
 		}
@@ -169,5 +176,32 @@ func TestUpperDoor(t *testing.T) {
 	a.updateDoor(model.BlockChange{Pos: model.BlockPos{Y: 1}, State: upper})
 	if pk == nil || pk.Position[1] != 0 || pk.NewBlockRuntimeID != world.NetworkID(world.WithProperty(lower, "open", "true")) {
 		t.Fatal(pk)
+	}
+}
+
+func TestJukeboxHandles(t *testing.T) {
+	a := testBlocks()
+	a.joined.Registries.Names = map[string][]string{"minecraft:jukebox_song": {"minecraft:cat", "custom:disc"}}
+	a.joined.Registries.Jukebox = []model.JukeboxSong{{}, {Sound: "minecraft:music_disc.cat", Description: "Test song"}}
+	var sent []packet.Packet
+	rules := bedrockRules{t: t}
+	a.writePacket = func(pk packet.Packet) error { rules.check(pk); sent = append(sent, pk); return nil }
+	j := jukeboxes{playing: make(map[model.BlockPos]uint64)}
+	for i := range int32(2) {
+		j.start(a.session, java.LevelEvent{Data: i, Pos: model.BlockPos{X: i}})
+		pk := sent[2*i].(*packet.PlaySound)
+		start := sent[2*i+1].(*packet.RecordStarted)
+		id, _ := pk.Handle.Value()
+		if id != start.Handle || id != uint64(i+1) || pk.Volume != 4 || pk.SoundName != "record.cat" {
+			t.Fatal(pk, start)
+		}
+	}
+	if sent[4].(*packet.Text).Parameters[0] != "Test song" {
+		t.Fatal(sent)
+	}
+	j.stop(a.session, model.BlockPos{})
+	j.stop(a.session, model.BlockPos{})
+	if len(sent) != 6 || sent[5].(*packet.ClientboundUpdateSoundData).ServerSoundHandle != 1 || len(j.playing) != 1 {
+		t.Fatal(sent, j)
 	}
 }

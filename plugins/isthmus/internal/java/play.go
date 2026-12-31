@@ -18,7 +18,7 @@ func init() {
 func (s *session) enter(r *reader) error {
 	join := r.id == 51
 	var entity, radius int32
-	var reduced bool
+	var reduced, immediate bool
 	if join {
 		entity = r.i32()
 		r.bool()
@@ -29,7 +29,7 @@ func (s *session) enter(r *reader) error {
 		radius = r.varint()
 		r.varint()
 		reduced = r.bool()
-		r.bool()
+		immediate = !r.bool()
 		r.bool()
 	}
 	kind := int(r.varint())
@@ -84,7 +84,7 @@ func (s *session) enter(r *reader) error {
 	}
 	s.mu.Unlock()
 	if join {
-		return s.emit(Joined{LastDeath: death, ReducedDebug: reduced, Sequence: sequence, EntityID: entity, Dimension: d, Registries: s.registries, GameMode: mode, ViewDistance: radius})
+		return s.emit(Joined{LastDeath: death, ReducedDebug: reduced, ImmediateRespawn: immediate, Sequence: sequence, EntityID: entity, Dimension: d, Registries: s.registries, GameMode: mode, ViewDistance: radius})
 	}
 	return s.emit(Respawn{LastDeath: death, Sequence: sequence, Dimension: d, GameMode: mode, KeepData: keep})
 }

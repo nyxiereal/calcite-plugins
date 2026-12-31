@@ -7,6 +7,8 @@ advertised = []
 tls_cert = ""
 tls_key = ""
 view_distance = 8
+# Allow Nether travel through Y 255 with the End sky and red Nether fog.
+nether_roof_workaround = false
 motd = "A Calcite server"
 player_limit = 20
 # Keep the bridge after losing contact with Calcite for this many seconds.
@@ -22,6 +24,7 @@ link_file = ""
 relays = []
 # Require PROXY v2 headers on TCP connections from trusted relays.
 proxy_protocol = false
-# Go memory target and process resident memory cutoff, in MiB.
-memory_limit_mib = 512
-memory_cap_mib = 768
+# By default, player_limit and view_distance set the memory budget.
+# Uncomment either value to override it. The cap applies to resident memory.
+# memory_limit_mib = 512
+# memory_cap_mib = 768

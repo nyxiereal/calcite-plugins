@@ -87,3 +87,6 @@ func (s *State) Row() bool {
 	}
 	return changed
 }
+
+func (s *State) BoostTime() int32 { return min(1200, max(0, s.integer("BOOST_TIME"))) }
+func (s *State) Cold() bool       { return s.boolean("SUFFOCATING") }

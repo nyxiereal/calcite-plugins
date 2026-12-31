@@ -161,7 +161,7 @@ func start(t *testing.T, conduct bool, english []byte) *bot {
 	settings.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
 	b.check(settings.SetEphemeralUDPPortRange(27802, 27849))
 	network := minecraft.NetherNet{Dialer: nethernet.Dialer{API: webrtc.NewAPI(webrtc.WithSettingEngine(settings))}}
-	d := minecraft.Dialer{IdentityData: login.IdentityData{DisplayName: "Viewer"}}
+	d := minecraft.Dialer{IdentityData: login.IdentityData{DisplayName: "Viewer"}, ClientData: login.ClientData{LanguageCode: "en_US"}}
 	b.Conn, err = d.DialContextNetwork(ctx, network, "http://127.0.0.1:27801")
 	b.check(err)
 	t.Cleanup(func() { b.Close() })

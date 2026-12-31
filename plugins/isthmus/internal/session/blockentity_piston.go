@@ -38,6 +38,7 @@ func init() {
 		on(s, func(worldReset) { clear(m.arms); clear(m.lids) })
 		on(s, m.start)
 		on(s, m.advance)
+		on(s, m.push)
 		on(s, m.shapes)
 	})
 }
@@ -103,13 +104,10 @@ func (a *pistonMotion) collect(s *session) {
 			return
 		}
 		id, ok := s.block(pos)
-		if !ok || id == 0 {
+		if !ok || !world.PistonMovable(id, a.extending && from == "") {
 			return
 		}
 		info := world.Info(id)
-		if info.Hardness < 0 || info.Name == "minecraft:piston_head" || info.Name == "minecraft:moving_piston" || world.Collision(id) == world.Liquid {
-			return
-		}
 		sticky := info.Name == "minecraft:slime_block" || info.Name == "minecraft:honey_block"
 		if sticky && from != "" && from != info.Name {
 			return
@@ -163,10 +161,12 @@ func (a *pistonMotion) moved(c model.BlockChange) *packet.BlockActorData {
 	if a.extending {
 		expanding = 1
 	}
-	return actorData("MovingBlock", adjacent(c.Pos, a.travel()), map[string]any{
-		"movingBlock": world.MovingBlock(c.State), "movingBlockExtra": world.MovingBlock(0),
+	dest := adjacent(c.Pos, a.travel())
+	p := actorData("MovingBlock", dest, map[string]any{
 		"pistonPosX": a.base.X, "pistonPosY": a.base.Y, "pistonPosZ": a.base.Z, "expanding": expanding, "isMovable": byte(1),
 	})
+	world.SetMovingBlock(p.NBTData, dest, c.State)
+	return p
 }
 
 func (m *movingBlocks) advance(tick) {
@@ -226,12 +226,7 @@ func (m *movingBlocks) shapes(e *dynamicCollisions) {
 			}
 		}
 		if inReach(m.pos.Pos, a.base, 4) {
-			// Protocol 779's long piston head states, in Java face order.
-			id := [6]uint32{2407, 2403, 2387, 2395, 2399, 2391}[a.face]
-			dst := a.base
-			if a.extending {
-				dst = adjacent(dst, a.face)
-			}
+			id, dst := a.head()
 			e.boxes = collision.Piston(e.boxes, id, dst, dir, progress)
 		}
 	}

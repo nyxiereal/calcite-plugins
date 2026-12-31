@@ -14,6 +14,7 @@ type inventorySlot struct {
 	stack    items.Stack
 	view     p.ItemInstance
 	request  int32
+	previous [4]int32
 	contents *packet.InventoryContent
 }
 
@@ -43,6 +44,8 @@ type inventory struct {
 	recipeDirty  bool
 	recipeReload bool
 	recipeIDs    map[uint32]string
+	grids        map[p.ItemType][]gridRecipe
+	learned      uint32
 }
 
 func init() {
@@ -92,6 +95,7 @@ func init() {
 		on(s, func(spawned) {
 			if i.recipeIDs == nil {
 				i.recipeDirty = true
+				i.send(i.recipePackets()...)
 			}
 			i.sync()
 		})

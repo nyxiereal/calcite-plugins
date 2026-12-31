@@ -19,8 +19,8 @@ import (
 )
 
 type actor struct {
-	boosting bool
 	entity.IDs
+	hologram, boosting                bool
 	pendingAttributes                 []p.Attribute
 	pendingEquipment                  [3]packet.Packet
 	velocity                          bool
@@ -50,6 +50,10 @@ type dragonParts struct {
 }
 
 type actors struct {
+	camera       spectatorView
+	drive        driveInput
+	predictions  map[*actor]*prediction
+	hook         *actor
 	jumpLocked   bool
 	remountTicks int
 	rowTick      bool
@@ -61,6 +65,7 @@ type actors struct {
 	owners                   map[uuid.UUID]int64
 	frames                   map[model.BlockPos]*actor
 	dirty                    map[*actor]bool
+	removals                 map[int64]bool
 	dragons, boats           map[*actor]bool
 	gameTime                 int64
 	attacks, uses, particles *rate.Limiter
@@ -71,7 +76,9 @@ type actors struct {
 
 func newActors(s *session) *actors {
 	return &actors{
-		session: s, ids: entity.SessionTracker(),
+		predictions: make(map[*actor]*prediction),
+		removals:    make(map[int64]bool),
+		session:     s, ids: entity.SessionTracker(),
 		all: make(map[int32]*actor), owners: make(map[uuid.UUID]int64),
 		frames: make(map[model.BlockPos]*actor), dirty: make(map[*actor]bool),
 		dragons: make(map[*actor]bool), boats: make(map[*actor]bool),
@@ -108,6 +115,9 @@ func init() {
 		on(s, func(e java.PlayerMove) {
 			if v := a.all[e.EntityID]; v != nil {
 				v.motion.Position = vector(e.Pos)
+				v.motion.HeadYaw = e.HeadYaw
+				v.motion.Pitch = e.Rotation.Pitch
+				v.motion.Yaw = e.Rotation.Yaw
 			}
 		})
 		on(s, func(e java.EntitySpawn) {
@@ -140,6 +150,12 @@ func init() {
 		on(s, func(e java.Velocity) {
 			if v := a.all[e.EntityID]; v != nil && !v.player {
 				v.motion.Velocity = vector(e.Velocity)
+				if q := a.predictions[v]; q != nil {
+					q.ticks = 0
+					if q.hover > 0 {
+						v.motion.Velocity = mgl32.Vec3{}
+					}
+				}
 				if v.visible {
 					v.velocity = true
 					a.dirty[v] = true
@@ -162,6 +178,9 @@ func init() {
 				}
 			}
 		})
+		a.watchTeams()
+		a.installCamera()
+		a.installFishing()
 		a.installCombat()
 		a.installVehicles()
 		a.installEffects()
@@ -228,8 +247,22 @@ func (a *actors) add(id int32, uid uuid.UUID, kind, data int32, pos java.Positio
 	if !ok {
 		return
 	}
+	if player {
+		a.finishRemoval(ids.Unique)
+	}
 	v := &actor{IDs: ids, uuid: uid, state: t.NewState(data), player: player, visible: player, health: 20, maxHealth: 20,
 		motion: entity.Motion{Position: vector(pos.Pos), Velocity: vector(pos.Velocity), Yaw: pos.Rotation.Yaw, Pitch: pos.Rotation.Pitch, HeadYaw: head}}
+	if t.PredictMotion() {
+		a.predictions[v] = &prediction{}
+		switch t.Java {
+		case "minecraft:fishing_bobber":
+			if data == a.joined.EntityID {
+				a.hook = v
+			}
+		case "minecraft:arrow", "minecraft:trident", "minecraft:spectral_arrow":
+			v.motion.FaceVelocity()
+		}
+	}
 	v.state.Render = a.language.Plain
 	a.all[id] = v
 	if v.Runtime == self {
@@ -252,16 +285,23 @@ func (a *actors) add(id int32, uid uuid.UUID, kind, data int32, pos java.Positio
 }
 
 func (a *actors) remove(v *actor, restore bool) {
+	if a.camera.target == v {
+		a.watch(nil)
+	}
 	if v == a.local {
 		a.local = nil
 	}
 	a.boost(v, false)
 	delete(a.boats, v)
+	delete(a.predictions, v)
+	if a.hook == v {
+		a.hook = nil
+	}
 	a.unlink(v)
 	if v.dragon != nil {
 		for _, part := range v.dragon.parts {
 			if v.visible {
-				a.send(&packet.RemoveActor{EntityUniqueID: part.Unique})
+				a.retire(part.Unique, false)
 			}
 			a.ids.Remove(part.IDs)
 		}
@@ -270,7 +310,7 @@ func (a *actors) remove(v *actor, restore bool) {
 	if v.frame != nil {
 		a.clearFrame(v, restore)
 	} else if v.visible && !v.player {
-		a.send(&packet.RemoveActor{EntityUniqueID: v.Unique})
+		a.retire(v.Unique, v.hologram)
 	}
 	if a.owners[v.uuid] == v.Unique {
 		delete(a.owners, v.uuid)
@@ -280,10 +320,38 @@ func (a *actors) remove(v *actor, restore bool) {
 	delete(a.dirty, v)
 }
 
+// Keep only the IDs needed for late despawns. The simulation forgets the actor immediately.
+func (a *actors) retire(id int64, hologram bool) {
+	a.removals[id] = hologram
+	if len(a.removals) >= entity.MaxTracked || !a.bed.Backlogged() {
+		a.finishRemoval(id)
+	}
+}
+func (a *actors) finishRemoval(id int64) {
+	hologram, found := a.removals[id]
+	if !found {
+		return
+	}
+	if hologram {
+		a.clearDisplay(uint64(id))
+	}
+	a.send(&packet.RemoveActor{EntityUniqueID: id})
+	delete(a.removals, id)
+}
+
 func (a *actors) move(e java.EntityMove) {
 	v := a.all[e.EntityID]
 	if v == nil || v.player {
 		return
+	}
+	if q := a.predictions[v]; q != nil {
+		q.ticks = 0
+		if q.retrieved {
+			a.reassign(v)
+			q.retrieved = false
+			v.metadata = true
+			a.dirty[v] = true
+		}
 	}
 	pos := vector(e.Pos)
 	if !e.Teleport && pos == v.motion.Position && e.Rotation.Yaw == v.motion.Yaw && e.Rotation.Pitch == v.motion.Pitch && e.HeadYaw == v.motion.HeadYaw && e.OnGround == v.ground {
@@ -292,6 +360,9 @@ func (a *actors) move(e java.EntityMove) {
 	v.motion.Position = pos
 	if v.frame != nil {
 		a.clearFrame(v, true)
+		v.metadata = true
+	}
+	if v.state.Type.Java == "minecraft:text_display" && (v.motion.Yaw != e.Rotation.Yaw || v.motion.Pitch != e.Rotation.Pitch) {
 		v.metadata = true
 	}
 	v.motion.Yaw = e.Rotation.Yaw
@@ -306,16 +377,47 @@ func (a *actors) move(e java.EntityMove) {
 func (a *actors) flush() {
 	a.gameTime++
 	a.vehicleTick()
+	a.predict()
 	if a.releaseSneak > 0 {
 		a.releaseSneak--
 		if a.releaseSneak == 0 {
 			a.forward(a.java.Input(a.lastInput))
 		}
 	}
-	// Merge body, head, and metadata changes. Limit bursts when a dense chunk appears.
+	a.flushPending(a.bed.Backlogged)
+	a.cameraTick()
+	for v := range a.dragons {
+		if a.bed.Backlogged() {
+			break
+		}
+		if v.visible {
+			a.dragonSounds(v)
+			a.dragonTick(v)
+		}
+	}
+}
+
+func (a *actors) flushPending(backlogged func() bool) {
+	// Local control and camera corrections must survive a busy send queue.
+	for _, v := range []*actor{a.local, a.mount(), a.camera.target} {
+		if a.dirty[v] {
+			a.publishActor(v)
+		}
+	}
 	budget := 360
+	for id, shape := range a.removals {
+		if budget <= 0 || backlogged() {
+			return
+		}
+		a.finishRemoval(id)
+		budget--
+		if shape {
+			budget--
+		}
+	}
+	// Leave dirty actors in place to merge further changes until there is room.
 	for v := range a.dirty {
-		if budget <= 0 {
+		if budget <= 0 || backlogged() {
 			break
 		}
 		if !v.visible || v.metadata {
@@ -338,13 +440,6 @@ func (a *actors) flush() {
 			budget -= len(v.dragon.parts)
 		}
 		a.publishActor(v)
-		v.hurt = false
-	}
-	for v := range a.dragons {
-		if v.visible {
-			a.dragonSounds(v)
-			a.dragonTick(v)
-		}
 	}
 }
 
@@ -353,14 +448,43 @@ func (a *actors) publishActor(v *actor) {
 		return
 	}
 	delete(a.dirty, v)
+	v.hurt = false
 	if v.metadata || !v.visible {
 		v.metadata = false
 		snap := v.state.Snapshot(a.context())
 		a.useFlags(v, snap.Metadata)
+		if a.camera.target != nil && (v == a.local || v == a.camera.target && a.camera.mode == 0) {
+			snap.Metadata.SetFlag(p.EntityDataKeyFlags, p.EntityDataFlagInvisible)
+		}
+		a.dispatch(&actorName{uuid: v.uuid, metadata: snap.Metadata, player: v.player})
+		if v.state.Type.Java == "minecraft:fishing_bobber" {
+			a.hookSnapshot(v, &snap)
+		}
 		snap.Metadata[p.EntityDataKeyLeashHolder] = int64(-1)
 		if v.leash != 0 {
 			snap.Metadata[p.EntityDataKeyLeashHolder] = v.leash
 			snap.Metadata.SetFlag(p.EntityDataKeyFlags, p.EntityDataFlagLeashed)
+		}
+		var shape *p.PrimitiveShape
+		if v.state.Type.Java == "minecraft:text_display" || v.state.Type.Java == "minecraft:armor_stand" {
+			var parent int64
+			var height float32
+			if m := v.vehicle; m != nil {
+				parent = m.Unique
+				height = m.state.Type.Height * m.state.Scale
+				if m.state.Baby() {
+					height *= .5
+				}
+			}
+			if a.camera.target != v || a.camera.mode != 0 {
+				shape = v.state.Hologram(snap.Metadata, v.motion, v.IDs, a.terrain.dimension, parent, height)
+			}
+			if v.state.Type.Java == "minecraft:text_display" {
+				snap.Translation = mgl32.Vec3{}
+			}
+			if shape != nil || v.state.Type.Java == "minecraft:text_display" {
+				snap.Metadata[p.EntityDataKeyName] = ""
+			}
 		}
 		if v.translation != snap.Translation {
 			v.moved = true
@@ -381,6 +505,7 @@ func (a *actors) publishActor(v *actor) {
 			if pk == nil {
 				return
 			}
+			a.finishRemoval(v.Unique)
 			v.identifier = snap.Identifier
 			if profile, ok := pk.(*packet.AddPlayer); ok {
 				if profile.Username == "" {
@@ -398,6 +523,9 @@ func (a *actors) publishActor(v *actor) {
 			v.velocity = false
 		} else {
 			a.send(&packet.SetActorData{EntityRuntimeID: v.Runtime, EntityMetadata: snap.Metadata, EntityProperties: snap.Properties})
+		}
+		if shape != nil || v.hologram {
+			a.display(v, shape)
 		}
 		if snap.HasHealth && snap.Health != v.health {
 			v.health = snap.Health
@@ -428,7 +556,7 @@ func (a *actors) publishActor(v *actor) {
 	}
 	if v.moved && v.visible && !v.player && v.frame == nil {
 		m := v.state.Type.Transform(v.motion, v.translation)
-		a.send(&packet.MoveActorDelta{EntityRuntimeID: v.Runtime, PositionX: p.Option(m.Position[0]), PositionY: p.Option(m.Position[1]), PositionZ: p.Option(m.Position[2]), RotationX: p.Option(m.Pitch), RotationY: p.Option(m.Yaw), RotationYHead: p.Option(m.HeadYaw), OnGround: v.ground, ForceMove: v.teleport, ForceMoveLocalEntity: v.teleport, Ticks: 2})
+		a.send(&packet.MoveActorDelta{EntityRuntimeID: v.Runtime, PositionX: p.Option(m.Position[0]), PositionY: p.Option(m.Position[1]), PositionZ: p.Option(m.Position[2]), RotationX: p.Option(m.Pitch), RotationY: p.Option(m.Yaw), RotationYHead: p.Option(m.HeadYaw), OnGround: v.ground, ForceMove: v.teleport, ForceMoveLocalEntity: v.teleport, Ticks: v.state.Type.Interpolation(v == a.mount())})
 	}
 	v.moved = false
 	v.teleport = false
@@ -439,6 +567,7 @@ func (a *actors) dragonTick(v *actor) {
 	positions := d.trail.Positions(v.motion.Position, v.motion.HeadYaw, v.state.DragonPhase())
 	for i, part := range d.parts {
 		if !v.visible {
+			a.finishRemoval(part.Unique)
 			a.send(part.Spawn(positions[i]))
 		} else if positions[i] != d.positions[i] {
 			a.send(&packet.MoveActorAbsolute{EntityRuntimeID: part.Runtime, Position: positions[i]})
@@ -519,4 +648,16 @@ func (a *actors) dragonSounds(v *actor) {
 	if math.Cos(old*2*math.Pi) >= -.3 && math.Cos(d.wing*2*math.Pi) < -.3 {
 		play("flap", 5)
 	}
+}
+
+func (a *actors) display(v *actor, shape *p.PrimitiveShape) {
+	v.hologram = shape != nil
+	if shape == nil {
+		a.clearDisplay(v.Runtime)
+		return
+	}
+	a.send(&packet.PrimitiveShapes{Shapes: []p.PrimitiveShape{*shape}})
+}
+func (a *actors) clearDisplay(id uint64) {
+	a.send(&packet.PrimitiveShapes{Shapes: []p.PrimitiveShape{{NetworkID: id, ExtraShapeData: &p.LastShape{}}}})
 }

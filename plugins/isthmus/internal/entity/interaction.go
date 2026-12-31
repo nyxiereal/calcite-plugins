@@ -9,11 +9,12 @@ import (
 )
 
 type Interaction struct {
-	Player         uuid.UUID
-	Sneaking, Body bool
-	Passengers     int
-	Leash          int64
-	Tags           map[string][]int32
+	Player          uuid.UUID
+	Sneaking, Body  bool
+	Passengers      int
+	Leash, GameTime int64
+	MobRider        bool
+	Tags            map[string][]int32
 }
 
 // InteractText returns the Bedrock translation key for one hand, or an empty string.
@@ -27,6 +28,9 @@ func (s *State) InteractText(in Interaction, stack items.Stack) string {
 	const prefix = "action.interact."
 	if in.Leash == 1 {
 		return prefix + "unleash"
+	}
+	if item == "lead" && in.Leash == 0 && s.canLeash(in) {
+		return prefix + "leash"
 	}
 	if s.Type.Mob() && item == "name_tag" {
 		for _, c := range stack.Added {
@@ -253,17 +257,29 @@ func (s *State) InteractText(in Interaction, stack items.Stack) string {
 	if feed {
 		return prefix + "feed"
 	}
-	if item == "lead" && in.Leash == 0 && (s.Baby() || s.hasAge() || name == "iron_golem" || name == "snow_golem" || name == "allay" || name == "squid" || name == "glow_squid") && name != "villager" && name != "wandering_trader" {
-		return prefix + "leash"
-	}
 	return ""
 }
 
-func (s *State) hasAge() bool {
-	for _, field := range s.Type.fields {
-		if field.Name == "BABY" {
-			return true
-		}
+// Calcite's Mob.can_be_leashed excludes several ageable mobs and permits some enemies.
+func (s *State) canLeash(in Interaction) bool {
+	switch s.Type.name() {
+	case "wolf":
+		until, _ := s.data["ANGER_END_TIME"].(int64)
+		return s.integer("FLAGS")&2 == 0 && until <= in.GameTime
+	case "sulfur_cube":
+		return in.Body
+	case "zombie_horse":
+		return s.integer("FLAGS")&2 != 0 || !in.MobRider
+	case "camel_husk":
+		return !in.MobRider
+	case "nautilus", "zombie_nautilus":
+		return s.integer("FLAGS")&2 == 0 && (s.Type.name() == "nautilus" || !in.MobRider)
+	case "allay", "armadillo", "axolotl", "bee", "camel", "cat", "chicken", "copper_golem",
+		"cow", "dolphin", "donkey", "fox", "frog", "glow_squid", "goat", "happy_ghast",
+		"hoglin", "horse", "iron_golem", "llama", "mooshroom", "mule", "ocelot", "parrot",
+		"pig", "polar_bear", "rabbit", "sheep", "skeleton_horse", "sniffer", "snow_golem",
+		"squid", "strider", "trader_llama", "zoglin":
+		return true
 	}
 	return false
 }

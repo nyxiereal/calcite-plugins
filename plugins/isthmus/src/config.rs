@@ -16,12 +16,13 @@ type Result<T> = std::result::Result<T, &'static str>;
 pub struct Settings {
     proxy_protocol: bool,
     global_linking: bool,
+    nether_roof_workaround: bool,
     link_file: String,
     relays: Vec<String>,
-    #[serde(rename(serialize = "MemoryLimitMiB"))]
-    memory_limit_mib: u32,
-    #[serde(rename(serialize = "MemoryCapMiB"))]
-    memory_cap_mib: u32,
+    #[serde(default, rename(serialize = "MemoryLimitMiB"))]
+    memory_limit_mib: Option<u32>,
+    #[serde(default, rename(serialize = "MemoryCapMiB"))]
+    memory_cap_mib: Option<u32>,
     bind: IpAddr,
     port: u16,
     advertised: Vec<String>,
@@ -46,10 +47,11 @@ impl Default for Settings {
         Self {
             proxy_protocol: false,
             global_linking: true,
+            nether_roof_workaround: false,
             link_file: String::new(),
             relays: Vec::new(),
-            memory_limit_mib: 512,
-            memory_cap_mib: 768,
+            memory_limit_mib: Some(512),
+            memory_cap_mib: Some(768),
             bind: IpAddr::from([127, 0, 0, 1]),
             port: 19132,
             advertised: Vec::new(),
@@ -102,8 +104,8 @@ fn properties(path: &str) -> Result<(HashMap<String, String>, bool)> {
 }
 
 impl Settings {
-    fn parse(text: &str) -> Result<Self> {
-        let s: Self = toml::from_str(text).map_err(
+    fn parse(text: &str, warn: impl FnOnce(&str)) -> Result<Self> {
+        let mut s: Self = toml::from_str(text).map_err(
             |_| "Invalid Bedrock config.toml. Check the names and types of the settings",
         )?;
         if s.unverified && !s.bind.is_loopback() {
@@ -118,9 +120,6 @@ impl Settings {
             })
         {
             return Err("Supply advertised IP addresses of the bind family for a wildcard bind");
-        }
-        if s.memory_limit_mib < 16 || s.memory_cap_mib <= s.memory_limit_mib {
-            return Err("Set memory_limit_mib to at least 16 and memory_cap_mib above it");
         }
         if s.proxy_protocol && s.relays.is_empty() {
             return Err("proxy_protocol requires trusted relays");
@@ -150,10 +149,38 @@ impl Settings {
                 "Invalid Bedrock port, TLS pair, view distance, player limit or grace period",
             );
         }
+        s.resolve_memory(warn)?;
         Ok(s)
     }
 
-    pub fn load(text: &str, warn: impl FnOnce(&str)) -> Result<(Self, String)> {
+    fn resolve_memory(&mut self, warn: impl FnOnce(&str)) -> Result<()> {
+        // Keep this calculation in sync with the legacy fallback in internal/control/process.go.
+        let limit = self.memory_limit_mib.unwrap_or_else(|| {
+            let per_player = 4 + u32::from(self.view_distance).pow(2).div_ceil(5);
+            let estimate = 128 + u32::from(self.player_limit) * per_player;
+            if estimate > 2048 && self.memory_cap_mib.is_none() {
+                warn("Bedrock view_distance and player_limit exceed the automatic 2048 MiB budget. Reduce them or set memory_limit_mib and memory_cap_mib.");
+            }
+            let target = estimate.clamp(512, 2048);
+            self.memory_cap_mib.map_or(target, |cap| target.min(cap - cap.div_ceil(3)))
+        });
+        let cap = match self.memory_cap_mib {
+            Some(cap) => cap,
+            None => limit
+                .checked_add(limit.div_ceil(2))
+                .ok_or("Bedrock memory_limit_mib is too large")?,
+        };
+        if limit < 16 || cap <= limit {
+            return Err(
+                "Set memory_limit_mib to at least 16 and memory_cap_mib above it, or use a cap of at least 24 MiB on its own",
+            );
+        }
+        self.memory_limit_mib = Some(limit);
+        self.memory_cap_mib = Some(cap);
+        Ok(())
+    }
+
+    pub fn load(text: &str, mut warn: impl FnMut(&str)) -> Result<(Self, String)> {
         let (mut p, exposed) = properties("calcite.properties")?;
         if !p
             .get("velocity-forwarding")
@@ -170,7 +197,7 @@ impl Settings {
             .remove("velocity-secret")
             .filter(|s| !s.is_empty())
             .ok_or("Bedrock requires velocity-secret in calcite.properties")?;
-        let mut s = Self::parse(text)?;
+        let mut s = Self::parse(text, warn)?;
         let (p, _) = properties("server.properties")?;
         let host = p.get("server-ip").map(String::as_str).unwrap_or("");
         let addr: IpAddr = match host {
@@ -197,9 +224,50 @@ impl Settings {
 mod tests {
     use super::*;
     #[test]
+    fn automatic_memory_and_overrides() {
+        for (text, limit, cap, warning) in [
+            ("", 512, 768, false),
+            ("player_limit=50\nview_distance=10", 1328, 1992, false),
+            ("player_limit=64\nview_distance=10", 1664, 2496, false),
+            ("player_limit=65\nview_distance=8", 1233, 1850, false),
+            ("player_limit=10000\nview_distance=32", 2048, 3072, true),
+            ("memory_limit_mib=4097", 4097, 6146, false),
+            ("memory_cap_mib=512", 341, 512, false),
+            ("memory_cap_mib=24", 16, 24, false),
+            ("memory_cap_mib=4294967295", 512, u32::MAX, false),
+            (
+                "player_limit=10000\nmemory_limit_mib=32\nmemory_cap_mib=40",
+                32,
+                40,
+                false,
+            ),
+        ] {
+            let mut warned = false;
+            let s =
+                Settings::parse(text, |line| warned = line.contains("memory_limit_mib")).unwrap();
+            assert_eq!(
+                (s.memory_limit_mib, s.memory_cap_mib, warned),
+                (Some(limit), Some(cap), warning),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn roof_workaround_is_opt_in() {
+        for (text, enabled) in [(DEFAULT, false), ("nether_roof_workaround=true", true)] {
+            let config = Settings::parse(text, |_| {}).unwrap();
+            assert_eq!(
+                serde_json::to_value(config).unwrap()["NetherRoofWorkaround"],
+                enabled
+            );
+        }
+    }
+
+    #[test]
     fn defaults_and_limits() {
         assert_eq!(
-            serde_json::to_value(Settings::parse(DEFAULT).unwrap()).unwrap(),
+            serde_json::to_value(Settings::parse(DEFAULT, |_| {}).unwrap()).unwrap(),
             serde_json::to_value(Settings::default()).unwrap()
         );
         for bad in [
@@ -211,16 +279,19 @@ mod tests {
             "player_limit=0",
             "typo=true",
             "memory_limit_mib=1",
-            "memory_cap_mib=512",
+            "memory_cap_mib=23",
+            "memory_limit_mib=0",
+            "memory_limit_mib=512\nmemory_cap_mib=512",
+            "memory_limit_mib=4294967295",
             "relays=['127.0.0.1/33']",
             "proxy_protocol=true",
             "relays=['0.0.0.0/0']",
             "relays=['::1/128']",
             "relays=['127.0.0.1/01']",
         ] {
-            assert!(Settings::parse(bad).is_err(), "{bad}");
+            assert!(Settings::parse(bad, |_| {}).is_err(), "{bad}");
         }
-        assert!(Settings::parse("proxy_protocol=true\nrelays=['10.0.0.1/32']").is_ok());
-        assert!(Settings::parse("bind='::1'\nunverified=true").is_ok());
+        assert!(Settings::parse("proxy_protocol=true\nrelays=['10.0.0.1/32']", |_| {}).is_ok());
+        assert!(Settings::parse("bind='::1'\nunverified=true", |_| {}).is_ok());
     }
 }

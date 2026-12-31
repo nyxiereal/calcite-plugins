@@ -28,8 +28,7 @@ func (s *session) waitingWorld() error {
 		}
 	}
 	if s.err == nil {
-		s.err = s.bed.Spawn()
-		s.spawned = s.err == nil
+		s.initialSpawn()
 	}
 	return s.err
 }

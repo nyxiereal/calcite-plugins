@@ -76,27 +76,69 @@ func signLine(line string, width int) string {
 			format = false
 			continue
 		}
-		switch r {
-		case '§':
+		if r == '§' {
 			format = true
-		case '!', ',', '.', ':', ';', 'i', '|', '¡':
-			width -= 2
-		case '\'', 'l', 'ì', 'í':
-			width -= 3
-		case ' ', 'I', '[', ']', 't', '×', 'ï':
-			width -= 4
-		case '"', '(', ')', '*', '<', '>', 'f', 'k', '{', '}':
-			width -= 5
-		case '@', '~', '®':
-			width -= 7
-		default:
-			width -= 6
+			continue
 		}
+		width -= glyphWidth(r)
 		if width <= 0 {
 			return line[:i]
 		}
 	}
 	return line
+}
+
+func glyphWidth(r rune) int {
+	switch r {
+	case '!', ',', '.', ':', ';', 'i', '|', '¡':
+		return 2
+	case '\'', 'l', 'ì', 'í':
+		return 3
+	case ' ', 'I', '[', ']', 't', '×', 'ï':
+		return 4
+	case '"', '(', ')', '*', '<', '>', 'f', 'k', '{', '}':
+		return 5
+	case '@', '~', '®':
+		return 7
+	default:
+		return 6
+	}
+}
+
+// WrapSign keeps explicit line breaks and moves whole words to the next line when possible.
+func WrapSign(lines [4]string, hanging bool) (out [4]string) {
+	limit := 90
+	if hanging {
+		limit = 60
+	}
+	next := 0
+	for _, line := range lines {
+		for next < len(out) {
+			width, space, end := 0, -1, len(line)
+			for i, r := range line {
+				width += glyphWidth(r)
+				if r == ' ' {
+					space = i
+				}
+				if width > limit {
+					end = i
+					break
+				}
+			}
+			if end == len(line) {
+				out[next] = line
+				next++
+				break
+			}
+			if space > 0 && next < 3 {
+				out[next], line = line[:space], line[space+1:]
+			} else {
+				out[next], line = line[:end], line[end:]
+			}
+			next++
+		}
+	}
+	return out
 }
 
 var codes = map[string]string{

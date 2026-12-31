@@ -1,6 +1,8 @@
 package session
 
 import (
+	"bytes"
+	"cmp"
 	"math"
 	"slices"
 	"strconv"
@@ -16,10 +18,24 @@ var localCommands = []string{"settings", "statistics", "advancements", "offhand"
 func init() {
 	register(func(s *session) {
 		var commands *packet.AvailableCommands
-		on(s, func(e java.Commands) {
-			commands = availableCommands(e)
-			if s.ready {
+		var operator bool
+		publish := func() {
+			operator = s.permissions.level >= 2
+			if operator {
+				s.send(operatorCommands(commands))
+			} else {
 				s.send(commands)
+			}
+		}
+		on(s, func(e java.Commands) {
+			commands = commandPacket(e, s.joined.Registries.Names)
+			if s.ready {
+				publish()
+			}
+		})
+		on(s, func(tick) {
+			if commands != nil && operator != (s.permissions.level >= 2) {
+				publish()
 			}
 		})
 		on(s, func(java.Reconfiguring) { commands = nil })
@@ -27,12 +43,15 @@ func init() {
 			if commands == nil {
 				commands = availableCommands(java.Commands{})
 			}
-			s.send(commands)
+			publish()
 		})
 	})
 }
 
 type commandBuilder struct {
+	registries    map[string][]string
+	resourceBytes int
+	skipped       map[string]bool
 	packet.AvailableCommands
 	values                  map[string]uint32
 	enums                   map[string]uint32
@@ -97,6 +116,9 @@ func (c *commandBuilder) arg(n java.CommandNode) uint32 {
 	if len(n.Literals) > 0 {
 		return c.enum(n.Literals)
 	}
+	if key := c.resource(n); key != 0 {
+		return key
+	}
 	var kind uint32
 	switch n.Parser {
 	case "minecraft:bool":
@@ -107,7 +129,7 @@ func (c *commandBuilder) arg(n java.CommandNode) uint32 {
 		kind = protocol.CommandArgTypeFloat
 	case "minecraft:entity", "minecraft:game_profile", "minecraft:score_holder":
 		kind = protocol.CommandArgTypeTarget
-	case "minecraft:vec3":
+	case "minecraft:vec3", "minecraft:column_pos":
 		kind = protocol.CommandArgTypePosition
 	case "minecraft:block_pos":
 		kind = protocol.CommandArgTypeBlockPosition
@@ -115,6 +137,10 @@ func (c *commandBuilder) arg(n java.CommandNode) uint32 {
 		kind = protocol.CommandArgTypeRawText
 	case "minecraft:operation":
 		kind = protocol.CommandArgTypeOperator
+	case "minecraft:team_color":
+		return c.enum(strings.Fields("black dark_blue dark_green dark_aqua dark_red dark_purple gold gray dark_gray blue green aqua red light_purple yellow white reset"))
+	case "minecraft:scoreboard_slot":
+		return c.enum([]string{"list", "sidebar", "below_name"})
 	case "minecraft:gamemode":
 		return c.enum([]string{"survival", "creative", "adventure", "spectator"})
 	default:
@@ -125,16 +151,22 @@ func (c *commandBuilder) arg(n java.CommandNode) uint32 {
 
 // Java has already pruned inaccessible commands. Never infer more roots from redirects.
 func availableCommands(e java.Commands) *packet.AvailableCommands {
-	c := commandBuilder{nodes: e.Nodes, values: map[string]uint32{}, enums: map[string]uint32{}}
+	return commandPacket(e, nil)
+}
+
+func commandPacket(e java.Commands, registries map[string][]string) *packet.AvailableCommands {
+	c := commandBuilder{registries: registries, skipped: map[string]bool{}, nodes: e.Nodes, values: map[string]uint32{}, enums: map[string]uint32{}}
 	local := protocol.CommandParameter{Name: "action", Type: c.enum(localCommands), Optional: true}
 	c.Commands = []protocol.Command{{
-		Name: "isthmus", Description: "Bedrock settings and player tools", AliasesOffset: math.MaxUint32,
+		Name: "isthmus", Flags: 0x80, Description: "Bedrock settings and player tools", AliasesOffset: math.MaxUint32,
 		Overloads: []protocol.CommandOverload{{Parameters: []protocol.CommandParameter{local}}},
 	}}
+	// Reserve /help even when Brigadier omits it, or Bedrock handles it locally.
+	c.Commands = append(c.Commands, protocol.Command{Name: "help", Description: commandDescriptions["help"], Flags: 0x80, AliasesOffset: math.MaxUint32, Overloads: []protocol.CommandOverload{{Parameters: []protocol.CommandParameter{{Name: "command", Optional: true, Type: protocol.CommandArgValid | protocol.CommandArgTypeRawText}}}}})
 	if e.Root < 0 || int(e.Root) >= len(e.Nodes) || e.Nodes[e.Root].Kind != 0 {
 		return &c.AvailableCommands
 	}
-	seen := map[string]bool{"isthmus": true}
+	seen := map[string]bool{"isthmus": true, "help": true}
 	for i, id := range e.Nodes[e.Root].Children {
 		if i >= 1024 || len(c.Commands) >= 256 {
 			break
@@ -151,12 +183,28 @@ func availableCommands(e java.Commands) *packet.AvailableCommands {
 			continue
 		}
 		seen[name] = true
-		cmd := protocol.Command{Name: name, Description: "/" + n.Name, AliasesOffset: math.MaxUint32}
+		cmd := protocol.Command{Name: name, Flags: 0x80, Description: cmp.Or(commandDescriptions[name], "/"+name), AliasesOffset: math.MaxUint32}
 		c.walk(&cmd, id, nil, nil)
 		if len(cmd.Overloads) == 0 {
 			cmd.Overloads = []protocol.CommandOverload{{Parameters: []protocol.CommandParameter{{Name: "arguments", Type: protocol.CommandArgValid | protocol.CommandArgTypeRawText, Optional: true}}}}
 		}
 		c.Commands = append(c.Commands, cmd)
+	}
+	if len(c.DynamicEnums) > 0 {
+		var buf bytes.Buffer
+		c.Marshal(protocol.NewWriter(&buf, 0))
+		if buf.Len() > 256<<10 {
+			c.DynamicEnums = nil
+			for _, cmd := range c.Commands {
+				for _, overload := range cmd.Overloads {
+					for j, arg := range overload.Parameters {
+						if arg.Type&protocol.CommandArgSoftEnum != 0 {
+							overload.Parameters[j].Type = protocol.CommandArgValid | protocol.CommandArgTypeString
+						}
+					}
+				}
+			}
+		}
 	}
 	return &c.AvailableCommands
 }

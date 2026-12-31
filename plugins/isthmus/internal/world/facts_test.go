@@ -111,3 +111,22 @@ func TestWithProperty(t *testing.T) {
 		t.Fatal(id, upper, open)
 	}
 }
+
+func TestPistonMovable(t *testing.T) {
+	for _, name := range []string{"obsidian", "respawn_anchor", "reinforced_deepslate", "chest", "piston_head", "oak_sign", "torch", "bedrock", "air"} {
+		id := testState(name)
+		if PistonMovable(id, true) || PistonMovable(id, false) {
+			t.Fatal(name)
+		}
+	}
+	for _, name := range []string{"stone", "slime_block", "honey_block", "piston", "sticky_piston", "oak_slab"} {
+		id := testState(name)
+		if !PistonMovable(id, true) || !PistonMovable(id, false) {
+			t.Fatal(name)
+		}
+	}
+	id := testState("white_glazed_terracotta")
+	if !PistonMovable(id, true) || PistonMovable(id, false) || PistonMovable(WithProperty(testState("piston"), "extended", "true"), true) || PistonMovable(^uint32(0), true) {
+		t.Fatal("push rules")
+	}
+}

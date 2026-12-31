@@ -20,6 +20,7 @@ func (a *actors) installVehicles() {
 	on(s, func(e java.VehicleMove) {
 		if v := a.mount(); v != nil {
 			v.motion.Position = vector(e.Pos)
+			v.motion.Velocity = [3]float32{}
 			v.motion.Yaw = e.Rotation.Yaw
 			v.motion.HeadYaw = e.Rotation.Yaw
 			v.motion.Pitch = e.Rotation.Pitch
@@ -70,6 +71,7 @@ func (a *actors) dismount(v *actor) {
 		if v.Runtime == self {
 			a.riding = false
 			a.remountTicks = 0
+			a.drive = driveInput{}
 			a.jumpLock(false)
 			mount.state.LocalRider = false
 			mount.metadata = true
@@ -172,6 +174,7 @@ func (a *actors) steer(e blockInput) {
 			if a.jumpTicks >= 10 {
 				power = 80 + 20/(a.jumpTicks-9)
 			}
+			a.drive.dash = power
 			a.forward(a.java.StartRidingJump(int32(power)))
 			a.jumpTicks = -1
 		} else if a.jumpTicks < 0 {
@@ -185,7 +188,13 @@ func (a *actors) steer(e blockInput) {
 		}
 	}
 	id, ok := e.p.ClientPredictedVehicle.Value()
-	if !ok || id != v.Unique {
+	a.drive.inputs = 0
+	if !ok {
+		a.drive.inputs = 3
+	}
+	a.drive.yaw = e.p.Yaw
+	a.drive.pitch = e.p.Pitch
+	if !ok || id != v.Unique || !boat && !v.state.Type.PowerMount() && !a.canDrive(v) {
 		return
 	}
 	rotation, ok := e.p.VehicleRotation.Value()
@@ -230,6 +239,10 @@ func (a *actors) vehicleTick() {
 	v := a.mount()
 	if v != nil {
 		a.jumpLock(v.state.LockJump())
+		if a.drive.inputs > 0 {
+			a.drive.inputs--
+			a.driveMount(v)
+		}
 		if a.remountTicks > 0 {
 			a.remountTicks--
 			if a.remountTicks == 0 {

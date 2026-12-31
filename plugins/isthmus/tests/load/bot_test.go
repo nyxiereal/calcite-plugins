@@ -26,10 +26,16 @@ type lossy struct {
 	net.PacketConn
 	n       int
 	dropped *atomic.Int64
+	pause   <-chan time.Duration
 }
 
 func (c *lossy) ReadFrom(b []byte) (int, net.Addr, error) {
 	for {
+		select {
+		case delay := <-c.pause:
+			<-time.After(delay)
+		default:
+		}
 		n, addr, err := c.PacketConn.ReadFrom(b)
 		c.n++
 		if err != nil || c.n%100 != 0 {
@@ -40,6 +46,7 @@ func (c *lossy) ReadFrom(b []byte) (int, net.Addr, error) {
 }
 
 type population struct {
+	pause                                           chan time.Duration
 	fly                                             bool
 	online, chats, inputs, chunks, centers, dropped atomic.Int64
 	joined, departed, errors                        atomic.Int64
@@ -79,8 +86,8 @@ func (pop *population) visit(ctx context.Context, id int) error {
 	if err != nil {
 		return fmt.Errorf("bind")
 	}
-	if id%10 == 9 {
-		socket = &lossy{PacketConn: socket, dropped: &pop.dropped}
+	if id%10 == 9 || pop.pause != nil && id == 4 {
+		socket = &lossy{PacketConn: socket, dropped: &pop.dropped, pause: pop.pause}
 	}
 	mux := ice.NewUDPMuxDefault(ice.UDPMuxParams{UDPConn: socket})
 	defer mux.Close()

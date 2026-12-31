@@ -235,3 +235,101 @@ func TestFrameRotation(t *testing.T) {
 	check(t, s.bed.WritePacket(&packet.InventoryTransaction{TransactionData: &p.UseItemTransactionData{ActionType: p.UseItemActionClickBlock, BlockPosition: pos, BlockFace: 2, ClickedPosition: mgl32.Vec3{.5, .5, .5}}}))
 	frame(180)
 }
+
+func TestSpectator(t *testing.T) {
+	s := start(t)
+	s.spawn("pig")
+	s.command("gamemode spectator " + s.identity.Name)
+	s.command("spectate @e[type=pig,limit=1] " + s.identity.Name)
+	s.until("spectator camera", func(pk packet.Packet) bool {
+		if e, ok := pk.(*packet.CameraInstruction); ok {
+			_, set := e.Set.Value()
+			return set
+		}
+		return false
+	})
+	s.command("kill @e[type=pig]")
+	s.until("restore player camera", func(pk packet.Packet) bool {
+		if e, ok := pk.(*packet.CameraInstruction); ok {
+			clear, _ := e.Clear.Value()
+			return clear
+		}
+		return false
+	})
+}
+
+func TestHologram(t *testing.T) {
+	s := start(t)
+	s.command("execute at " + s.identity.Name + ` run summon text_display ~ ~1 ~2 {text:"Alpha\\nBeta",billboard:"center"}`)
+	var id uint64
+	s.until("display text", func(pk packet.Packet) bool {
+		if e, ok := pk.(*packet.PrimitiveShapes); ok {
+			for _, shape := range e.Shapes {
+				if text, ok := shape.ExtraShapeData.(*p.TextShape); ok && strings.Contains(text.Text, "Alpha") && strings.Contains(text.Text, "Beta") {
+					id = shape.NetworkID
+					return true
+				}
+			}
+		}
+		return false
+	})
+	s.command("kill @e[type=text_display]")
+	s.until("clear display", func(pk packet.Packet) bool {
+		if e, ok := pk.(*packet.PrimitiveShapes); ok {
+			for _, shape := range e.Shapes {
+				_, set := shape.Type.Value()
+				if shape.NetworkID == id && !set {
+					return true
+				}
+			}
+		}
+		return false
+	})
+}
+
+func TestTouchPrompt(t *testing.T) {
+	s := start(t)
+	cow := s.spawn("cow")
+	s.command("item replace entity " + s.identity.Name + " weapon.mainhand with bucket")
+	hover := func(id uint64, expected string) {
+		check(t, s.bed.WritePacket(&packet.Interact{ActionType: packet.InteractActionMouseOverEntity, TargetEntityRuntimeID: id}))
+		s.until("interact text "+expected, func(pk packet.Packet) bool {
+			e, ok := pk.(*packet.SetActorData)
+			return ok && e.EntityRuntimeID == 1 && e.EntityMetadata[p.EntityDataKeyInteractText] == expected
+		})
+	}
+	hover(cow, "action.interact.milk")
+	hover(0, "")
+}
+
+func TestPigSteering(t *testing.T) {
+	s := start(t)
+	moves := s.javaPlayer()
+	s.until("observer", func(pk packet.Packet) bool {
+		e, ok := pk.(*packet.AddPlayer)
+		return ok && e.Username == "JavaFighter"
+	})
+	pig := s.spawnActor("pig")
+	s.command("item replace entity @e[type=pig,limit=1] saddle with saddle")
+	s.command("item replace entity " + s.identity.Name + " weapon.mainhand with carrot_on_a_stick")
+	s.command("ride " + s.identity.Name + " mount @e[type=pig,limit=1]")
+	s.until("rider", func(pk packet.Packet) bool {
+		e, ok := pk.(*packet.SetActorLink)
+		return ok && e.EntityLink.Type == p.EntityLinkRider && e.EntityLink.RiddenEntityUniqueID == pig.EntityUniqueID && e.EntityLink.RiderEntityUniqueID == 1
+	})
+	flags := p.NewInputFlags(packet.InputFlagCount)
+	flags.Set(packet.InputFlagHandledTeleport)
+	flags.Set(packet.InputFlagUp)
+	check(t, s.bed.WritePacket(&packet.PlayerAuthInput{Tick: 1, InputMode: packet.InputModeMouse, InputData: flags, Position: pig.Position}))
+	deadline := time.After(4 * time.Second)
+	for {
+		select {
+		case move := <-moves:
+			if uint64(uint32(move.EntityID))+2 == pig.EntityRuntimeID && float32(move.Pos.Z) > pig.Position[2]+.01 {
+				return
+			}
+		case <-deadline:
+			t.Fatal("Java observer did not see the saddled pig move")
+		}
+	}
+}

@@ -18,6 +18,7 @@ type State struct{ Collision, Outline, Profile, Actor, BlockID uint16 }
 type Box [6]float64
 
 type Profile struct {
+	Push                 string
 	Hardness             float32
 	Requires             bool
 	Rule                 uint16

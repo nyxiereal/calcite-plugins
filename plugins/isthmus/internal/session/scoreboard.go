@@ -13,6 +13,12 @@ import (
 	"github.com/sandertv/gophertunnel/minecraft/protocol/packet"
 )
 
+type actorName struct {
+	uuid     uuid.UUID
+	metadata p.EntityMetadata
+	player   bool
+}
+
 type scoreFormat struct {
 	kind  int32
 	value string
@@ -27,8 +33,8 @@ type scoreRow struct {
 	format         scoreFormat
 }
 type scoreTeam struct {
-	prefix, suffix string
-	color          int32
+	prefix, suffix    string
+	color, visibility int32
 }
 type shownScores struct {
 	name, title string
@@ -38,7 +44,7 @@ type listedPlayer struct {
 	Name string
 	ID   int64
 }
-type playerTag struct{ name, score string }
+type playerTag struct{ score string }
 type scoreboard struct {
 	language   text.Language
 	objectives map[string]scoreObjective
@@ -65,7 +71,9 @@ func init() {
 		b := newScoreboard(s.language)
 		on(s, b.objective)
 		on(s, b.score)
-		on(s, b.team)
+		var teamsChanged bool
+		on(s, func(e java.Team) { b.team(e); teamsChanged = true })
+		on(s, func(q *actorName) { b.actorName(q, s.bed.Identity.Name) })
 		on(s, func(e listedPlayer) {
 			if e.ID == 0 {
 				delete(b.listed, e.Name)
@@ -83,6 +91,7 @@ func init() {
 		on(s, func(e java.PlayerInfo) {
 			if e.Name != b.players[e.UUID] {
 				b.players[e.UUID] = e.Name
+				teamsChanged = true
 				b.dirty = true
 			}
 		})
@@ -109,6 +118,10 @@ func init() {
 				return
 			}
 			b.dirty = false
+			if teamsChanged {
+				s.dispatch(teamNames{&b})
+				teamsChanged = false
+			}
 			remaining := 32
 			for id, uid := range b.actors {
 				name := b.players[uid]
@@ -117,6 +130,9 @@ func init() {
 				}
 				runtime := s.runtimeID(id)
 				tag := b.tag(name)
+				if b.hidden(name, s.bed.Identity.Name) {
+					tag = playerTag{}
+				}
 				old := b.tags[runtime]
 				if old != tag {
 					if remaining == 0 {
@@ -125,9 +141,6 @@ func init() {
 					}
 					remaining--
 					meta := p.EntityMetadata{p.EntityDataKeyScore: tag.score}
-					if tag.name != old.name {
-						meta[p.EntityDataKeyName] = cmp.Or(tag.name, name)
-					}
 					s.send(&packet.SetActorData{EntityRuntimeID: runtime, EntityMetadata: meta})
 					b.tags[runtime] = tag
 				}
@@ -225,7 +238,7 @@ func (b *scoreboard) team(e java.Team) {
 		if _, ok := b.teams[e.Name]; !ok && len(b.teams) >= 256 {
 			return
 		}
-		b.teams[e.Name] = scoreTeam{text.Clip(b.language.Plain(e.Prefix), 128), text.Clip(b.language.Plain(e.Suffix), 128), e.Color}
+		b.teams[e.Name] = scoreTeam{text.Clip(b.language.Plain(e.Prefix), 128), text.Clip(b.language.Plain(e.Suffix), 128), e.Color, e.NameTags}
 	}
 	for _, name := range e.Players {
 		if len(name) > 128 {
@@ -245,6 +258,9 @@ func (b *scoreboard) name(owner string) string {
 	if !ok {
 		return owner
 	}
+	return t.display(owner)
+}
+func (t scoreTeam) display(owner string) string {
 	color := ""
 	if t.color >= 0 && t.color < 16 {
 		color = "§" + string("0123456789abcdef"[t.color])
@@ -254,9 +270,6 @@ func (b *scoreboard) name(owner string) string {
 
 func (b *scoreboard) tag(name string) playerTag {
 	var tag playerTag
-	if b.members[name] != "" {
-		tag.name = b.name(name)
-	}
 	slot := b.slots[2]
 	obj, ok := b.objectives[slot]
 	if !ok {

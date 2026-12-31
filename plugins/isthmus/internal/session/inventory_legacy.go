@@ -1,6 +1,8 @@
 package session
 
 import (
+	"slices"
+
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/items"
 	p "github.com/sandertv/gophertunnel/minecraft/protocol"
 	"github.com/sandertv/gophertunnel/minecraft/protocol/packet"
@@ -37,7 +39,7 @@ func (r *inventoryRequest) legacySlot(a p.InventoryAction) int {
 		w, index, visible := r.menu.address(n)
 		if visible && uint32(window) == w && a.InventorySlot == index {
 			old := a.OldItem
-			if old.StackNetworkID == 0 {
+			if old.StackNetworkID == 0 || slices.Contains(slot.previous[:], old.StackNetworkID) {
 				old.StackNetworkID = slot.view.StackNetworkID
 			}
 			if _, ok := r.inventory.ctx.Resolve(slot.stack, slot.view.StackNetworkID, old); ok {

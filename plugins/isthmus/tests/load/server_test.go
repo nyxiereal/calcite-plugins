@@ -65,14 +65,16 @@ func start(t *testing.T, bin, bundle, results string, normal bool) *server {
 	_, err = rand.Read(token[:])
 	check(t, err)
 	secret := fmt.Sprintf("%x", token)
+	limit := 64
 	preset := "level-type=minecraft:flat\ngenerate-structures=false"
 	if normal {
+		limit = 50
 		preset = "level-type=minecraft:normal\nlevel-seed=2259\ngamemode=creative\nallow-flight=true"
 	}
 	for name, text := range map[string]string{
 		"server.properties":           "server-ip=127.0.0.1\nserver-port=28100\nonline-mode=false\nenforce-secure-profile=false\n" + preset + "\ndifficulty=peaceful\nview-distance=10\nsimulation-distance=3\npause-when-empty-seconds=0\nmax-players=64\n",
 		"calcite.properties":          "heartbeat=false\nauto-update=off\nprofile-upload=false\nvelocity-forwarding=true\nvelocity-secret=" + secret + "\ncrash-guard=true\ncrash-keep-players=true\n",
-		"plugins/isthmus/config.toml": "bind='127.0.0.1'\nport=28101\nrelays=['127.0.0.1/32']\nview_distance=10\nplayer_limit=64\nunverified=true\nglobal_linking=false\n",
+		"plugins/isthmus/config.toml": "bind='127.0.0.1'\nport=28101\nrelays=['127.0.0.1/32']\nview_distance=10\nplayer_limit=" + strconv.Itoa(limit) + "\nunverified=true\nglobal_linking=false\n",
 		"eula.txt":                    "eula=true\n",
 	} {
 		check(t, os.WriteFile(filepath.Join(dir, name), []byte(text), 0600))

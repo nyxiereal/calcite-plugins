@@ -27,8 +27,12 @@ type movement struct {
 	*session
 	input                  java.PlayerInput
 	teleport, swim, mayFly bool
+	respawnPending         bool
 	inputMode              uint32
 	lastTick               uint64
+	rejected               int
+	lift                   float64
+	insideScaffold         bool
 }
 
 func init() {
@@ -38,23 +42,23 @@ func init() {
 		on(s, func(q *borderQuery) { q.bounds = m.bounds(q.now) })
 		on(s, m.updateBorder)
 		on(s, func(a java.Abilities) { m.mayFly, m.flying = a.MayFly, a.Flying })
-		on(s, func(p java.Position) {
-			m.teleport = s.spawned
-			m.grounded = false
-			m.fall = 0
-			if s.spawned {
-				s.send(movePlayer(self, p, p.Rotation.Yaw, true, false))
-			}
-			if p.Velocity != (model.Vec3{}) {
-				s.send(&packet.SetActorMotion{EntityRuntimeID: self, Velocity: vector(p.Velocity)})
+		on(s, func(e java.EntityFlags) {
+			if e.EntityID == s.joined.EntityID {
+				m.gliding = e.Flags&128 != 0 || e.Pose == 1
 			}
 		})
+		on(s, m.usedBlock)
+		on(s, m.correctPosition)
+		on(s, m.pushed)
 		on(s, func(v java.Velocity) {
 			if v.EntityID == s.joined.EntityID {
 				s.send(&packet.SetActorMotion{EntityRuntimeID: self, Velocity: vector(v.Velocity)})
 			}
 		})
-		on(s, func(worldReset) { *m = movement{session: s} })
+		on(s, func(r worldReset) {
+			*m = movement{session: s, respawnPending: r.RespawnInPlace}
+			s.playerState.scaffold = 0
+		})
 	})
 }
 
@@ -68,6 +72,11 @@ func movePlayer(id uint64, p java.Position, head float32, teleport, ground bool)
 }
 
 func (m *movement) position(p *packet.PlayerAuthInput) (java.Position, bool) {
+	if m.local != nil {
+		if _, sleeping := m.local.state.BedPosition(); sleeping {
+			return java.Position{}, false
+		}
+	}
 	if m.dead || p.Tick != 0 && p.Tick <= m.lastTick || p.InputMode >= packet.InputModeCount {
 		return java.Position{}, false
 	}
@@ -76,16 +85,36 @@ func (m *movement) position(p *packet.PlayerAuthInput) (java.Position, bool) {
 		return java.Position{}, false
 	}
 	f := p.InputData.Load
-	if m.teleport {
-		d := p.Position.Sub(eyes(m.pos.Pos))
-		if d.LenSqr() > 0.0001 && !f(packet.InputFlagHandledTeleport) {
+	if m.teleport && !m.riding {
+		d := p.Position.Sub(eyes(m.destination().Pos))
+		if !f(packet.InputFlagHandledTeleport) && (math.Abs(float64(d[0])) >= .1 || math.Abs(float64(d[1])) >= .1 || math.Abs(float64(d[2])) >= .1) {
+			m.rejected++
+			if m.rejected >= 20 {
+				m.sendTeleport()
+			}
 			return java.Position{}, false
 		}
-		m.teleport = false
+		if m.lift > 0 && math.Abs(float64(d[1])) < .1 {
+			v.Y = m.pos.Pos.Y
+			m.grounded = true
+		}
 	}
+	m.teleport = false
 	m.lastTick = p.Tick
 	m.inputMode = p.InputMode
 	return java.Position{Sequence: m.pos.Sequence, Pos: v, Rotation: model.Rotation{Pitch: p.Pitch, Yaw: p.Yaw}}, true
+}
+
+func (m *movement) sneak(p *packet.PlayerAuthInput) bool {
+	f := p.InputData.Load
+	if m.flying {
+		return f(packet.InputFlagDescend) || f(packet.InputFlagSneakDown)
+	}
+	// Touch clients send PersistSneak while standing. The plain Sneaking bit can stick after closing a chest.
+	if m.insideScaffold && p.InputMode == packet.InputModeTouch && f(packet.InputFlagPersistSneak) {
+		return f(packet.InputFlagDescendBlock) && f(packet.InputFlagSneakCurrentRaw)
+	}
+	return (m.input.Sneak || f(packet.InputFlagStartSneaking)) && !f(packet.InputFlagStopSneaking)
 }
 
 func (m *movement) accept(p *packet.PlayerAuthInput) {
@@ -107,28 +136,24 @@ func (m *movement) accept(p *packet.PlayerAuthInput) {
 	if f(packet.InputFlagStopSwimming) {
 		m.swim = false
 	}
-	if f(packet.InputFlagStartGliding) {
-		m.gliding = true
-	}
-	if f(packet.InputFlagStopGliding) {
-		m.gliding = false
-	}
-	if m.mayFly && (f(packet.InputFlagStartFlying) || f(packet.InputFlagStopFlying)) {
-		m.flying = f(packet.InputFlagStartFlying)
-		m.forward(m.java.SetFlying(m.flying))
-	}
+	feet := model.BlockPos{X: int32(math.Floor(m.pos.Pos.X)), Y: int32(math.Floor(m.pos.Pos.Y)), Z: int32(math.Floor(m.pos.Pos.Z))}
+	id, _ := m.block(feet)
+	standingIn := world.Info(id).Name
+	m.insideScaffold = standingIn == "minecraft:scaffolding"
+	m.flight(p, standingIn)
 	x, z := p.MoveVector[0], p.MoveVector[1]
 	input := java.PlayerInput{
 		Forward: f(packet.InputFlagUp) || z > 0.01, Backward: f(packet.InputFlagDown) || z < -0.01,
 		Left: f(packet.InputFlagLeft) || x > 0.01, Right: f(packet.InputFlagRight) || x < -0.01,
-		Sneak:  (f(packet.InputFlagSneaking) || f(packet.InputFlagStartSneaking) || f(packet.InputFlagPersistSneak)) && !f(packet.InputFlagStopSneaking),
-		Sprint: (m.swim || f(packet.InputFlagSprinting) || f(packet.InputFlagStartSprinting)) && !f(packet.InputFlagStopSprinting),
-		Jump:   f(packet.InputFlagJumping) || f(packet.InputFlagStartJumping) || f(packet.InputFlagJumpCurrentRaw) || f(packet.InputFlagAscend),
+		Sneak:  m.sneak(p),
+		Sprint: (m.swim || f(packet.InputFlagSprintDown) || f(packet.InputFlagSprinting) || f(packet.InputFlagStartSprinting)) && !f(packet.InputFlagStopSprinting),
+		Jump:   f(packet.InputFlagJumpDown) || f(packet.InputFlagAutoJumpingInWater) || f(packet.InputFlagJumping) || f(packet.InputFlagStartJumping) || f(packet.InputFlagJumpCurrentRaw) || f(packet.InputFlagAscend),
 	}
 	if input != m.input {
 		m.forward(m.java.Input(input))
 		m.input = input
 	}
+	m.scaffolding(feet)
 	m.dispatch(p)
 	m.dispatch(blockInput{p, input})
 	if m.err != nil {
@@ -140,32 +165,33 @@ func (m *movement) accept(p *packet.PlayerAuthInput) {
 		target.Pos = m.pos.Pos
 		pos = nil
 	} else {
-		resolved := m.resolve(target.Pos)
+		resolved := m.resolve(target.Pos, climbable(standingIn))
 		target.Pos, m.grounded = resolved.Pos, resolved.OnGround
 		if resolved.Correct {
-			m.send(movePlayer(self, target, target.Rotation.Yaw, true, m.grounded))
-			m.teleport = true
+			m.pos = target
+			m.sendTeleport()
 		}
 		wall = wall || resolved.Horizontal
 	}
 	m.forward(m.java.MoveAndEndTick(target.Sequence, pos, &target.Rotation, m.grounded, wall))
 	m.pos = target
-	if m.gliding && f(packet.InputFlagStartGliding) {
+	if m.gliding && f(packet.InputFlagStartGliding) && !f(packet.InputFlagStopGliding) {
 		m.forward(m.java.StartGliding())
 	}
 }
 
-func (m *movement) resolve(reported model.Vec3) collision.Result {
+func climbable(name string) bool {
+	switch name {
+	case "minecraft:ladder", "minecraft:vine", "minecraft:scaffolding", "minecraft:twisting_vines", "minecraft:twisting_vines_plant", "minecraft:weeping_vines", "minecraft:weeping_vines_plant", "minecraft:cave_vines", "minecraft:cave_vines_plant":
+		return true
+	}
+	return false
+}
+
+func (m *movement) resolve(reported model.Vec3, climb bool) collision.Result {
 	var dynamic dynamicCollisions
 	m.dispatch(&dynamic)
 	last := m.pos.Pos
-	feet := model.BlockPos{X: int32(math.Floor(last.X)), Y: int32(math.Floor(last.Y)), Z: int32(math.Floor(last.Z))}
-	id, _ := m.block(feet)
-	climb := false
-	switch world.Info(id).Name {
-	case "minecraft:ladder", "minecraft:vine", "minecraft:scaffolding", "minecraft:twisting_vines", "minecraft:twisting_vines_plant", "minecraft:weeping_vines", "minecraft:weeping_vines_plant", "minecraft:cave_vines", "minecraft:cave_vines_plant":
-		climb = true
-	}
 	in := collision.Input{
 		Border: m.bounds(time.Now()), Ground: m.grounded, Fly: m.flying, NoClip: m.joined.GameMode == 3,
 		Sneak: m.input.Sneak, Jump: m.input.Jump, Climb: climb, Crawl: m.crawl, Swim: m.swim, Glide: m.gliding,

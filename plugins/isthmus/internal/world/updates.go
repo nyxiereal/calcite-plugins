@@ -8,6 +8,14 @@ import (
 
 // DimensionID uses the skybox for custom dimensions.
 func DimensionID(dim model.Dimension) int32 {
+	id := nativeDimension(dim)
+	if id == 1 && dim.NetherRoof {
+		return 2
+	}
+	return id
+}
+
+func nativeDimension(dim model.Dimension) int32 {
 	switch dim.Name {
 	case "minecraft:overworld":
 		return 0
@@ -32,14 +40,27 @@ type bounds struct {
 }
 
 func limits(dim model.Dimension) bounds {
-	switch DimensionID(dim) {
+	switch nativeDimension(dim) {
 	case 1:
+		if dim.NetherRoof {
+			return bounds{0, 256, 8}
+		}
 		return bounds{0, 128, 8}
 	case 2:
 		return bounds{0, 256, 9}
 	default:
-		return bounds{-64, 320, 1}
+		lo, hi := dim.Overworld.MinY, dim.Overworld.MaxY
+		return bounds{max(-512, min(-64, lo)) &^ 15, min(512, max(320, hi)) &^ 15, 1}
 	}
+}
+
+// DimensionData extends only the Overworld. The client fixes its range before StartGame.
+func DimensionData(height model.HeightRange) []protocol.DimensionDefinition {
+	b := limits(model.Dimension{Overworld: height})
+	if b.minY == -64 && b.maxY == 320 {
+		return nil
+	}
+	return []protocol.DimensionDefinition{{Name: "minecraft:overworld", MinimumY: b.minY, HeightRange: b.maxY - b.minY, Generator: protocol.GeneratorVoid, DimensionType: 3, CloudHeight: 192, RenderClouds: true}}
 }
 
 func (b bounds) contains(dim model.Dimension, y int32) bool {

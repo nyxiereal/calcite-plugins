@@ -14,6 +14,7 @@ type session struct {
 	secret                   string
 	requested                int
 	forwarded, forwardPing   bool
+	manualChunkAck           bool
 	phase                    phase
 	cookies                  map[string][]byte
 	dimensions               []model.Dimension

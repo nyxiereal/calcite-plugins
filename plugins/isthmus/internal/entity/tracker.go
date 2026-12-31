@@ -198,6 +198,8 @@ func seat(m, r Rider, i, n int) mgl32.Vec3 {
 		y = -h * .5
 	}
 	switch child {
+	case "text_display":
+		return mgl32.Vec3{0, .2, 0}
 	case "allay", "vex":
 		y += .4
 	case "skeleton", "stray", "wither_skeleton":

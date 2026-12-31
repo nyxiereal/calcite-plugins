@@ -89,7 +89,11 @@ func serve(ctx context.Context, s control.Settings, b *control.Bridge) error {
 		}
 	}
 	if ctx.Err() == nil {
-		if err = os.WriteFile("updated", []byte(strconv.Itoa(os.Getpid())), 0600); err != nil {
+		updated := fmt.Sprintf("%d %d %d", os.Getpid(), debug.SetMemoryLimit(-1)>>20, b.Settings().MemoryCapMiB)
+		if err = os.WriteFile("updated.tmp", []byte(updated), 0600); err != nil {
+			return err
+		}
+		if err = os.Rename("updated.tmp", "updated"); err != nil {
 			return err
 		}
 		<-ctx.Done()

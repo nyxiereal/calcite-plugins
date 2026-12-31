@@ -17,6 +17,7 @@ import (
 //go:embed table.json.gz
 var compressed []byte
 
+var lodestoneID int32
 var table data.Table
 var javaIDs = map[string]int32{}
 
@@ -28,6 +29,12 @@ func init() {
 	defer r.Close()
 	if err = json.NewDecoder(r).Decode(&table); err != nil {
 		panic(err)
+	}
+	for _, e := range table.Registry {
+		if e.Name == "minecraft:lodestone_compass" {
+			lodestoneID = int32(e.ID)
+			break
+		}
 	}
 	for i, m := range table.Items {
 		javaIDs[m.Name] = int32(i)
@@ -45,8 +52,9 @@ type Context struct {
 	Translations                                                           map[string]string
 	// CustomModel maps a Java item and its custom model data to an installed
 	// resource pack item. The callback never sees Bedrock input.
-	CustomModel func(string, ModelData) (protocol.ItemType, bool)
-	CustomHead  func(texture string) (protocol.ItemType, bool)
+	CustomModel    func(string, ModelData) (protocol.ItemType, bool)
+	TrackLodestone func(Lodestone) int32
+	CustomHead     func(texture string) (protocol.ItemType, bool)
 }
 
 type ModelData struct {
@@ -107,10 +115,9 @@ func (c Context) base(s Stack) protocol.ItemStack {
 
 // CreativeContent is a catalogue. IDs never authorize a transaction.
 func (c Context) CreativeContent() *packet.CreativeContent {
-	p := &packet.CreativeContent{Groups: make([]protocol.CreativeGroup, len(table.Groups)), Items: make([]protocol.CreativeItem, 0, len(table.Creative))}
-	for i, g := range table.Groups {
-		p.Groups[i] = protocol.CreativeGroup{Name: g.Name, Category: g.Category}
-	}
+	p := &packet.CreativeContent{Groups: make([]protocol.CreativeGroup, 0, len(table.Groups)), Items: make([]protocol.CreativeItem, 0, len(table.Creative))}
+	// Bedrock can crash on empty groups. Add each group with its first available preset.
+	lastGroup := -1
 	for i, v := range table.Creative {
 		if _, ok := c.CreativePreset(uint32(i + 1)); !ok {
 			continue
@@ -138,11 +145,16 @@ func (c Context) CreativeContent() *packet.CreativeContent {
 				item.NBTData = map[string]any{"Fireworks": map[string]any{"Flight": byte(1), "Explosions": list}}
 			}
 		}
-		group := &p.Groups[v.Group]
-		if group.Name != "" && group.Icon.Count == 0 {
-			group.Icon = item
+		if v.Group != lastGroup {
+			g := table.Groups[v.Group]
+			group := protocol.CreativeGroup{Name: g.Name, Category: g.Category}
+			if group.Name != "" {
+				group.Icon = item
+			}
+			p.Groups = append(p.Groups, group)
+			lastGroup = v.Group
 		}
-		p.Items = append(p.Items, protocol.CreativeItem{CreativeItemNetworkID: uint32(i + 1), Item: item, GroupIndex: uint32(v.Group)})
+		p.Items = append(p.Items, protocol.CreativeItem{CreativeItemNetworkID: uint32(i + 1), Item: item, GroupIndex: uint32(len(p.Groups) - 1)})
 	}
 	return p
 }

@@ -1,11 +1,13 @@
 package session
 
 import (
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/java"
+	"github.com/sandertv/gophertunnel/minecraft/nbt"
 	"github.com/sandertv/gophertunnel/minecraft/protocol/packet"
 	"golang.org/x/time/rate"
 )
@@ -26,8 +28,15 @@ func init() {
 		on(s, func(p *packet.CommandRequest) { c.input(p.CommandLine, true) })
 		on(s, func(e java.Chat) {
 			v := chatComponent(e)
+			if p := sleepProgress(v, s.language.Plain); p != nil {
+				s.send(p)
+			}
 			if e.Overlay {
-				s.send(&packet.SetTitle{ActionType: packet.TitleActionSetActionBar, Text: s.language.Plain(v)})
+				s.dispatch(java.Title{Action: "actionbar", Text: v})
+				return
+			}
+			// Bedrock already reports a bed spawn. Respawn anchors use the same Java key.
+			if m, ok := v.(map[string]any); ok && s.pendingBed != nil && m["translate"] == "block.minecraft.set_spawn" && m["extra"] == nil {
 				return
 			}
 			if p := s.language.Message(v); p.Message != "" {
@@ -96,4 +105,33 @@ func chatComponent(e java.Chat) any {
 		args = []any{e.Target, sender, body}
 	}
 	return map[string]any{"translate": key, "with": args}
+}
+
+func sleepProgress(v any, plain func(any) string) *packet.LevelEventGeneric {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return nil
+	}
+	sleeping, total := 1, 1
+	switch m["translate"] {
+	case "sleep.players_sleeping":
+		args, _ := m["with"].([]any)
+		if len(args) != 2 {
+			return nil
+		}
+		a, errA := strconv.ParseInt(plain(args[0]), 10, 32)
+		b, errB := strconv.ParseInt(plain(args[1]), 10, 32)
+		if errA != nil || errB != nil || a < 0 || b <= 0 {
+			return nil
+		}
+		sleeping, total = int(a), int(b)
+	case "sleep.skipping_night":
+	default:
+		return nil
+	}
+	data, err := nbt.MarshalEncoding(map[string]any{"ableToSleep": int32(total), "overworldPlayerCount": int32(total), "sleepingPlayerCount": int32(sleeping)}, nbt.NetworkLittleEndian)
+	if err != nil || len(data) < 3 {
+		return nil
+	}
+	return &packet.LevelEventGeneric{EventID: packet.LevelEventSleepingPlayers, SerialisedEventData: data[2 : len(data)-1]}
 }

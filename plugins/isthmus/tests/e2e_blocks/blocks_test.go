@@ -133,8 +133,19 @@ func TestMining(t *testing.T) {
 	b.equip("diamond_pickaxe", 1)
 	b.block(other, func(id uint32) bool { return id == air })
 	b.verify("block 13 -59 3 air if block 12 -59 3 stone")
-	b.command("setblock 12 -59 3 air")
+	t.Log("continue into the next stone before the sixth tick")
+	b.command("setblock 13 -59 3 stone")
+	b.block(other, func(id uint32) bool { return id == world.NetworkID(1) })
+	startDig(pos)
+	b.until("first chip", func(pk packet.Packet) bool {
+		v, ok := pk.(*packet.LevelEvent)
+		return ok && v.EventType == packet.LevelEventParticlesCrackBlockNorth && uint32(v.EventData) == world.NetworkID(1)
+	})
+	<-time.After(210 * time.Millisecond)
+	b.send(&packet.PlayerAuthInput{Tick: 2, Position: eye, InputData: p.NewInputFlagsFromIDs(packet.InputFlagCount, []int32{packet.InputFlagPerformBlockActions}), BlockActions: p.Option([]p.PlayerBlockAction{{Action: p.PlayerActionPredictDestroyBlock, BlockPos: pos, Face: 2}, {Action: p.PlayerActionContinueDestroyBlock, BlockPos: other, Face: 2}})})
 	b.block(pos, func(id uint32) bool { return id == air })
+	b.block(other, func(id uint32) bool { return id == air })
+	b.verify("block 12 -59 3 air if block 13 -59 3 air")
 	t.Log("instant survival break")
 	b.command("setblock 12 -60 3 torch")
 	torch := p.BlockPos{12, -60, 3}
@@ -142,7 +153,6 @@ func TestMining(t *testing.T) {
 	startDig(torch)
 	b.block(torch, func(id uint32) bool { return id == air })
 	b.verify("block 12 -60 3 air")
-
 }
 
 func TestBlockActions(t *testing.T) {
@@ -180,24 +190,30 @@ func TestBlockActions(t *testing.T) {
 	b.block(door, func(id uint32) bool { closed = id; return id != air })
 	b.use(door, 2)
 	b.use(door, 2)
+	b.until("door sound", func(pk packet.Packet) bool {
+		v, ok := pk.(*packet.LevelSoundEvent)
+		return ok && v.SoundType == packet.SoundEventDoorOpen
+	})
 	b.block(door, func(id uint32) bool { return id != closed && id != air })
 	b.verify("block 12 -60 3 oak_door[open=true]")
 	t.Log("chest")
 	chest := p.BlockPos{10, -60, 2}
 	b.command("setblock 10 -60 2 chest")
 	b.block(chest, func(id uint32) bool { return id != air })
-	b.use(chest, 1)
-	var opened *packet.ContainerOpen
-	b.until("chest", func(pk packet.Packet) bool {
-		w, ok := pk.(*packet.ContainerOpen)
-		if !ok || w.ContainerPosition != chest {
-			return false
-		}
-		opened = w
-		return true
-	})
-	b.send(&packet.ContainerClose{WindowID: opened.WindowID, ContainerType: opened.ContainerType})
-	b.until("chest close", func(pk packet.Packet) bool { _, ok := pk.(*packet.ContainerClose); return ok })
+	for range 2 {
+		b.use(chest, 1)
+		var opened *packet.ContainerOpen
+		b.until("chest", func(pk packet.Packet) bool {
+			w, ok := pk.(*packet.ContainerOpen)
+			if !ok || w.ContainerPosition != chest {
+				return false
+			}
+			opened = w
+			return true
+		})
+		b.send(&packet.ContainerClose{WindowID: opened.WindowID, ContainerType: opened.ContainerType})
+		b.until("chest close", func(pk packet.Packet) bool { _, ok := pk.(*packet.ContainerClose); return ok })
+	}
 	t.Log("sneak and place with the offhand")
 	b.command("item replace entity @a weapon.offhand with gold_block")
 	var off p.ItemInstance
@@ -262,6 +278,14 @@ func TestHeldItemsAndProtection(t *testing.T) {
 	t.Log("food")
 	b.command("gamemode survival @a")
 	b.equip("golden_apple", 2)
+	// Switching to the bow midway through a server title must leave the title alone.
+	b.command("title @a times 5 100 10")
+	b.command(`title @a title "Announcement"`)
+	b.until("server title", func(pk packet.Packet) bool {
+		v, ok := pk.(*packet.SetTitle)
+		return ok && v.ActionType == packet.TitleActionSetTitle && v.Text == "Announcement"
+	})
+	b.titleVisible = true
 	b.use(p.BlockPos{}, -1)
 	b.until("apple consumed", func(pk packet.Packet) bool {
 		u, ok := pk.(*packet.InventorySlot)
@@ -283,6 +307,36 @@ func TestHeldItemsAndProtection(t *testing.T) {
 		return ok && u.EntityType == "minecraft:arrow"
 	})
 	b.verify("entity @e[type=arrow]")
+	b.command("title @a clear")
+	b.titleVisible = false
+	b.until("server title cleared", func(pk packet.Packet) bool {
+		v, ok := pk.(*packet.SetTitle)
+		if ok && v.ActionType != packet.TitleActionClear {
+			t.Fatalf("indicator interrupted server title: %v", v)
+		}
+		return ok
+	})
+	t.Log("shield, touch swing and automatic reblock")
+	b.equip("shield", 1)
+	sneak := func(tick uint64, flags ...int32) {
+		b.send(&packet.PlayerAuthInput{Tick: tick, Position: eye, InputMode: packet.InputModeTouch, InputData: p.NewInputFlagsFromIDs(packet.InputFlagCount, flags)})
+	}
+	blocking := func(want bool) {
+		b.until(fmt.Sprintf("blocking %t", want), func(pk packet.Packet) bool {
+			v, ok := pk.(*packet.SetActorData)
+			if !ok || v.EntityRuntimeID != 1 || v.EntityMetadata[p.EntityDataKeyFlagsTwo] == nil {
+				return false
+			}
+			return v.EntityMetadata.Flag(p.EntityDataKeyFlagsTwo, p.EntityDataFlagBlocking-64) == want
+		})
+	}
+	sneak(29, packet.InputFlagStartSneaking)
+	blocking(true)
+	sneak(30, packet.InputFlagMissedSwing)
+	blocking(false)
+	blocking(true)
+	sneak(31, packet.InputFlagStopSneaking)
+	blocking(false)
 	t.Log("protected break")
 	b.command("setworldspawn 12 -60 0")
 	b.command("gamemode creative @a")

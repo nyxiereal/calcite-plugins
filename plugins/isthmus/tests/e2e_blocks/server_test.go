@@ -33,9 +33,10 @@ import (
 type bot struct {
 	*testing.T
 	*minecraft.Conn
-	console io.Writer
-	lines   chan string
-	hand    p.ItemInstance
+	console      io.Writer
+	lines        chan string
+	hand         p.ItemInstance
+	titleVisible bool
 }
 
 func (b *bot) check(err error) {
@@ -165,6 +166,9 @@ func (b *bot) until(what string, accept func(packet.Packet) bool) {
 		pk, err := b.ReadPacket()
 		if err != nil {
 			b.Fatalf("waiting for %s after %T: %v", what, last, err)
+		}
+		if title, ok := pk.(*packet.SetTitle); ok && b.titleVisible {
+			b.Fatalf("unexpected title action %d %q while waiting for %s", title.ActionType, title.Text, what)
 		}
 		last = pk
 		if accept(pk) {

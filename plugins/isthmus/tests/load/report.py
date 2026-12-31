@@ -20,7 +20,8 @@ def percentile(numbers, fraction):
 
 
 def report(label, start, end):
-    samples = [v for v in bridge if start <= int(v["unix"]) - epoch <= end]
+    # The bridge starts before the first bot. Include the same bridge samples on every run.
+    samples = [v for v in bridge if start <= int(v["unix"]) - int(bridge[0]["unix"]) <= end]
     rates = [rate for stamp, rate in tps if start <= stamp - epoch <= end]
     joins = [int(v["join_ms"]) for v in events if v["event"] == "join"
              and start <= int(v["elapsed"]) <= end]
@@ -46,14 +47,21 @@ if __name__ == "__main__":
     bridge = rows("metrics.csv")
     events = rows("events.csv")
     players = rows("players.csv")
+    if len({v["pid"] for v in bridge}) > 1:
+        raise SystemExit("Bridge PID changed during the test")
+    if "peak_packets" in bridge[0]:
+        packets = max(int(v["peak_packets"]) for v in bridge)
+        size = max(int(v["peak_bytes"]) for v in bridge)
+        failures = sum(int(v["write_errors"]) for v in bridge)
+        print(f"Queue peaks {packets} packets, {size} bytes, {failures} write errors")
+    if not players:
+        raise SystemExit()
     epoch = int(players[0]["unix"]) - int(players[0]["elapsed"])
     tps = []
     for line in (directory / "calcite.log").read_text(errors="replace").splitlines():
         match = re.search(r"^(\d+) .*TPS \(5s, 10s, 1m, 5m, 15m\): [\d.-]+, ([\d.]+)", line)
         if match:
             tps.append((int(match[1]), float(match[2])))
-    if len({v["pid"] for v in bridge}) > 1:
-        raise SystemExit("Bridge PID changed during the test")
     if directory.name.startswith("terrain-"):
         report("Normal terrain, 20 players", 0, 39)
         report("Normal terrain, 50 players", 60, 179)

@@ -20,6 +20,8 @@ type bedrockRules struct {
 	window                    byte
 	listed                    map[uuid.UUID]bool
 	recipes                   map[uint32]bool
+	objectives                map[string]string
+	formID                    uint32
 }
 
 func (r *bedrockRules) write(pk packet.Packet) error {
@@ -30,7 +32,7 @@ func (r *bedrockRules) write(pk packet.Packet) error {
 func (r *bedrockRules) check(pk packet.Packet) {
 	r.t.Helper()
 	if err := r.validate(pk); err != nil {
-		r.t.Fatalf("%T: %v", pk, err)
+		r.t.Errorf("%T: %v", pk, err)
 	}
 	r.buf.Reset()
 	pk.Marshal(p.NewWriter(&r.buf, 0))
@@ -60,6 +62,23 @@ func (r *bedrockRules) validate(pk packet.Packet) error {
 		if !device(v.BuildPlatform) || !r.listed[v.UUID] {
 			return fmt.Errorf("player missing list entry or invalid platform %d", v.BuildPlatform)
 		}
+	case *packet.SetDisplayObjective:
+		// Geyser Scoreboard removes the old objective before reusing a slot.
+		if r.objectives == nil {
+			r.objectives = make(map[string]string)
+		}
+		if r.objectives[v.DisplaySlot] != "" {
+			return fmt.Errorf("replaced active scoreboard %q", v.DisplaySlot)
+		}
+		r.objectives[v.DisplaySlot] = v.ObjectiveName
+	case *packet.RemoveObjective:
+		for slot, name := range r.objectives {
+			if name == v.ObjectiveName {
+				delete(r.objectives, slot)
+			}
+		}
+	case *packet.ModalFormRequest:
+		r.formID = v.FormID
 	case *packet.CreativeContent:
 		// Geyser ItemRegistryPopulator skips empty groups.
 		groups := make([]bool, len(v.Groups))

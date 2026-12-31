@@ -5,6 +5,7 @@ import (
 
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/items"
 	p "github.com/sandertv/gophertunnel/minecraft/protocol"
+	"github.com/sandertv/gophertunnel/minecraft/protocol/packet"
 )
 
 func testInventory() *inventory {
@@ -159,4 +160,51 @@ func TestTradePreviewComponents(t *testing.T) {
 	if c.matches(&inventorySlot{stack: a}) || !c.matches(&inventorySlot{stack: b}) {
 		t.Fatal("trade result ignored components")
 	}
+}
+
+func TestCraftDestinations(t *testing.T) {
+	i := testInventory()
+	planks := testStack("oak_planks", 4)
+	i.set(&i.player[0], planks, 0)
+	i.set(&i.player[36], testStack("oak_planks", 62), 0)
+	r := i.plan(-2)
+	c := pendingCraft{times: 2, destinations: []craftDestination{{slot: 36, id: i.player[36].view.StackNetworkID, count: 2}, {slot: 37, count: 6}}}
+	if !r.finishCraft(c) || r.slots[36].Count != 64 || r.slots[37].Count != 6 || r.slots[46].Count != 0 {
+		t.Fatal("split result")
+	}
+	clicks := 0
+	for _, click := range r.clicks {
+		if click.Slot == 0 {
+			clicks++
+		}
+		if click.Input != pickup {
+			t.Fatal("unbounded crafting click")
+		}
+	}
+	if clicks != 2 {
+		t.Fatal(clicks)
+	}
+}
+
+func TestCartographyInputs(t *testing.T) {
+	i := testInventory()
+	data := i.recipePackets()[0].(*packet.CraftingData)
+	if len(data.MultiRecipes) != 4 {
+		t.Fatal(data.MultiRecipes)
+	}
+	for id := int32(0); id < 26; id++ {
+		l, ok := items.Menu(id)
+		if !ok || l.ContainerType != p.ContainerTypeCartography {
+			continue
+		}
+		c := clickPlan{layout: l, slots: make([]items.Stack, l.Len()+1)}
+		for _, name := range []string{"map", "paper", "compass", "glass_pane", "filled_map"} {
+			s := testStack(name, 1)
+			if c.accepts(0, s) != (name == "filled_map") || c.accepts(1, s) != (name == "map" || name == "paper" || name == "glass_pane") {
+				t.Fatal(name)
+			}
+		}
+		return
+	}
+	t.Fatal("missing cartography layout")
 }

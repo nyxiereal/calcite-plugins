@@ -33,7 +33,8 @@ func mapPixel(id byte) color.RGBA {
 	}
 	shade := [...]uint32{180, 220, 255, 135}[id&3]
 	channel := func(n uint) byte { return byte((mapRGB[i] >> n & 255) * shade / 255) }
-	return color.RGBA{R: channel(16), G: channel(8), B: channel(0), A: 255}
+	// gophertunnel writes these pixels blue first, while the client reads red first.
+	return color.RGBA{R: channel(0), G: channel(8), B: channel(16), A: 255}
 }
 
 func decoration(icon java.MapIcon, lang text.Language) (p.MapDecoration, bool) {

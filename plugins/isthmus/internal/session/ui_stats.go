@@ -102,6 +102,7 @@ func (l advancementLabel) render(lang text.Language, limit int) string {
 }
 
 type advancement struct {
+	parent             string
 	title, description advancementLabel
 	frame              int32
 	requirements       [][]string
@@ -126,6 +127,7 @@ func (a *advancement) update(criteria map[string]*int64) bool {
 
 func (u *ui) advancementUpdate(e java.Advancements) {
 	if e.Reset {
+		u.advancementTab = ""
 		clear(u.advancements)
 	}
 	for _, id := range e.Removed {
@@ -133,10 +135,10 @@ func (u *ui) advancementUpdate(e java.Advancements) {
 	}
 	for _, entry := range e.Added {
 		d := entry.Display
-		if d == nil || len(entry.ID) > 256 || len(entry.Requirements) > 128 || len(u.advancements) >= 1024 {
+		if d == nil || entry.ID == "" || len(entry.Parent) > 256 || len(entry.ID) > 256 || len(entry.Requirements) > 128 || len(u.advancements) >= 1024 {
 			continue
 		}
-		a := &advancement{title: u.label(d.Title, 128), description: u.label(d.Description, 256), toast: d.ShowToast, hidden: d.Hidden, frame: d.Frame}
+		a := &advancement{parent: entry.Parent, title: u.label(d.Title, 128), description: u.label(d.Description, 256), toast: d.ShowToast, hidden: d.Hidden, frame: d.Frame}
 		budget := 2048
 		for _, group := range entry.Requirements {
 			budget -= 8
@@ -167,21 +169,142 @@ func (u *ui) advancementUpdate(e java.Advancements) {
 		}
 	}
 }
+
+func (a *advancement) visible() bool { return a != nil && (!a.hidden || a.done()) }
+
+func (u *ui) selectAdvancementTab(tab java.AdvancementTab) {
+	root := tab.ID
+	if a := u.advancements[root]; !a.visible() || a.parent != "" {
+		root = ""
+	}
+	if root == u.advancementTab {
+		return
+	}
+	u.advancementTab = root
+	if u.advancementForm != 0 && u.active.id == u.advancementForm {
+		u.advancementList(root, 0)
+	}
+}
+
 func (u *ui) showAdvancements() {
-	var lines []string
-	for _, a := range u.advancements {
-		if a.hidden && !a.done() {
+	root := u.advancementTab
+	if !u.advancements[root].visible() || u.advancements[root].parent != "" {
+		root = ""
+	}
+	u.advancementList(root, 0)
+}
+
+func (u *ui) chooseTab(root string) {
+	if root != "" || u.advancementTab != "" {
+		u.forward(u.java.AdvancementTab(root))
+	}
+	u.advancementTab = root
+	u.advancementList(root, 0)
+}
+
+type advancementChoice struct{ id, title string }
+
+func (u *ui) choices(root string) []advancementChoice {
+	var choices []advancementChoice
+	for id, a := range u.advancements {
+		if !a.visible() || (a.parent == "") != (root == "") {
 			continue
 		}
-		line := fmt.Sprintf("%s §7%d/%d§r", a.title.render(u.language, 128), a.progress, len(a.requirements))
-		if a.done() {
-			line = "§a" + line
+		// A data pack can send missing parents, cycles or very long chains.
+		parent := a.parent
+		for depth := 0; parent != root && parent != "" && depth < 64; depth++ {
+			p := u.advancements[parent]
+			if p == nil {
+				break
+			}
+			parent = p.parent
 		}
-		if description := a.description.render(u.language, 256); description != "" {
-			line += "\n" + description
+		if parent != root {
+			continue
 		}
-		lines = append(lines, line)
+		title := a.title.render(u.language, 128)
+		if root != "" {
+			title += fmt.Sprintf(" §7%d/%d", a.progress, len(a.requirements))
+			if a.done() {
+				title = "§a" + title
+			}
+		}
+		choices = append(choices, advancementChoice{id, title})
 	}
-	slices.Sort(lines)
-	u.page("Advancements", "", "", lines, 0)
+	slices.SortFunc(choices, func(a, b advancementChoice) int {
+		if a.title != b.title {
+			return strings.Compare(a.title, b.title)
+		}
+		return strings.Compare(a.id, b.id)
+	})
+	return choices
+}
+
+func (u *ui) advancementList(root string, start int) {
+	title, body := "Advancements", ""
+	if root != "" {
+		a := u.advancements[root]
+		if !a.visible() {
+			u.chooseTab("")
+			return
+		}
+		title, body = a.title.render(u.language, 128), a.description.render(u.language, 256)
+	}
+	list := u.choices(root)
+	if start >= len(list) {
+		start = 0
+	}
+	end := min(len(list), start+40)
+	var labels []string
+	for _, choice := range list[start:end] {
+		labels = append(labels, choice.title)
+	}
+	if start > 0 {
+		labels = append(labels, "Previous")
+	}
+	if end < len(list) {
+		labels = append(labels, "Next")
+	}
+	if root != "" {
+		labels = append(labels, "Back")
+	}
+	if len(labels) == 0 {
+		body = "No advancements available."
+		labels = []string{"OK"}
+	}
+	closeTab := func() {
+		if root != "" {
+			u.forward(u.java.AdvancementTab(""))
+		}
+	}
+	u.simple(title, body, labels, func(i int) {
+		if i >= end-start {
+			switch labels[i] {
+			case "Previous":
+				u.advancementList(root, start-40)
+			case "Next":
+				u.advancementList(root, end)
+			case "Back":
+				u.chooseTab("")
+			}
+			return
+		}
+		id := list[start+i].id
+		a := u.advancements[id]
+		if !a.visible() {
+			u.advancementList(root, start)
+			return
+		}
+		if root == "" {
+			u.chooseTab(id)
+			return
+		}
+		detail := fmt.Sprintf("%s\n\nProgress: %d/%d", a.description.render(u.language, 256), a.progress, len(a.requirements))
+		if parent := u.advancements[a.parent]; a.parent != root && parent.visible() {
+			detail += "\nRequires: " + parent.title.render(u.language, 128)
+		}
+		u.simple(a.title.render(u.language, 128), detail, []string{"Back"}, func(int) { u.advancementList(root, start) }, closeTab)
+		u.advancementForm = u.active.id
+	}, closeTab)
+	u.advancementForm = u.active.id
 }

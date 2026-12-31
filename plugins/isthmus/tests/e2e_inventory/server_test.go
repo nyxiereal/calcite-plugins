@@ -41,6 +41,7 @@ type bot struct {
 	cursor     p.ItemInstance
 	request    int32
 	recipe     uint32
+	book       map[int32]uint32
 	screen     bool
 }
 

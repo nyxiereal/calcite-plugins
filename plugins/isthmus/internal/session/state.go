@@ -15,6 +15,49 @@ func bedrockMode(v int32) int32 {
 	return v
 }
 
+type playerPermissions struct {
+	level     byte
+	abilities java.Abilities
+}
+
+func (s *session) resendAbilities() {
+	data := abilities(self, s.permissions.abilities, s.joined.GameMode)
+	if s.permissions.level >= 2 {
+		data.PlayerPermissions = packet.PermissionLevelOperator
+		data.CommandPermissions = protocol.CommandPermissionLevelGameDirectors
+		data.Layers[0].Values |= protocol.AbilityOperatorCommands
+	}
+	s.send(&packet.UpdateAbilities{AbilityData: data})
+}
+
+func (s *session) permission(e java.EntityEvent) {
+	if e.EntityID != s.joined.EntityID || e.Event < 24 || e.Event > 28 {
+		return
+	}
+	s.permissions.level = e.Event - 24
+	s.resendAbilities()
+}
+
+func (s *session) requestGameMode(p *packet.SetPlayerGameType) {
+	// Bedrock applies menu changes before the server replies. Java owns the final mode.
+	current := bedrockMode(s.joined.GameMode)
+	s.send(&packet.SetPlayerGameType{GameType: current})
+	if s.permissions.level < 2 || current == p.GameType {
+		return
+	}
+	mode := p.GameType
+	switch mode {
+	case packet.GameTypeSurvival, packet.GameTypeCreative, packet.GameTypeAdventure:
+	case packet.GameTypeSpectator:
+		mode = 3
+	case packet.GameTypeDefault:
+		mode = 0
+	default:
+		return
+	}
+	s.forward(s.java.ChangeGameMode(mode))
+}
+
 type survival struct {
 	*session
 	respawning bool
@@ -23,12 +66,16 @@ type survival struct {
 func init() {
 	register(func(s *session) {
 		h := &survival{session: s}
+		on(s, s.permission)
+		on(s, s.requestGameMode)
+		on(s, func(java.Reconfiguring) { s.permissions = playerPermissions{} })
 		on(s, func(e java.GameMode) {
 			s.joined.GameMode = e.Mode
 			s.send(&packet.SetPlayerGameType{GameType: bedrockMode(e.Mode)})
 		})
 		on(s, func(e java.Abilities) {
-			s.send(&packet.UpdateAbilities{AbilityData: abilities(self, e, s.joined.GameMode)})
+			s.permissions.abilities = e
+			s.resendAbilities()
 		})
 		on(s, func(e java.Health) {
 			maximum := float32(20)
@@ -44,19 +91,6 @@ func init() {
 			s.send(&packet.UpdateAttributes{EntityRuntimeID: self, Attributes: []protocol.Attribute{
 				attr("player.level", float32(e.Level), 24791, 0), attr("player.experience", e.Progress, 1, 0),
 			}})
-		})
-		var day dayClock
-		on(s, func(java.Joined) { day = dayClock{} })
-		on(s, func(e java.Time) { s.send(&packet.SetTime{Time: day.update(e)}) })
-		on(s, func(e java.Weather) {
-			rain, storm := int32(packet.LevelEventStopRaining), int32(packet.LevelEventStopThunderstorm)
-			if e.Raining || e.Rain > 0 {
-				rain = packet.LevelEventStartRaining
-			}
-			if e.Thunder > 0 {
-				storm = packet.LevelEventStartThunderstorm
-			}
-			s.send(&packet.LevelEvent{EventType: rain, EventData: int32(e.Rain * 65535)}, &packet.LevelEvent{EventType: storm, EventData: int32(e.Thunder * 65535)})
 		})
 		on(s, func(e java.Death) {
 			if e.EntityID != s.joined.EntityID {
@@ -114,28 +148,6 @@ func abilities(id int64, a java.Abilities, mode int32) protocol.AbilityData {
 		flags |= protocol.AbilityInstantBuild
 	}
 	return protocol.AbilityData{EntityUniqueID: id, PlayerPermissions: packet.PermissionLevelMember, Layers: []protocol.AbilityLayer{{Type: protocol.AbilityLayerTypeBase, Abilities: protocol.AbilityCount - 1, Values: flags, FlySpeed: a.FlyingSpeed, WalkSpeed: a.WalkingSpeed, VerticalFlySpeed: 1}}}
-}
-
-// dayClock follows the overworld's clock. Java sends a clock only when it changes, and just the
-// world's age in between.
-type dayClock struct {
-	age, ticks int64
-	rate       float64
-	known      bool
-}
-
-func (c *dayClock) update(e java.Time) int32 {
-	for i, clock := range e.Clocks {
-		if clock.Name == "minecraft:overworld" || clock.Name == "" && i == 0 {
-			*c = dayClock{e.GameTime, clock.Ticks, float64(clock.Rate), true}
-			break
-		}
-	}
-	ticks := e.GameTime
-	if c.known {
-		ticks = c.ticks + int64(float64(e.GameTime-c.age)*c.rate)
-	}
-	return int32((ticks%24000 + 24000) % 24000)
 }
 
 func healthAttribute(health, maximum float32, player bool) protocol.Attribute {

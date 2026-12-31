@@ -33,6 +33,7 @@ func inReach(eye model.Vec3, p model.BlockPos, reach float64) bool {
 type blockActions struct {
 	*session
 	swings                             swingQueue
+	sounds                             []pendingSound
 	seq                                int32
 	predictions                        map[model.BlockPos]int32
 	budget                             int
@@ -90,6 +91,7 @@ func init() {
 		on(s, func(e java.BlockAck) { a.ack(e.Sequence) })
 		on(s, func(e java.Blocks) {
 			for _, c := range e.Changes {
+				a.confirmSound(c)
 				delete(a.predictions, c.Pos)
 				if a.dig != nil && a.dig.pos == c.Pos && a.dig.state != c.State {
 					a.endDig(false)
@@ -145,9 +147,12 @@ func init() {
 				a.action(p.ActionType, p.BlockPosition, p.BlockFace)
 			}
 		})
+		on(s, func(e blockUsed) { a.rememberSound(e.hit, e.state, e.hand) })
 		on(s, a.transaction)
+		on(s, func(inventoryClosed) { a.lastUse = nil })
 		on(s, a.updateUse)
 		on(s, a.cooldown)
+		a.listenSounds()
 		on(s, a.swing)
 		on(s, a.miningEffect)
 		on(s, a.otherBreak)
@@ -175,7 +180,7 @@ func (a *blockActions) target(p model.BlockPos) (uint32, bool) {
 			reach = 6
 		}
 	}
-	if a.dead || !inReach(a.eye(), p, reach) {
+	if a.dead || !inReach(a.eye(), p, reach) || !a.insideBorder(p) {
 		return 0, false
 	}
 	return a.block(p)
@@ -202,6 +207,7 @@ func adjacent(pos model.BlockPos, face int32) model.BlockPos {
 func (a *blockActions) next() int32 {
 	if a.seq == math.MaxInt32 {
 		clear(a.predictions)
+		a.sounds = nil
 		a.seq = 0
 	}
 	a.seq++
@@ -219,6 +225,9 @@ func (a *blockActions) predict(p model.BlockPos) {
 func (a *blockActions) ack(seq int32) {
 	if seq > a.seq {
 		return
+	}
+	for len(a.sounds) > 0 && a.sounds[0].seq <= seq {
+		a.sounds = a.sounds[1:]
 	}
 	for p, n := range a.predictions {
 		if n <= seq {
@@ -257,7 +266,7 @@ func (a *blockActions) continueBridge() {
 	a.bridge = nil
 	dest := adjacent(b.pos, b.face)
 	id, ok := a.target(b.pos)
-	if !ok || id == 0 || b.support != 0 && b.support != world.NetworkID(id) || a.heldSlot() != b.slot || a.held(b.hand == 1).ID != b.item || a.dig != nil {
+	if !ok || !a.insideBorder(dest) || id == 0 || b.support != 0 && b.support != world.NetworkID(id) || a.heldSlot() != b.slot || a.held(b.hand == 1).ID != b.item || a.dig != nil {
 		a.restore(dest)
 		return
 	}

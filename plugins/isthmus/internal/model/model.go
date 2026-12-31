@@ -35,10 +35,14 @@ type Identity struct {
 }
 
 // Dimension describes the Java dimension a player is in.
+type HeightRange struct{ MinY, MaxY int32 }
+
 type Dimension struct {
-	Name   string // such as "minecraft:overworld"
-	MinY   int32
-	Height int32
+	Overworld  HeightRange // Bounds agreed before Bedrock StartGame. MaxY is exclusive.
+	NetherRoof bool        // Map Nether terrain to the Bedrock End so Y 128 through 255 are available.
+	Name       string      // such as "minecraft:overworld"
+	MinY       int32
+	Height     int32
 	// Skybox is the dimension type's skybox: "overworld", "none" (as in the Nether) or "end". Empty if unknown.
 	Skybox string
 }
@@ -82,8 +86,9 @@ type JukeboxSong struct {
 // Registries holds what Java's configuration phase says about the IDs in a Column. Block state IDs are
 // fixed by the Java version, biome IDs are not.
 type Registries struct {
-	Jukebox []JukeboxSong
-	Biomes  []string // name by ID
+	Overworld HeightRange // Union of Java dimension types with an Overworld sky.
+	Jukebox   []JukeboxSong
+	Biomes    []string // name by ID
 	// Names lists every synchronised registry's entries by ID, such as Names["minecraft:cat_variant"].
 	Names map[string][]string
 	// Tags holds registry IDs by registry and tag, such as Tags["minecraft:block"]["minecraft:logs"].

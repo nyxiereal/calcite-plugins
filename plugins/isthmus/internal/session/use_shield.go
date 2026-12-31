@@ -3,7 +3,6 @@ package session
 import (
 	"strings"
 
-	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/entity"
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/items"
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/java"
 	p "github.com/sandertv/gophertunnel/minecraft/protocol"
@@ -25,11 +24,7 @@ func (a *actors) useFlags(v *actor, meta p.EntityMetadata) {
 	}
 	var held p.ItemStack
 	if v.Runtime == self {
-		slot := 36 + a.heldSlot()
-		if hand == entity.OffHand {
-			slot = 45
-		}
-		held = a.inventory.player[slot].view.Stack
+		held = a.handView(byte(hand))
 	} else if v.equipment != nil {
 		held = v.equipment[hand].Stack
 	}

@@ -15,6 +15,10 @@ func TestContainers(t *testing.T) {
 	b := start(t)
 	b.command("tp @a 12.5 -60 0.5 0 0")
 	b.until("teleport", func(pk packet.Packet) bool { v, ok := pk.(*packet.MovePlayer); return ok && v.Position[0] == 12.5 })
+	b.command("item replace entity @a hotbar.7 with map")
+	b.waitSlot(7, "map", 1)
+	b.send(&packet.InventoryTransaction{TransactionData: &p.UseItemTransactionData{ActionType: p.UseItemActionClickAir, HotBarSlot: 7, HeldItem: b.slots[7], Position: b.GameData().PlayerPosition}})
+	b.waitSlot(7, "filled_map", 1)
 	for n, tc := range []struct {
 		name string
 		kind byte
@@ -62,6 +66,33 @@ func TestContainers(t *testing.T) {
 			})
 		}
 		switch tc.kind {
+		case p.ContainerTypeFurnace:
+			b.command("item replace entity @a hotbar.6 with iron_ingot 60")
+			b.waitSlot(6, "iron_ingot", 60)
+			b.command("item replace block %d -60 2 container.2 with iron_ingot 20", x)
+			var src p.StackRequestSlotInfo
+			b.until("smelted ingots", func(pk packet.Packet) bool {
+				b.apply(pk)
+				v, ok := pk.(*packet.InventorySlot)
+				if !ok || v.WindowID != uint32(window) || v.Slot != 2 || v.NewItem.Stack.Count != 20 {
+					return false
+				}
+				src = p.StackRequestSlotInfo{Container: p.FullContainerName{ContainerID: p.ContainerFurnaceResult}, Slot: 2, StackNetworkID: v.NewItem.StackNetworkID}
+				return true
+			})
+			first, second := &p.PlaceStackRequestAction{}, &p.PlaceStackRequestAction{}
+			first.Source, first.Destination, first.Count = src, b.ref(6), 4
+			second.Source, second.Destination, second.Count = src, b.ref(8), 16
+			second.Source.StackNetworkID = b.request - 2
+			b.act(true, first, second)
+			b.verify("items entity @p hotbar.6 iron_ingot[count=64] if items entity @p hotbar.8 iron_ingot[count=16] unless items block 12 -60 2 container.2 iron_ingot")
+		case p.ContainerTypeCartography:
+			a := &p.PlaceStackRequestAction{}
+			a.Source, a.Destination, a.Count = b.ref(7), p.StackRequestSlotInfo{Container: p.FullContainerName{ContainerID: p.ContainerCartographyInput}, Slot: 12}, 1
+			b.act(true, a)
+			b.input("paper", "paper", 1, p.ContainerCartographyAdditional, 13)
+			b.act(true, &p.CraftRecipeOptionalStackRequestAction{}, b.takeOutput(5, 1))
+			b.verify("items entity @p hotbar.5 filled_map[map_id=1] unless items entity @p hotbar.1 paper")
 		case p.ContainerTypeGrindstone:
 			b.input("iron_sword[enchantments={sharpness:1}]", "iron_sword", 0, p.ContainerGrindstoneInput, 16)
 			b.act(true, &p.CraftGrindstoneRecipeStackRequestAction{NumberOfCrafts: 1}, b.takeOutput(2, 1))
@@ -174,6 +205,9 @@ func TestTemporaryChest(t *testing.T) {
 				pos = v.Position
 			}
 		case *packet.NetworkStackLatency:
+			if v.Timestamp >= 0 {
+				return false
+			}
 			if !v.NeedsResponse || pos == (p.BlockPos{}) {
 				t.Fatal("latency before fake chest")
 			}

@@ -107,7 +107,12 @@ func TestCrackRate(t *testing.T) {
 func TestDigEffects(t *testing.T) {
 	a := testBlocks()
 	var events []*packet.LevelEvent
-	a.writePacket = func(pk packet.Packet) error { events = append(events, pk.(*packet.LevelEvent)); return nil }
+	rules := bedrockRules{t: t}
+	a.writePacket = func(pk packet.Packet) error {
+		rules.check(pk)
+		events = append(events, pk.(*packet.LevelEvent))
+		return nil
+	}
 	for face := range byte(6) {
 		d := &excavation{state: 1, face: face, pos: model.BlockPos{Y: 3}}
 		a.destroyEffects(d)

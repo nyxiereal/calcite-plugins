@@ -1,4 +1,4 @@
-The entity and effects packages adapt entity identifiers, offsets, entity property schemas, variant and event mappings, seat and painting placement, emote forwarding, interaction prompts, dragon sounds, projectile motion and vehicle behaviour, and particle conversions from Geyser. The sound and particle tables use Geyser mappings/sounds.json and mappings/particles.json. Level events use mappings/effects.json.
+The entity and effects packages adapt entity identifiers, offsets, entity property schemas, variant and event mappings, seat and painting placement, emote forwarding, interaction prompts, dragon sounds, projectile motion, vehicle behaviour, spectator camera controls, text display transforms and particle conversions from Geyser. The sound and particle tables use Geyser mappings/sounds.json and mappings/particles.json. Level events use mappings/effects.json.
 
 The MIT License
 

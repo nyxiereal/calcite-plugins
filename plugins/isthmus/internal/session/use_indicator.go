@@ -3,22 +3,22 @@ package session
 import (
 	"strings"
 
-	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/java"
 	"github.com/sandertv/gophertunnel/minecraft/protocol/packet"
 )
 
 type attackIndicator struct {
-	mode            int
-	speed           float32
-	held            int32
-	age             int
-	active, visible bool
-	times           packet.SetTitle
+	mode                       int
+	speed                      float32
+	held                       int32
+	age                        int
+	active, visible            bool
+	times                      packet.SetTitle
+	titleTicks, actionBarTicks int64
 }
 
 func (u *ui) installIndicator() {
 	reset := func(worldReset) {
-		u.charge = attackIndicator{mode: u.charge.mode, speed: 4, held: -1, times: packet.SetTitle{ActionType: packet.TitleActionSetDurations, FadeInDuration: 10, RemainDuration: 70, FadeOutDuration: 20}}
+		u.charge = attackIndicator{mode: u.charge.mode, speed: 4, held: -1, times: defaultTitleTimes()}
 	}
 	reset(worldReset{})
 	on(u.session, reset)
@@ -32,21 +32,16 @@ func (u *ui) installIndicator() {
 		u.charge.held = id
 	})
 	on(u.session, func(tick) { u.drawIndicator() })
-	on(u.session, func(e java.Title) {
-		// A server title always takes priority, including during a swing.
-		u.clearIndicator()
-		switch e.Action {
-		case "times":
-			u.charge.times = *u.titlePacket(e)
-		case "reset":
-			u.charge.times = packet.SetTitle{ActionType: packet.TitleActionSetDurations, FadeInDuration: 10, RemainDuration: 70, FadeOutDuration: 20}
-		}
-	})
+	on(u.session, u.serverTitle)
 }
 
 func (u *ui) clearIndicator() {
+	u.charge.active = false
+	u.hideIndicator()
+}
+
+func (u *ui) hideIndicator() {
 	c := &u.charge
-	c.active = false
 	if !c.visible {
 		return
 	}
@@ -61,6 +56,11 @@ func (u *ui) clearIndicator() {
 
 func (u *ui) drawIndicator() {
 	c := &u.charge
+	hidden := c.titleTicks > 0 || c.actionBarTicks > 0
+	if hidden {
+		c.titleTicks = max(0, c.titleTicks-1)
+		c.actionBarTicks = max(0, c.actionBarTicks-1)
+	}
 	if !c.active {
 		return
 	}
@@ -69,7 +69,11 @@ func (u *ui) drawIndicator() {
 		u.clearIndicator()
 		return
 	}
+	// A swing still charges behind a message. Never replay a completed charge.
 	c.age++
+	if hidden {
+		return
+	}
 	n := int(charge * 10)
 	t := &packet.SetTitle{ActionType: packet.TitleActionSetSubtitle, Text: "§8" + strings.Repeat("˙", n) + "§7" + strings.Repeat("˙", 10-n)}
 	if c.mode == 1 {

@@ -217,7 +217,11 @@ func FuzzMetadata(f *testing.F) {
 		s := typ.NewState(0)
 		if s.Apply(b) == nil {
 			v := s.Snapshot(Context{})
-			p.NewWriter(new(bytes.Buffer), 0).EntityMetadata(&v.Metadata)
+			w := p.NewWriter(new(bytes.Buffer), 0)
+			w.EntityMetadata(&v.Metadata)
+			if shape := s.Hologram(v.Metadata, Motion{}, IDs{Runtime: 42, Unique: 42}, 0, 0, 0); shape != nil {
+				shape.Marshal(w)
+			}
 		}
 	})
 }

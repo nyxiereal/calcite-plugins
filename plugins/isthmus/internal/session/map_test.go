@@ -20,7 +20,7 @@ func TestMapPatches(t *testing.T) {
 	pk := img.packet(0, 0)
 	pixels, _ := pk.Pixels.Value()
 	icons, _ := pk.Decorations.Value()
-	if len(pixels) != 16384 || pixels[129] != (color.RGBA{R: 255, A: 255}) || pixels[0].A != 0 || len(icons) != 1 || icons[0].X != 255 {
+	if len(pixels) != 16384 || pixels[129] != (color.RGBA{B: 255, A: 255}) || pixels[0].A != 0 || len(icons) != 1 || icons[0].X != 255 {
 		t.Fatal("map image or icon")
 	}
 	apply(java.MapData{X: 0, Y: 1, Width: 1, Height: 1, Colors: []byte{0}})
@@ -28,7 +28,7 @@ func TestMapPatches(t *testing.T) {
 	pk = img.packet(0, 0)
 	pixels, _ = pk.Pixels.Value()
 	icons, _ = pk.Decorations.Value()
-	if len(pixels) != 3 || pixels[1].R != 255 || pixels[2].B != 255 || len(icons) != 0 || img.updated {
+	if len(pixels) != 3 || pixels[1].B != 255 || pixels[2].R != 255 || len(icons) != 0 || img.updated {
 		t.Fatal("patch or icon clear")
 	}
 	for i := range int32(70) {

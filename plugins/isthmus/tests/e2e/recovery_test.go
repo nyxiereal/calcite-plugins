@@ -190,14 +190,14 @@ func TestRecovery(t *testing.T) {
 	pos := a.GameData().PlayerPosition
 	pos[0] += 0.25
 	sneak := input(a.GameData().PlayerPosition, 1)
-	sneak.InputData.Set(packet.InputFlagSneaking)
+	sneak.InputData.Set(packet.InputFlagStartSneaking)
 	a.write(sneak)
 	until(b, func(p *packet.SetActorData) bool {
 		return p.EntityRuntimeID == aID && p.EntityMetadata.Flag(protocol.EntityDataKeyFlags, protocol.EntityDataFlagSneaking)
 	})
 	event(t, o, func(e java.EntityFlags) bool { return e.Flags&2 != 0 || e.Pose == 5 })
 	first := input(pos, 2)
-	first.InputData.Set(packet.InputFlagSneaking)
+	first.InputData.Set(packet.InputFlagStopSneaking)
 	a.write(first)
 	until(b, func(p *packet.MovePlayer) bool { return p.EntityRuntimeID == aID && p.Position[0] == pos[0] })
 	event(t, o, func(e java.PlayerMove) bool { return math.Abs(e.Pos.X-float64(pos[0])) < 0.01 })
@@ -249,14 +249,43 @@ func TestRecovery(t *testing.T) {
 	s.command("kill .IsthmusOne")
 	until(a, func(p *packet.Respawn) bool { return p.State == packet.RespawnStateSearchingForSpawn })
 	a.write(&packet.Respawn{EntityRuntimeID: 1, State: packet.RespawnStateClientReadyToSpawn})
-	until(a, func(p *packet.Respawn) bool { return p.State == packet.RespawnStateReadyToSpawn })
+	until(a, func(pk packet.Packet) bool {
+		switch p := pk.(type) {
+		case *packet.ChangeDimension:
+			t.Fatal("changed dimension after same-world death")
+		case *packet.Respawn:
+			return p.State == packet.RespawnStateReadyToSpawn
+		}
+		return false
+	})
+	move := until(a, func(p *packet.MovePlayer) bool { return p.EntityRuntimeID == 1 })
+	if move.Mode != packet.MoveModeReset {
+		t.Fatalf("expected respawn move, got mode %d", move.Mode)
+	}
+	a.write(&packet.PlayerAction{EntityRuntimeID: 1, ActionType: protocol.PlayerActionRespawn})
+	until(a, func(p *packet.ActorEvent) bool {
+		return p.EntityRuntimeID == 1 && p.EventType == packet.ActorEventSpawnAlive
+	})
+	until(a, func(p *packet.UpdateAttributes) bool { return p.EntityRuntimeID == 1 && len(p.Attributes) > 0 })
+	until(a, func(p *packet.SetActorData) bool {
+		return p.EntityRuntimeID == 1 && p.EntityMetadata[protocol.EntityDataKeyHeight] != nil
+	})
 	say("after respawn")
+	// Dimension changes start with placeholder columns. Wait for playable terrain
+	// before teleporting again or sending chat.
+	loaded := func() {
+		until(a, func(p *packet.PlayStatus) bool { return p.Status == packet.PlayStatusPlayerSpawn })
+		a.write(&packet.PlayerAction{ActionType: protocol.PlayerActionDimensionChangeDone, EntityRuntimeID: 1})
+		until(a, func(p *packet.PlayStatus) bool { return p.Status == packet.PlayStatusPlayerSpawn })
+	}
 	s.command("execute in minecraft:the_nether run tp .IsthmusOne 0.5 90 0.5")
 	until(a, func(p *packet.ChangeDimension) bool { return p.Dimension == 1 })
 	until(a, func(p *packet.LevelChunk) bool { return p.Dimension == 1 })
+	loaded()
 	s.command("execute in minecraft:overworld run tp .IsthmusOne 0.5 -60 0.5")
 	until(a, func(p *packet.ChangeDimension) bool { return p.Dimension == 0 })
 	until(a, func(p *packet.LevelChunk) bool { return p.Dimension == 0 })
+	loaded()
 	say("after dimensions")
 	s.command("kick .IsthmusTwo test-kick")
 	check(t, b.SetReadDeadline(time.Now().Add(5*time.Second)))

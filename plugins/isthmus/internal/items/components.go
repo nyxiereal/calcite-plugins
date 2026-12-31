@@ -7,6 +7,14 @@ type holderSet struct {
 	tag string
 	ids []int32
 }
+type Lodestone struct {
+	Dimension string
+	X, Y, Z   int32
+}
+type tracker struct {
+	target  Lodestone
+	tracked bool
+}
 type holder struct {
 	id   int32
 	name string
@@ -485,11 +493,16 @@ func (r *reader) component(name string, d int) any {
 		}
 		return m
 	case "lodestone_tracker":
+		var t tracker
 		if r.flag() {
-			r.str()
-			r.take(8)
+			t.target.Dimension = r.str()
+			packed := int64(r.i32())<<32 | int64(uint32(r.i32()))
+			t.target.X = int32(packed >> 38)
+			t.target.Y = int32(packed << 52 >> 52)
+			t.target.Z = int32(packed << 26 >> 38)
 		}
-		r.flag()
+		t.tracked = r.flag()
+		return t
 	case "firework_explosion":
 		return r.explosion()
 	case "fireworks":

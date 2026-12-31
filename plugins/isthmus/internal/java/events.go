@@ -17,13 +17,13 @@ type DeathLocation struct {
 // Joined also starts a fresh play session after Reconfiguring. Replace the old
 // entity ID and registries, and call PlayerLoaded again once terrain is ready.
 type Joined struct {
-	LastDeath              *DeathLocation
-	ReducedDebug           bool
-	Sequence               uint64
-	EntityID               int32
-	Dimension              model.Dimension
-	Registries             model.Registries
-	GameMode, ViewDistance int32
+	LastDeath                      *DeathLocation
+	ReducedDebug, ImmediateRespawn bool
+	Sequence                       uint64
+	EntityID                       int32
+	Dimension                      model.Dimension
+	Registries                     model.Registries
+	GameMode, ViewDistance         int32
 }
 type Respawn struct {
 	LastDeath *DeathLocation

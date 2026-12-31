@@ -80,8 +80,11 @@ func (a *blockActions) shield(sneak bool) {
 	}
 	for hand := range byte(2) {
 		if s := a.held(hand == 1); items.JavaName(s.ID) == "minecraft:shield" {
-			a.air(hand, s, a.pos.Rotation)
-			a.using.shield = true
+			if id, ok := a.block(cellAt(vector(a.pos.Pos))); ok && world.Info(id).Name == "minecraft:scaffolding" {
+				return
+			}
+			a.forward(a.java.UseItem(int32(hand), a.next(), a.pos.Rotation))
+			a.using = activeUse{item: s.ID, hand: hand, slot: a.heldSlot(), shield: true}
 			return
 		}
 	}
@@ -107,6 +110,22 @@ func (a *blockActions) duplicate(key interaction, held bool) bool {
 	}
 	a.lastUse = &key
 	return false
+}
+
+func (s *session) handView(hand byte) p.ItemStack {
+	if hand == 1 {
+		return s.inventory.player[45].view.Stack
+	}
+	return s.inventory.player[36+s.heldSlot()].view.Stack
+}
+
+func staleCrossbow(actual, reported p.ItemStack) bool {
+	if actual.NBTData["chargedItem"] == nil {
+		return false
+	}
+	loaded, _ := reported.NBTData["chargedItem"].(map[string]any)
+	count, _ := loaded["Count"].(byte)
+	return count == 0
 }
 
 func (a *blockActions) use(u p.UseItemTransactionData, rot model.Rotation) {
@@ -153,11 +172,15 @@ func (a *blockActions) use(u p.UseItemTransactionData, rot model.Rotation) {
 	}
 	actual := a.inventory.player[slot]
 	// A delayed click must not use a new item in the same slot.
-	if actual.view.Stack.ItemType != u.HeldItem.Stack.ItemType || u.HeldItem.StackNetworkID != 0 && actual.view.StackNetworkID != u.HeldItem.StackNetworkID {
+	if staleCrossbow(actual.view.Stack, u.HeldItem.Stack) || actual.view.Stack.ItemType != u.HeldItem.Stack.ItemType || u.HeldItem.StackNetworkID != 0 && actual.view.StackNetworkID != u.HeldItem.StackNetworkID {
 		a.inventory.sendSlot(&a.inventory.own, int(slot))
 		if key.face >= 0 {
 			a.restore(adjacent(pos, key.face))
 		}
+		return
+	}
+	// Shields are raised by sneak input. Treating a tap as use can leave one raised indefinitely.
+	if key.face < 0 && items.JavaName(actual.stack.ID) == "minecraft:shield" {
 		return
 	}
 	if a.duplicate(key, u.TriggerType == p.TriggerTypeSimulationTick) {
@@ -171,7 +194,7 @@ func (a *blockActions) use(u p.UseItemTransactionData, rot model.Rotation) {
 		return
 	}
 	if key.face < 0 {
-		if a.using.item != 0 && u.TriggerType == p.TriggerTypeSimulationTick || items.JavaName(actual.stack.ID) == "minecraft:shield" && a.sneaking {
+		if a.using.item != 0 && u.TriggerType == p.TriggerTypeSimulationTick {
 			return
 		}
 		a.air(u.Hand, actual.stack, rot)
@@ -183,6 +206,10 @@ func (a *blockActions) use(u p.UseItemTransactionData, rot model.Rotation) {
 		return
 	}
 	dest := adjacent(pos, u.BlockFace)
+	if actual.view.Stack.BlockRuntimeID != 0 && !a.insideBorder(dest) && (!world.Info(state).ConsumesClick || a.sneaking) {
+		a.restore(dest)
+		return
+	}
 	if _, ok := a.block(dest); !ok && dest.Y == pos.Y {
 		return
 	}
@@ -206,6 +233,9 @@ func (a *blockActions) use(u p.UseItemTransactionData, rot model.Rotation) {
 	a.inventory.lastBlock = u.BlockPosition
 	if rayUse(name, info, a.sneaking) {
 		a.air(u.Hand, actual.stack, aim(eye, hit))
+		if strings.HasSuffix(name, "bucket") {
+			a.rememberSound(hit, state, int32(u.Hand))
+		}
 		if u.ClientPrediction == p.ClientPredictionSuccess {
 			switch {
 			case name == "minecraft:bucket":
@@ -253,14 +283,22 @@ func (a *blockActions) air(hand byte, stack items.Stack, rot model.Rotation) {
 	}
 	a.endDig(false)
 	a.forward(a.java.UseItem(int32(hand), a.next(), rot))
-	if continuous(items.JavaName(stack.ID)) {
+	name := items.JavaName(stack.ID)
+	if name == "minecraft:goat_horn" {
+		a.horn(hand)
+	}
+	if name == "minecraft:crossbow" && a.handView(hand).NBTData["chargedItem"] != nil {
+		a.using = activeUse{}
+		return
+	}
+	if continuous(name) {
 		a.using = activeUse{item: stack.ID, hand: hand, slot: a.heldSlot()}
 	}
 }
 
 func continuous(name string) bool {
 	switch name {
-	case "minecraft:bow", "minecraft:crossbow", "minecraft:trident", "minecraft:shield", "minecraft:spyglass", "minecraft:goat_horn", "minecraft:brush", "minecraft:potion", "minecraft:milk_bucket":
+	case "minecraft:bow", "minecraft:crossbow", "minecraft:trident", "minecraft:spyglass", "minecraft:goat_horn", "minecraft:brush", "minecraft:potion", "minecraft:milk_bucket":
 		return true
 	}
 	v, _ := dragonfly.ItemByName(name, 0)
@@ -273,7 +311,7 @@ func (a *blockActions) startUsing(rot model.Rotation) {
 		return
 	}
 	stack := a.held(false)
-	if !continuous(items.JavaName(stack.ID)) || a.duplicate(interaction{tick: a.clock, face: -1, slot: a.heldSlot()}, false) {
+	if a.handView(0).NBTData["chargedItem"] != nil || !continuous(items.JavaName(stack.ID)) || a.duplicate(interaction{tick: a.clock, face: -1, slot: a.heldSlot()}, false) {
 		return
 	}
 	a.budget--

@@ -312,6 +312,29 @@ func TestTranslations(t *testing.T) {
 		v, ok := pk.(*packet.ToastRequest)
 		return ok && v.Message == en["advancements.story.mine_diamond.title"]
 	})
+	b.client("/isthmus advancements")
+	choose := func(label string) {
+		b.until("advancement "+label, func(pk packet.Packet) bool {
+			v, ok := pk.(*packet.ModalFormRequest)
+			if !ok {
+				return false
+			}
+			var form struct{ Buttons []struct{ Text string } }
+			b.check(json.Unmarshal(v.FormData, &form))
+			for i, button := range form.Buttons {
+				if strings.Contains(button.Text, label) {
+					b.send(&packet.ModalFormResponse{FormID: v.FormID, ResponseData: p.Option([]byte(strconv.Itoa(i)))})
+					return true
+				}
+			}
+			t.Fatalf("no advancement %q in %s", label, v.FormData)
+			return false
+		})
+	}
+	choose(en["advancements.story.root.title"])
+	choose(en["advancements.story.mine_diamond.title"])
+	detail := b.form(en["advancements.story.mine_diamond.description"])
+	b.send(&packet.ModalFormResponse{FormID: detail, CancelReason: p.Option(byte(packet.ModalFormCancelReasonUserClosed))})
 	b.command(`title @a title {keybind:"key.jump"}`)
 	b.until("keybind", func(pk packet.Packet) bool { v, ok := pk.(*packet.SetTitle); return ok && v.Text == en["key.jump"] })
 	b.command(`bossbar add ui:cat {translate:"entity.minecraft.cat"}`)
@@ -363,24 +386,22 @@ func TestTranslations(t *testing.T) {
 	})
 	b.command(`execute at @p run summon text_display ~ ~1 ~2 {text:{translate:"item.minecraft.diamond"}}`)
 	var display uint64
-	b.until("text display", func(pk packet.Packet) bool {
-		switch v := pk.(type) {
-		case *packet.AddActor:
-			if v.EntityMetadata[p.EntityDataKeyName] == en["item.minecraft.diamond"] {
-				display = v.EntityRuntimeID
+	displayText := func(want string) func(packet.Packet) bool {
+		return func(pk packet.Packet) bool {
+			if v, ok := pk.(*packet.PrimitiveShapes); ok {
+				for _, shape := range v.Shapes {
+					if label, ok := shape.ExtraShapeData.(*p.TextShape); ok && label.Text == want && (display == 0 || shape.NetworkID == display) {
+						display = shape.NetworkID
+						return true
+					}
+				}
 			}
-		case *packet.SetActorData:
-			if v.EntityMetadata[p.EntityDataKeyName] == en["item.minecraft.diamond"] {
-				display = v.EntityRuntimeID
-			}
+			return false
 		}
-		return display != 0
-	})
+	}
+	b.until("text display", displayText(en["item.minecraft.diamond"]))
 	b.command(`data merge entity @e[type=minecraft:text_display,limit=1] {text:{translate:"item.minecraft.apple"}}`)
-	b.until("updated text display", func(pk packet.Packet) bool {
-		v, ok := pk.(*packet.SetActorData)
-		return ok && v.EntityRuntimeID == display && v.EntityMetadata[p.EntityDataKeyName] == en["item.minecraft.apple"]
-	})
+	b.until("updated text display", displayText(en["item.minecraft.apple"]))
 	b.command(`execute at @p run summon mannequin ~ ~ ~3 {CustomName:{translate:"item.minecraft.apple"},description:{translate:"entity.minecraft.cat"}}`)
 	b.until("mannequin name and description", func(pk packet.Packet) bool {
 		var m p.EntityMetadata

@@ -42,7 +42,12 @@ func TestBusyForm(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var ids []uint32
 		s := &session{ctx: t.Context(), handlers: make(map[reflect.Type][]func(any)), results: make(chan any, 1)}
-		s.writePacket = func(pk packet.Packet) error { ids = append(ids, pk.(*packet.ModalFormRequest).FormID); return nil }
+		rules := bedrockRules{t: t}
+		s.writePacket = func(pk packet.Packet) error {
+			rules.check(pk)
+			ids = append(ids, pk.(*packet.ModalFormRequest).FormID)
+			return nil
+		}
 		f := forms{session: s}
 		f.listen()
 		calls, cancels := 0, 0
@@ -86,7 +91,8 @@ func TestBusyForm(t *testing.T) {
 
 func TestOneFormAfterInventoryClose(t *testing.T) {
 	var packets []packet.Packet
-	s := &session{ready: true, handlers: make(map[reflect.Type][]func(any)), writePacket: func(pk packet.Packet) error { packets = append(packets, pk); return nil }}
+	rules := bedrockRules{t: t}
+	s := &session{ready: true, handlers: make(map[reflect.Type][]func(any)), writePacket: func(pk packet.Packet) error { rules.check(pk); packets = append(packets, pk); return nil }}
 	i := &inventory{session: s, closing: &packet.ContainerClose{WindowID: 1, ServerSide: true}}
 	s.inventory = i
 	i.menu = &i.own

@@ -20,7 +20,7 @@ type backend struct {
 func (s *session) dial() error {
 	ctx, stop := context.WithTimeout(s.ctx, 5*time.Second)
 	defer stop()
-	j, err := java.Dial(ctx, java.Options{Identity: s.bed.Identity, Address: s.config.JavaAddress, Secret: s.config.VelocitySecret, ViewDistance: s.config.ViewDistance, Locale: s.locale, Render: s.language.Plain, Cookies: s.backend.cookies})
+	j, err := java.Dial(ctx, java.Options{ForwardPing: true, ManualChunkAck: true, Identity: s.bed.Identity, Address: s.config.JavaAddress, Secret: s.config.VelocitySecret, ViewDistance: s.config.ViewDistance, Locale: s.locale, Render: s.language.Plain, Cookies: s.backend.cookies})
 	if err == nil {
 		s.java = j
 		s.backend.events = j.Events()

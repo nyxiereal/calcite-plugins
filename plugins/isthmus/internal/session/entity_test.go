@@ -101,7 +101,7 @@ func TestMinecartDisplay(t *testing.T) {
 }
 
 func TestActorSounds(t *testing.T) {
-	a, sent := recordingActors()
+	a, sent := recordingActors(t)
 	a.add(42, uuid.New(), 44, 0, java.Position{}, 0, false)
 	dragon := a.all[42]
 	if a.local.state.Snapshot(a.context()).Metadata.Flag(p.EntityDataKeyFlags, p.EntityDataFlagSilent) || !dragon.state.Snapshot(a.context()).Metadata.Flag(p.EntityDataKeyFlags, p.EntityDataFlagSilent) {
@@ -131,5 +131,73 @@ func TestActorSounds(t *testing.T) {
 	}
 	if len(*sent) > 0 {
 		t.Fatal("silent dragon made noise")
+	}
+}
+
+func TestActorBacklog(t *testing.T) {
+	a, sent := recordingActors(t)
+	blocked := func() bool { return true }
+	a.add(42, uuid.New(), 103, 0, java.Position{}, 0, false)
+	a.flush()
+	*sent = nil
+	a.local.metadata = true
+	a.dirty[a.local] = true
+	v := a.all[42]
+	for i := 1; i <= 500; i++ {
+		a.move(java.EntityMove{EntityID: 42, Position: java.Position{Pos: model.Vec3{Z: float64(i)}}, Teleport: i == 1})
+		v.metadata = true
+		v.velocity = true
+		v.motion.Velocity[2] = float32(i) / 500
+		a.flushPending(blocked)
+	}
+	if len(*sent) != 1 || (*sent)[0].(*packet.SetActorData).EntityRuntimeID != self || len(a.dirty) != 1 {
+		t.Fatal("failed to prioritise local actor", len(*sent), len(a.dirty))
+	}
+	*sent = nil
+	a.flush()
+	var moves, metadata, velocities int
+	for _, pk := range *sent {
+		switch e := pk.(type) {
+		case *packet.MoveActorDelta:
+			z, _ := e.PositionZ.Value()
+			if z != 500 || !e.ForceMove {
+				t.Fatal("stale position", e)
+			}
+			moves++
+		case *packet.SetActorData:
+			metadata++
+		case *packet.SetActorMotion:
+			if e.Velocity[2] != 1 {
+				t.Fatal("stale velocity", e)
+			}
+			velocities++
+		}
+	}
+	if moves != 1 || metadata != 1 || velocities != 1 || len(a.dirty) != 0 {
+		t.Fatal(moves, metadata, velocities)
+	}
+	a.add(43, uuid.New(), 103, 0, java.Position{}, 0, false)
+	a.flushPending(blocked)
+	a.remove(a.all[43], false)
+	if len(a.dirty) != 0 {
+		t.Fatal("stale pending spawn")
+	}
+}
+
+func TestDeferredRemovalBeforeReuse(t *testing.T) {
+	a, sent := recordingActors(t)
+	a.removals[44] = true
+	a.add(42, uuid.New(), 103, 0, java.Position{}, 0, false)
+	a.flushPending(func() bool { return true })
+	if len(*sent) > 0 {
+		t.Fatal("unexpected flush")
+	}
+	// Combat and passenger packets can force a spawn before the next tick.
+	if a.ensure(42) == nil || len(*sent) < 3 {
+		t.Fatal("missing replacement")
+	}
+	clear := (*sent)[0].(*packet.PrimitiveShapes).Shapes[0]
+	if _, set := clear.Type.Value(); set || clear.NetworkID != 44 || (*sent)[1].(*packet.RemoveActor).EntityUniqueID != 44 || (*sent)[2].(*packet.AddActor).EntityRuntimeID != 44 || len(a.removals) != 0 {
+		t.Fatal("late removal")
 	}
 }

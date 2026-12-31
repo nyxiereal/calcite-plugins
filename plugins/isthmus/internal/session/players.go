@@ -53,15 +53,17 @@ func localSkin(id uuid.UUID) (protocol.Skin, bool) {
 }
 
 type remotePlayer struct {
+	moved              bool
 	last               java.PlayerMove
 	crawling, sleeping bool
 }
 
 type players struct {
-	pending map[uuid.UUID]time.Time
-	looks   map[uuid.UUID]protocol.Skin
-	ids     map[uuid.UUID]int64
-	next    int64
+	movesPending bool
+	pending      map[uuid.UUID]time.Time
+	looks        map[uuid.UUID]protocol.Skin
+	ids          map[uuid.UUID]int64
+	next         int64
 	*session
 	profiles map[uuid.UUID]java.PlayerInfo
 	visible  map[int32]*remotePlayer
@@ -74,6 +76,9 @@ func init() {
 		on(s, func(update *packet.PlayerSkin) {
 			if !changes.Allow() {
 				return
+			}
+			if s.skins != nil && !s.config.Unverified {
+				s.skins.RememberHead(s.bed.Identity.UUID, update.Skin)
 			}
 			localSkins.Lock()
 			defer localSkins.Unlock()
@@ -91,7 +96,12 @@ func init() {
 			p.dispatch(headSkin{ID: a.id, Skin: a.skin})
 		})
 		on(s, p.changeSkin)
-		on(s, func(tick) { p.flushSkins(time.Now()) })
+		on(s, func(tick) {
+			p.flushMoves()
+			if !s.bed.Backlogged() {
+				p.flushSkins(time.Now())
+			}
+		})
 		on(s, p.info)
 		on(s, p.spawn)
 		on(s, p.move)
@@ -199,6 +209,7 @@ func (p *players) spawn(e java.PlayerSpawn) {
 	flags.SetFlag(protocol.EntityDataKeyFlags, protocol.EntityDataFlagShowName)
 	flags.SetFlag(protocol.EntityDataKeyFlags, protocol.EntityDataFlagAlwaysShowName)
 	flags[protocol.EntityDataKeyName] = info.Name
+	p.dispatch(&actorName{uuid: e.UUID, metadata: flags, player: true})
 	flags[protocol.EntityDataKeyWidth] = float32(0.6)
 	flags[protocol.EntityDataKeyHeight] = float32(1.8)
 	p.send(&packet.AddPlayer{UUID: e.UUID, BuildPlatform: int32(protocol.DeviceUnknown), Username: info.Name, EntityRuntimeID: id, Position: vector(e.Pos), Pitch: e.Rotation.Pitch, Yaw: e.Rotation.Yaw, HeadYaw: e.HeadYaw, GameType: bedrockMode(info.GameMode), EntityMetadata: flags, AbilityData: abilities(int64(id), java.Abilities{}, info.GameMode)})
@@ -247,8 +258,39 @@ func (p *players) move(e java.PlayerMove) {
 	if v == nil {
 		return
 	}
+	v.queueMove(e)
+	if p.bed.Backlogged() {
+		p.movesPending = true
+		return
+	}
+	p.sendMove(v)
+}
+
+func (v *remotePlayer) queueMove(e java.PlayerMove) {
+	e.Teleport = e.Teleport || v.moved && v.last.Teleport
 	v.last = e
+	v.moved = true
+}
+
+func (p *players) flushMoves() {
+	if !p.movesPending {
+		return
+	}
+	for _, v := range p.visible {
+		if p.bed.Backlogged() {
+			return
+		}
+		if v.moved {
+			p.sendMove(v)
+		}
+	}
+	p.movesPending = false
+}
+
+func (p *players) sendMove(v *remotePlayer) {
+	e := v.last
 	v.last.Teleport = false
+	v.moved = false
 	pk := movePlayer(p.runtimeID(e.EntityID), e.Position, e.HeadYaw, e.Teleport, e.OnGround)
 	if v.crawling {
 		pk.Pitch = 0

@@ -12,7 +12,6 @@ import (
 
 const (
 	pickup    = 0
-	quickMove = 1
 	throw     = 4
 	outside   = -999
 	maxClicks = 104
@@ -52,7 +51,7 @@ func (c *clickPlan) click(slot int, button int8, input int32) bool {
 	}
 	carried, _ := c.ctx.Hash(c.slots[c.cursor()])
 	k := java.Click{Slot: int16(slot), Button: button, Input: input, Carried: carried}
-	if slot >= 0 && input != quickMove {
+	if slot >= 0 {
 		if h, err := c.ctx.Hash(c.slots[slot]); err == nil {
 			k.Changed = []java.SlotChange{{Slot: int16(slot), Stack: h}}
 		}
@@ -76,6 +75,10 @@ func (c *clickPlan) accepts(n int, a items.Stack) bool {
 	}
 	name := items.JavaName(a.ID)
 	switch slot.Container {
+	case p.ContainerCartographyInput:
+		return name == "minecraft:filled_map"
+	case p.ContainerCartographyAdditional:
+		return name == "minecraft:paper" || name == "minecraft:glass_pane" || name == "minecraft:map"
 	case p.ContainerArmor:
 		if a.Count != 1 || slot.Index > 3 {
 			return false
@@ -174,6 +177,22 @@ func (c *clickPlan) move(from, to int, amount int32) bool {
 			return c.take(from, count) && c.place(to, amount) && c.place(from, count-amount)
 		}
 		return c.take(from, amount) && c.place(to, amount)
+	}
+	if to == cursor && compatible(c.slots[cursor], c.slots[from]) {
+		hand, src := &c.slots[cursor], &c.slots[from]
+		if hand.Count+amount > hand.MaxCount() {
+			return false
+		}
+		if c.output(from) {
+			hand.Count += amount
+			*src = items.Stack{}
+			return c.click(from, 0, pickup)
+		}
+		// Merge into the source first, pick it back up and return any excess.
+		if src.Count+hand.Count <= src.MaxCount() && c.accepts(from, *hand) && !bundle(*src) {
+			count := hand.Count + amount
+			return c.place(from, hand.Count) && c.take(from, count)
+		}
 	}
 	// Java pickup with a matching cursor puts items back into the source.
 	tmp := c.scratch(to)

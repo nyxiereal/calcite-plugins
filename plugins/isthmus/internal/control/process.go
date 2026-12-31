@@ -15,6 +15,21 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const (
+	initialLimitMiB = 512
+	initialCapMiB   = initialLimitMiB * 3 / 2
+)
+
+// Older plugins omit both memory settings. Match plugin/src/config.rs for them.
+func (s *Settings) defaultMemory() {
+	if s.MemoryLimitMiB != 0 || s.MemoryCapMiB != 0 {
+		return
+	}
+	perPlayer := 4 + (s.ViewDistance*s.ViewDistance+4)/5
+	s.MemoryLimitMiB = min(2048, max(initialLimitMiB, 128+s.PlayerLimit*perPlayer))
+	s.MemoryCapMiB = (s.MemoryLimitMiB*3 + 1) / 2
+}
+
 // Prepare runs once in the packed, CGO-free bridge, before accepting any secrets.
 func Prepare() error {
 	if err := unix.Setrlimit(unix.RLIMIT_CORE, &unix.Rlimit{}); err != nil {
@@ -35,7 +50,7 @@ func Prepare() error {
 	if err := unix.Setrlimit(unix.RLIMIT_FSIZE, &files); err != nil {
 		return err
 	}
-	debug.SetMemoryLimit(512 << 20)
+	debug.SetMemoryLimit(initialLimitMiB << 20)
 	// Go may already own epoll and eventfd descriptors. Anything that survived
 	// exec lacks FD_CLOEXEC, unlike descriptors opened by the runtime.
 	entries, err := os.ReadDir("/proc/self/fd")
@@ -117,7 +132,7 @@ func (b *Bridge) guardMemory(ctx context.Context) {
 			capMiB := b.settings.MemoryCapMiB
 			b.mu.RUnlock()
 			if capMiB == 0 {
-				capMiB = 768
+				capMiB = initialCapMiB
 			}
 			if err := checkMemory(capMiB); err != nil {
 				fmt.Fprintln(os.Stderr, err)

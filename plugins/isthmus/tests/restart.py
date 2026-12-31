@@ -186,13 +186,14 @@ def paused_reload():
         finally:
             os.close(pidfd)
         assert s.fixture()[:2] == first[:2]
-        config.write_text('grace_seconds=5\nmotd="updated"')
+        config.write_text('grace_seconds=5\nmotd="updated"\nplayer_limit=64\nview_distance=10')
         # A settings retry must reach the same fixture without a tick or a second reload.
         end = time.monotonic() + 12
         while not (s.path / "updated").exists():
             assert time.monotonic() < end, "did not apply repaired settings"
             threading.Event().wait(0.1)
-        assert int((s.path / "updated").read_text()) == first[0]
+        pid, limit, cap = map(int, (s.path / "updated").read_text().split())
+        assert (pid, limit, cap) == (first[0], 1664, 2496)
         s.stop()
         print("Paused reload kept the bridge and retried invalid settings")
 

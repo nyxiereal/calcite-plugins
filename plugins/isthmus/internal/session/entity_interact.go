@@ -36,6 +36,7 @@ func (a *actors) prompt(v *actor) (string, int32) {
 		return "", 0
 	}
 	in := entity.Interaction{
+		GameTime: a.gameTime, MobRider: len(v.riders) > 0 && v.riders[0].state.Type.Mob(),
 		Player: a.bed.Identity.UUID, Sneaking: a.sneaking, Passengers: len(v.riders), Leash: v.leash,
 		Body: v.equipment != nil && v.equipment[entity.Body].Stack.Count > 0,
 		Tags: a.itemContext().ItemTags,

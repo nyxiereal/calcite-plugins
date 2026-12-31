@@ -179,3 +179,19 @@ func TestOminousBanner(t *testing.T) {
 		t.Fatal(n)
 	}
 }
+
+func TestSignWrap(t *testing.T) {
+	for _, tc := range []struct {
+		in, out [4]string
+		hanging bool
+	}{
+		{[4]string{"abcdefghij klmnop", "next"}, [4]string{"abcdefghij", "klmnop", "next"}, false},
+		{[4]string{"abcdefghij ABC", "next"}, [4]string{"abcdefghij", "ABC", "next"}, true},
+		{[4]string{"AAAAAAAAAAAAAAA", "BBBBBBBBBBBBBBBB"}, [4]string{"AAAAAAAAAAAAAAA", "BBBBBBBBBBBBBBB", "B"}, false},
+		{[4]string{"", "x", "y", strings.Repeat("W", 18)}, [4]string{"", "x", "y", "WWWWWWWWWW"}, true},
+	} {
+		if got := WrapSign(tc.in, tc.hanging); got != tc.out {
+			t.Fatal(got, tc.out)
+		}
+	}
+}

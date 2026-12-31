@@ -115,6 +115,11 @@ func (s *session) registry(r *reader) error {
 				skybox = "overworld"
 			}
 			r.check(skybox == "overworld" || skybox == "none" || skybox == "end")
+			if skybox == "overworld" {
+				bounds := &s.registries.Overworld
+				bounds.MinY = min(bounds.MinY, y)
+				bounds.MaxY = max(bounds.MaxY, y+height)
+			}
 			s.dimensions = append(s.dimensions, model.Dimension{MinY: y, Height: height, Skybox: skybox})
 		} else if name == "minecraft:jukebox_song" && present {
 			before, kept := len(r.b), r.retained

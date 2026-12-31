@@ -501,3 +501,25 @@ func TestQueuedEventOwnership(t *testing.T) {
 		}
 	}
 }
+
+func TestChunkBatchFlow(t *testing.T) {
+	s, out := testSession()
+	requireOK(t, s.handle(12, &reader{b: packet{7}}))
+	checkWrites(t, out, packet{11, 0x41, 0, 0, 0})
+	s.manualChunkAck = true
+	expectPacket(t, s, 12, packet{9}, ChunkBatch{9})
+	expectPacket(t, s, 12, packet{0}, ChunkBatch{})
+	checkWrites(t, out)
+	for _, n := range []float32{0, -1, float32(math.NaN()), float32(math.Inf(1))} {
+		if s.AckChunkBatch(n) == nil {
+			t.Fatalf("invalid rate %v", n)
+		}
+	}
+	requireOK(t, s.AckChunkBatch(1))
+	requireOK(t, s.AckChunkBatch(2))
+	checkWrites(t, out, packet{11, 0x3f, 0x80, 0, 0}, packet{11, 0x40, 0, 0, 0})
+	requireOK(t, s.handle(121, &reader{}))
+	if s.AckChunkBatch(1) != ErrNotPlaying {
+		t.Fatal("acknowledged during configuration")
+	}
+}

@@ -26,8 +26,19 @@ SOFTWARE.
 
 ## Geyser and game data
 
-Isthmus adapts Geyser's double chest pairing and trade NBT conventions.
-Geyser also informed how Isthmus handles block use.
+Isthmus adapts code from [Geyser](https://github.com/GeyserMC/Geyser) and uses its Java and Bedrock translators as a reference for these features.
+
+- Block use, double chest pairing and block entity fields
+- Trade data, cartography recipe IDs and temporary crafting recipes
+- The window close handshake
+- Shields, swing suppression and attack charge
+- Sounds for the player's own actions and jukebox handles
+- Compass tracking and tracked map objects
+- Fake boss bar actors and the order of tied sidebar scores
+- Dimension switching and collision corrections
+- World border movement checks from `WorldBorder`
+- Advancement progress and menus from `AdvancementsCache`
+- Plugin messages from `JavaCustomPayloadTranslator`
 
 ```text
 The MIT License
@@ -137,7 +148,7 @@ https://github.com/GeyserMC/Geyser
 ### Entities
 
 ```text
-The entity and effects packages adapt entity identifiers, offsets, entity property schemas, variant and event mappings, seat and painting placement, emote forwarding, interaction prompts, dragon sounds, projectile motion and vehicle behaviour, and particle conversions from Geyser. The sound and particle tables use Geyser mappings/sounds.json and mappings/particles.json. Level events use mappings/effects.json.
+The entity and effects packages adapt entity identifiers, offsets, entity property schemas, variant and event mappings, seat and painting placement, emote forwarding, interaction prompts, dragon sounds, projectile motion, vehicle behaviour, spectator camera controls, text display transforms and particle conversions from Geyser. The sound and particle tables use Geyser mappings/sounds.json and mappings/particles.json. Level events use mappings/effects.json.
 ```
 
 ## Go bridge

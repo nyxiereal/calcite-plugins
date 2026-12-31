@@ -19,7 +19,9 @@ func windowTest(t *testing.T) (*inventory, *[]packet.Packet) {
 	i.java = &java.Client{}
 	i.handlers = make(map[reflect.Type][]func(any))
 	var sent []packet.Packet
-	i.writePacket = func(pk packet.Packet) error { sent = append(sent, pk); return nil }
+	rules := bedrockRules{t: t}
+	rules.check(i.ctx.CreativeContent())
+	i.writePacket = func(pk packet.Packet) error { rules.check(pk); sent = append(sent, pk); return nil }
 	i.containers()
 	i.listen()
 	return i, &sent
@@ -120,5 +122,33 @@ func TestClosedSlots(t *testing.T) {
 	i.dispatch(java.ContainerSlot{ContainerID: 4, Slot: 54, Stack: items[0]})
 	if len(*sent) != 2 || i.player[36].stack.Count != 1 {
 		t.Fatal("missed late slot update")
+	}
+}
+
+func TestOwnInventoryClose255(t *testing.T) {
+	i, sent := windowTest(t)
+	i.displayMenu()
+	*sent = nil
+	close := &packet.ContainerClose{WindowID: 255, ContainerType: 255}
+	i.clientClose(close)
+	if i.own.opened || !i.own.retryAt.IsZero() || len(*sent) != 1 || (*sent)[0] != close {
+		t.Fatal("player inventory close became an open retry")
+	}
+}
+
+func TestWindowProbeTimeout(t *testing.T) {
+	i, sent := windowTest(t)
+	layout, _ := items.Menu(2)
+	m := i.makeMenu(layout, 3)
+	i.menu = &m
+	i.waitForBlock()
+	if m.retryAt.IsZero() || !i.blocked() {
+		t.Fatal("missing probe deadline")
+	}
+	m.retryAt = time.Now()
+	i.windowTick(tick{})
+	i.windowReply(&packet.NetworkStackLatency{Timestamp: m.ping})
+	if i.blocked() || i.menu != &i.own || i.menu.opened || len(*sent) != 1 {
+		t.Fatal("late probe reopened an abandoned screen")
 	}
 }

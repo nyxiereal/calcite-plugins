@@ -30,6 +30,8 @@ type Options struct {
 	Render        func(any) string
 	// ForwardPing hands play keepalives to the session. Configuration always replies locally.
 	ForwardPing bool
+	// ManualChunkAck transfers batch acknowledgements to the consumer of ChunkBatch.
+	ManualChunkAck bool
 }
 
 // ErrNotPlaying means the player has not joined yet or is being reconfigured.
@@ -120,7 +122,7 @@ func Dial(ctx context.Context, o Options) (*Client, error) {
 		c.Close()
 		return nil, err
 	}
-	s := session{Client: c, phase: login, cookies: cookies, identity: o.Identity, secret: o.Secret, requested: -1, forwardPing: o.ForwardPing}
+	s := session{Client: c, phase: login, cookies: cookies, identity: o.Identity, secret: o.Secret, requested: -1, forwardPing: o.ForwardPing, manualChunkAck: o.ManualChunkAck}
 	go s.run(o.Render)
 	return c, nil
 }

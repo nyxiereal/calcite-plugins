@@ -4,6 +4,7 @@ package inventory
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/items"
@@ -46,6 +47,9 @@ func (b *bot) apply(pk packet.Packet) {
 		}
 	case *packet.CraftingData:
 		for _, r := range v.ShapelessRecipes {
+			if b.book != nil && r.Block == "crafting_table" && len(r.Input) == 2 && len(r.Output) == 1 {
+				b.book[r.Output[0].NetworkID] = r.RecipeNetworkID
+			}
 			if len(r.Output) == 1 && r.Output[0].NetworkID == itemID("oak_planks") {
 				b.recipe = r.RecipeNetworkID
 			}
@@ -267,6 +271,22 @@ func TestLegacy(t *testing.T) {
 	}})
 	b.waitSlot(1, "stone", 2)
 	b.verify("items entity @p hotbar.0 stone[count=3] if items entity @p hotbar.1 stone[count=2]")
+	b.command("item replace entity @a hotbar.3 with stone 16")
+	b.waitSlot(3, "stone", 16)
+	stack := b.slots[3]
+	drop := stack
+	drop.Stack.Count, drop.StackNetworkID = 1, 0
+	for range 4 {
+		old := stack
+		stack.Stack.Count--
+		b.check(b.WritePacket(&packet.InventoryTransaction{TransactionData: &p.NormalTransactionData{}, Actions: []p.InventoryAction{
+			{SourceType: p.InventoryActionSourceWorld, SourceFlags: p.Option(uint32(0)), NewItem: drop},
+			{WindowID: p.Option(int8(0)), InventorySlot: 3, OldItem: old, NewItem: stack},
+		}}))
+	}
+	b.check(b.Flush())
+	b.waitSlot(3, "stone", 12)
+	b.verify("items entity @p hotbar.3 stone[count=12]")
 }
 
 func TestChestCursor(t *testing.T) {
@@ -361,8 +381,8 @@ func TestCreativeAndEquipment(t *testing.T) {
 func TestQuickCraft(t *testing.T) {
 	b := start(t)
 	b.command("recipe give @a minecraft:oak_planks")
-	b.command("item replace entity @a hotbar.0 with oak_log 3")
-	b.waitSlot(0, "oak_log", 3)
+	b.command("item replace entity @a hotbar.0 with oak_log 8")
+	b.waitSlot(0, "oak_log", 8)
 	if b.recipe == 0 {
 		b.until("oak planks recipe", func(pk packet.Packet) bool { b.apply(pk); return b.recipe != 0 })
 	}
@@ -376,7 +396,7 @@ func TestQuickCraft(t *testing.T) {
 		}
 		return false
 	})
-	b.verify("items entity @p hotbar.* oak_planks[count=12] unless items entity @p hotbar.* oak_log")
+	b.verify("items entity @p hotbar.* oak_planks[count=12] if items entity @p hotbar.0 oak_log[count=5]")
 }
 
 func TestManualCraft(t *testing.T) {
@@ -498,5 +518,58 @@ func TestCreativeOnJoin(t *testing.T) {
 	})
 	if lists != 1 {
 		t.Fatalf("received %d creative lists during login", lists)
+	}
+}
+
+func TestGridRecipes(t *testing.T) {
+	for _, tc := range []struct {
+		inputs        [2]string
+		output, check string
+		count         byte
+	}{
+		{[2]string{"iron_sword[damage=100]", "iron_sword[damage=100]"}, "iron_sword", "iron_sword", 1},
+		{[2]string{"leather_helmet", "red_dye"}, "leather_helmet", "leather_helmet[dyed_color]", 1},
+		{[2]string{"shield", "white_banner"}, "shield", "shield[base_color]", 1},
+		{[2]string{"filled_map[map_id=42]", "map"}, "filled_map", "filled_map[map_id=42,count=2]", 2},
+		{[2]string{"paper", "gunpowder"}, "firework_rocket", "firework_rocket[count=3]", 3},
+	} {
+		t.Run(tc.output, func(t *testing.T) {
+			b := start(t)
+			b.book = make(map[int32]uint32)
+			for n, input := range tc.inputs {
+				b.command("item replace entity @a hotbar.%d with %s", n, input)
+				name, _, _ := strings.Cut(input, "[")
+				b.waitSlot(byte(n), name, 1)
+				a := &p.PlaceStackRequestAction{}
+				a.Source, a.Destination, a.Count = b.ref(n), p.StackRequestSlotInfo{Container: p.FullContainerName{ContainerID: p.ContainerCraftingInput}, Slot: byte(28 + n)}, 1
+				b.act(true, a)
+			}
+			var id uint32
+			preview := false
+			b.until("Java preview recipe", func(pk packet.Packet) bool {
+				b.apply(pk)
+				if slot, ok := pk.(*packet.InventorySlot); ok && slot.WindowID == p.WindowIDUI && slot.Slot == 50 && slot.NewItem.Stack.Count > 0 {
+					preview = true
+					t.Log("preview", slot.NewItem.Stack.ItemType, "book", b.book[itemID(tc.output)])
+				}
+				if known := b.book[itemID(tc.output)]; preview && known != 0 {
+					id = known
+					return true
+				}
+				v, ok := pk.(*packet.CraftingData)
+				if !ok || v.ClearRecipes {
+					return false
+				}
+				for _, r := range v.ShapedRecipes {
+					if len(r.Output) == 1 && r.Output[0].NetworkID == itemID(tc.output) && r.Output[0].Count == uint16(tc.count) && r.Width == 2 && r.Height == 1 {
+						id = r.RecipeNetworkID
+						return true
+					}
+				}
+				return false
+			})
+			b.act(true, &p.CraftRecipeStackRequestAction{RecipeNetworkID: id, NumberOfCrafts: 1}, b.takeOutput(2, tc.count))
+			b.verify("items entity @p hotbar.2 " + tc.check + " unless items entity @p hotbar.0 * unless items entity @p hotbar.1 *")
+		})
 	}
 }

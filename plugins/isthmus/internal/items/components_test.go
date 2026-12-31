@@ -154,11 +154,36 @@ func TestRegistryPackets(t *testing.T) {
 	creative.Marshal(p.NewWriter(&buf, 0))
 	var decoded packet.CreativeContent
 	decoded.Marshal(p.NewReader(&buf, 0, false))
-	if len(decoded.Items) != 1870 || len(decoded.Groups) != 124 || buf.Len() != 0 {
-		t.Fatal(len(decoded.Items))
+	if len(decoded.Items) != 1870 || len(decoded.Groups) != 122 || buf.Len() != 0 {
+		t.Fatal(len(decoded.Items), len(decoded.Groups))
 	}
-	t.Log(len(decoded.Items), "creative entries")
+	checkCreativeGroups(t, Context{}, &decoded)
 }
+
+func checkCreativeGroups(t *testing.T, c Context, catalogue *packet.CreativeContent) {
+	t.Helper()
+	used := make([]bool, len(catalogue.Groups))
+	var previous uint32
+	for _, item := range catalogue.Items {
+		id := item.CreativeItemNetworkID
+		if _, ok := c.CreativePreset(id); !ok || id <= previous || item.GroupIndex >= uint32(len(used)) {
+			t.Fatalf("invalid preset %d or group %d", id, item.GroupIndex)
+		}
+		previous = id
+		used[item.GroupIndex] = true
+		g := catalogue.Groups[item.GroupIndex]
+		want := table.Groups[table.Creative[id-1].Group]
+		if g.Name != want.Name || g.Category != want.Category || g.Name != "" && g.Icon.Count == 0 {
+			t.Fatalf("wrong creative group for preset %d", id)
+		}
+	}
+	for i, ok := range used {
+		if !ok {
+			t.Fatalf("empty creative group %d", i)
+		}
+	}
+}
+
 func TestFormatting(t *testing.T) {
 	c := Context{Translations: map[string]string{"key": "%2$s %% %1$s"}}
 	v := map[string]any{"translate": "key", "with": []any{"A", "B"}, "color": "#ff5555", "extra": []any{map[string]any{"text": "!", "bold": true}}}
@@ -282,8 +307,9 @@ func TestCreativePresets(t *testing.T) {
 		}
 	}
 	catalogue := c.CreativeContent()
-	if len(catalogue.Items) != 2004 {
-		t.Fatal(len(catalogue.Items))
+	checkCreativeGroups(t, c, catalogue)
+	if len(catalogue.Items) != 2004 || len(catalogue.Groups) != 124 {
+		t.Fatal(len(catalogue.Items), len(catalogue.Groups))
 	}
 	for _, entry := range catalogue.Items {
 		s, ok := c.CreativePreset(entry.CreativeItemNetworkID)

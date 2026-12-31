@@ -25,7 +25,9 @@ run_load() {
 }
 case ${1-} in
     --smoke) run_load smoke ;;
-    --terrain) run_load 1; run_load terrain ;;
+    --recovery) run_load recovery ;;
+    --normal) run_load terrain ;;
+    --terrain) status=0; run_load 1 || status=$?; run_load terrain; exit "$status" ;;
     "") run_load 1 ;;
-    *) echo "Use --build, --smoke, --terrain or no argument" >&2; exit 2 ;;
+    *) echo "Use --build, --smoke, --recovery, --normal, --terrain or no argument" >&2; exit 2 ;;
 esac

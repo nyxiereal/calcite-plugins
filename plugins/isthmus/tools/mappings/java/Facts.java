@@ -30,7 +30,7 @@ public class Facts {
         }).toList();
     }
 
-    record FactsRow(String state, String actor, float hardness, boolean requires,
+    record FactsRow(String state, String actor, String push, float hardness, boolean requires,
                     String sounds, List<double[]> boxes, List<double[]> outline,
                     double horizontal, double vertical, List<Float> tools) {}
 
@@ -75,7 +75,7 @@ public class Facts {
                     float speed = tool.getMiningSpeed(state);
                     speeds.add(tool.isCorrectForDrops(state) ? speed : -speed);
                 }
-                out.write(gson.toJson(new FactsRow(BlockStateParser.serialize(state), actor,
+                out.write(gson.toJson(new FactsRow(BlockStateParser.serialize(state), actor, state.getPistonPushReaction().name(),
                         state.getDestroySpeed(level, pos), state.requiresCorrectToolForDrops(),
                         state.getSounds().map(k -> k.identifier().getPath()).orElse(""),
                         boxes(state.getCollisionShape(level, pos)), boxes(state.getShape(level, pos)),

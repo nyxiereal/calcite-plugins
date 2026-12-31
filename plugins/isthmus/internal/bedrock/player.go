@@ -23,7 +23,7 @@ const (
 	maxBatch        = 2 << 20
 	maxPacket       = 128 << 10
 	maxSendBytes    = 8 << 20
-	maxSendPackets  = 512
+	maxSendPackets  = 2048
 	maxBatchPackets = 128
 )
 
@@ -210,11 +210,30 @@ func (p *Player) marshal(pk packet.Packet) (data []byte, err error) {
 	return b.Bytes(), nil
 }
 
+// SendQueue counts pending packets and estimates the bytes still awaiting
+// delivery, including the batch being written and unacknowledged SCTP data.
+func (p *Player) SendQueue() (packets int, bytes int64) {
+	if p == nil {
+		return 0, 0
+	}
+	bytes = p.queued.Load()
+	if c, ok := p.conn.(*peer); ok {
+		bytes += int64(c.data.BufferedAmount())
+	}
+	return len(p.send), bytes
+}
+
+// Backlogged leaves room for corrections and control traffic while terrain waits.
+func (p *Player) Backlogged() bool {
+	packets, n := p.SendQueue()
+	return packets >= 128 || n >= 1<<20
+}
+
 // WritePacket copies the packet before returning. Disconnect slow readers instead of
 // letting one connection stall the caller or queue unlimited SCTP writes.
 func (p *Player) WritePacket(pk packet.Packet) error {
 	_, cosmetic := pk.(*packet.PlayerSkin)
-	if cosmetic && (len(p.send) >= maxSendPackets*3/4 || p.queued.Load() >= maxSendBytes*3/4) {
+	if cosmetic && p.Backlogged() {
 		return nil
 	}
 	data, err := p.marshal(pk)
@@ -256,8 +275,9 @@ func (p *Player) writeLoop() {
 		case <-p.Context().Done():
 			return
 		case out := <-p.send:
+			err := p.enc.Encode([][]byte{out.data})
 			p.queued.Add(-int64(len(out.data)))
-			if err := p.enc.Encode([][]byte{out.data}); err != nil {
+			if err != nil {
 				return
 			}
 			if out.disconnect {

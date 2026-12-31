@@ -15,6 +15,7 @@ import (
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/items"
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/java"
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/model"
+	"github.com/sandertv/gophertunnel/minecraft/protocol"
 	"github.com/sandertv/gophertunnel/minecraft/protocol/packet"
 )
 
@@ -190,11 +191,33 @@ func TestCursorRespawn(t *testing.T) {
 		return ok && v.State == packet.RespawnStateSearchingForSpawn
 	})
 	b.send(&packet.Respawn{EntityRuntimeID: 1, State: packet.RespawnStateClientReadyToSpawn})
-	b.until("respawn", func(pk packet.Packet) bool {
+	ready := false
+	b.until("same-world respawn", func(pk packet.Packet) bool {
 		b.apply(pk)
-		v, ok := pk.(*packet.PlayStatus)
-		return ok && v.Status == packet.PlayStatusPlayerSpawn
+		switch v := pk.(type) {
+		case *packet.ChangeDimension, *packet.PlayStatus:
+			t.Fatalf("unexpected %T during same-world respawn", pk)
+		case *packet.Respawn:
+			ready = v.State == packet.RespawnStateReadyToSpawn
+		case *packet.MovePlayer:
+			if v.EntityRuntimeID == 1 && v.Mode == packet.MoveModeReset {
+				if !ready {
+					t.Fatal("position reset before respawn was ready")
+				}
+				return true
+			}
+		}
+		return false
 	})
+	b.send(&packet.PlayerAction{EntityRuntimeID: 1, ActionType: protocol.PlayerActionRespawn})
+	b.until("player alive", func(pk packet.Packet) bool {
+		b.apply(pk)
+		v, ok := pk.(*packet.ActorEvent)
+		return ok && v.EntityRuntimeID == 1 && v.EventType == packet.ActorEventSpawnAlive
+	})
+	if slot := b.slots[0].Stack; slot.NetworkID != itemID("emerald") || slot.Count != 8 || b.cursor.Stack.Count != 0 {
+		t.Fatalf("after respawn: hotbar %d x%d, cursor x%d", slot.NetworkID, slot.Count, b.cursor.Stack.Count)
+	}
 	// Calcite drops the cursor on death, even with keep_inventory.
 	b.verify(`items entity @p hotbar.0 emerald[count=8] if entity @e[type=item,nbt={Item:{id:"minecraft:emerald",count:8}}]`)
 	b.command("item replace entity @a hotbar.0 with emerald 16")

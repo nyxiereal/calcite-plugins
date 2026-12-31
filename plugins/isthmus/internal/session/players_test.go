@@ -57,3 +57,20 @@ func TestRemotePose(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+func TestRemoteMovementBacklog(t *testing.T) {
+	rules := bedrockRules{t: t}
+	var got []*packet.MovePlayer
+	s := &session{writePacket: func(pk packet.Packet) error { rules.check(pk); got = append(got, pk.(*packet.MovePlayer)); return nil }}
+	v := &remotePlayer{}
+	p := players{session: s, visible: map[int32]*remotePlayer{3: v}, movesPending: true}
+	for i := range 500 {
+		e := java.PlayerMove{EntityID: 3, Teleport: i == 0}
+		e.Pos.X = float64(i)
+		v.queueMove(e)
+	}
+	p.flushMoves()
+	p.flushMoves()
+	if len(got) != 2 || got[0].Mode != packet.MoveModeTeleport || got[0].Position[0] != 499 || got[1].Mode != packet.MoveModeRotation {
+		t.Fatal(got)
+	}
+}

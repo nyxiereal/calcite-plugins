@@ -33,3 +33,24 @@ func TestRuntimeCPUClasses(t *testing.T) {
 		t.Fatalf("forced collection did not advance CPU counters: %+v to %+v", before, after)
 	}
 }
+
+func TestLegacyMemoryDefaults(t *testing.T) {
+	for _, tc := range []struct{ players, distance, limit, cap int }{
+		{20, 8, 512, 768},
+		{50, 10, 1328, 1992},
+		{64, 10, 1664, 2496},
+		{65, 8, 1233, 1850},
+		{10000, 32, 2048, 3072},
+	} {
+		s := Settings{PlayerLimit: tc.players, ViewDistance: tc.distance}
+		s.defaultMemory()
+		if s.MemoryLimitMiB != tc.limit || s.MemoryCapMiB != tc.cap {
+			t.Errorf("%d players at view %d: got %d/%d, want %d/%d", tc.players, tc.distance, s.MemoryLimitMiB, s.MemoryCapMiB, tc.limit, tc.cap)
+		}
+	}
+	s := Settings{PlayerLimit: 64, ViewDistance: 10, MemoryLimitMiB: 4096, MemoryCapMiB: 5120}
+	s.defaultMemory()
+	if s.MemoryLimitMiB != 4096 || s.MemoryCapMiB != 5120 {
+		t.Fatal("overrode explicit memory limits")
+	}
+}

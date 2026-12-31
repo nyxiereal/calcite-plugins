@@ -18,9 +18,7 @@ def bridge():
     folder = ROOT / "plugins/isthmus"
     licences = ROOT / "tools/licences"
     geyser = (licences / "geyser.txt").read_text().strip()
-    out = [(licences / "isthmus.md").read_text().strip(), "", "## Geyser and game data", "",
-           "Isthmus adapts Geyser's double chest pairing and trade NBT conventions.",
-           "Geyser also informed how Isthmus handles block use.", "", "```text", geyser, "```"]
+    out = [(licences / "isthmus.md").read_text().strip(), "", "```text", geyser, "```"]
     for tool in ("mappings", "items", "entities"):
         notice = (folder / "tools" / tool / "THIRD_PARTY").read_text().replace(geyser, "").strip()
         out += ["", f"### {tool.capitalize()}", "", "```text", notice, "```"]

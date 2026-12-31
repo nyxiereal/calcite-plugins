@@ -97,7 +97,8 @@ func init() {
 				return
 			}
 			if lines, ok := signLines(p.NBTData, e.Front); ok {
-				s.forward(s.java.SignUpdate(e.Pos, e.Front, lines))
+				hanging := strings.HasSuffix(world.Info(state).Name, "_hanging_sign")
+				s.forward(s.java.SignUpdate(e.Pos, e.Front, world.WrapSign(lines, hanging)))
 			}
 		})
 	})
@@ -158,8 +159,11 @@ func (s *session) updateActor(e java.BlockEntityUpdate) {
 	if p == nil {
 		return
 	}
-	// Bedrock retains the old preview if a spawner update merely omits its entity.
-	if p.NBTData["id"] == "MobSpawner" && p.NBTData["EntityIdentifier"] == nil {
+	// Bedrock keeps stale spawner previews and structure outlines until the block changes.
+	n := p.NBTData
+	clearSpawner := n["id"] == "MobSpawner" && n["EntityIdentifier"] == nil
+	clearOutline := n["id"] == "StructureBlock" && (n["xStructureSize"] == nil || n["xStructureSize"] == int32(0) && n["yStructureSize"] == int32(0) && n["zStructureSize"] == int32(0))
+	if clearSpawner || clearOutline {
 		for _, id := range []uint32{0, state} {
 			s.send(&packet.UpdateBlock{Position: p.Position, NewBlockRuntimeID: world.NetworkID(id), Flags: packet.BlockUpdateNetwork})
 		}
@@ -213,6 +217,16 @@ func (s *session) blockEvent(e java.BlockEvent, lids openLids) {
 	state, ok := s.block(e.Pos)
 	info := world.Info(state)
 	if !ok || info.BlockID != e.BlockID {
+		return
+	}
+	if info.Name == "minecraft:decorated_pot" && e.Action == 1 && e.Param <= 1 {
+		// Bedrock replaces the pot data when it receives a wobble. Preserve its sherds.
+		for _, pk := range s.blockUpdates(model.BlockChange{Pos: e.Pos, State: state}) {
+			if pot, ok := pk.(*packet.BlockActorData); ok {
+				pot.NBTData["animation"] = byte(2 - e.Param)
+				s.send(pot)
+			}
+		}
 		return
 	}
 	if p := actorEvent(e, info.Name, state); p != nil {

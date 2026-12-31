@@ -2,12 +2,12 @@ package session
 
 import (
 	"math/rand/v2"
-	"strings"
 
 	"github.com/go-gl/mathgl/mgl32"
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/effects"
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/items"
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/java"
+	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/model"
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/world"
 	p "github.com/sandertv/gophertunnel/minecraft/protocol"
 	"github.com/sandertv/gophertunnel/minecraft/protocol/packet"
@@ -58,28 +58,39 @@ func (a *actors) installEffects() {
 	})
 	on(s, func(e java.StopSound) {
 		if e.Name == "" {
-			if e.Source < 0 {
-				s.send(&packet.StopSound{StopAll: true})
-			}
+			// Bedrock has no category selector on StopSound.
+			s.send(&packet.StopSound{StopAll: true})
 			return
 		}
 		if sound, ok := effects.LookupSound(-1, e.Name); ok && sound.Bedrock != "" {
 			s.send(&packet.StopSound{SoundName: sound.Bedrock})
 		}
 	})
+	records := jukeboxes{playing: make(map[model.BlockPos]uint64)}
+	on(s, func(worldReset) {
+		for pos := range records.playing {
+			records.stop(s, pos)
+		}
+	})
+	on(s, func(e java.Unload) {
+		for pos := range records.playing {
+			if pos.X>>4 == e.Pos.X && pos.Z>>4 == e.Pos.Z {
+				records.stop(s, pos)
+			}
+		}
+	})
 	on(s, func(e java.LevelEvent) {
 		if !s.ready {
 			return
 		}
-		c := a.fx()
-		if e.ID == 1010 {
-			names := s.joined.Registries.Names["minecraft:jukebox_song"]
-			if e.Data < 0 || int(e.Data) >= len(names) || len(names[e.Data]) > 128 {
-				return
+		if e.ID == 1010 || e.ID == 1011 {
+			records.stop(s, e.Pos)
+			if e.ID == 1010 {
+				records.start(s, e)
 			}
-			c.Jukebox = []string{"music_disc." + strings.TrimPrefix(names[e.Data], "minecraft:")}
-			e.Data = 0
+			return
 		}
+		c := a.fx()
 		pos := mgl32.Vec3{float32(e.Pos.X) + .5, float32(e.Pos.Y) + .5, float32(e.Pos.Z) + .5}
 		s.send(c.Level(e.ID, e.Data, pos, e.Global)...)
 	})

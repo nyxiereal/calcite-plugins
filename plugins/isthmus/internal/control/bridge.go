@@ -18,6 +18,7 @@ var ErrUpgrade = errors.New("Bedrock bridge upgrading. Please reconnect shortly.
 
 type Settings struct {
 	GlobalLinking, ProxyProtocol bool
+	NetherRoofWorkaround         bool
 	LinkFile                     string
 	Relays                       []string
 	MemoryLimitMiB, MemoryCapMiB int
@@ -127,8 +128,10 @@ func (b *Bridge) update(s Settings, drain bool) {
 	pending := old.JavaAddress != "" && (old.Bind != s.Bind || old.Port != s.Port ||
 		!slices.Equal(old.Advertised, s.Advertised) || old.TLSCert != s.TLSCert ||
 		old.TLSKey != s.TLSKey || old.Unverified != s.Unverified ||
-		old.ProxyProtocol != s.ProxyProtocol || old.GlobalLinking != s.GlobalLinking || old.LinkFile != s.LinkFile || !slices.Equal(old.Relays, s.Relays))
+		old.NetherRoofWorkaround != s.NetherRoofWorkaround || old.ProxyProtocol != s.ProxyProtocol ||
+		old.GlobalLinking != s.GlobalLinking || old.LinkFile != s.LinkFile || !slices.Equal(old.Relays, s.Relays))
 	if pending {
+		s.NetherRoofWorkaround = old.NetherRoofWorkaround
 		s.ProxyProtocol = old.ProxyProtocol
 		s.GlobalLinking, s.LinkFile, s.Relays = old.GlobalLinking, old.LinkFile, old.Relays
 		s.Bind, s.Port, s.Advertised = old.Bind, old.Port, old.Advertised
@@ -138,7 +141,7 @@ func (b *Bridge) update(s Settings, drain bool) {
 	b.draining = drain
 	b.mu.Unlock()
 	if pending {
-		b.Log("Listener settings changed. Restart the bridge to apply the new bind, port, advertised addresses, TLS, login mode, linking or relays.")
+		b.Log("Restart the bridge to apply changes to the listener, account linking, relays or Nether roof workaround.")
 	}
 }
 

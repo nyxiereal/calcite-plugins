@@ -26,6 +26,9 @@ const (
 // The pack target sets this to the plugin version.
 var version = "dev"
 
+// Version returns the running bridge version, even during a plugin upgrade.
+func Version() string { return version }
+
 type request struct {
 	Type     string
 	Protocol int
@@ -168,9 +171,7 @@ func (c *controller) session(conn *net.UnixConn) (stop bool) {
 			if configured || r.Version == "" || !r.Settings.valid() {
 				return false
 			}
-			if r.Settings.MemoryLimitMiB == 0 {
-				r.Settings.MemoryLimitMiB, r.Settings.MemoryCapMiB = 512, 768
-			}
+			r.Settings.defaultMemory()
 			debug.SetMemoryLimit(int64(r.Settings.MemoryLimitMiB) << 20)
 			c.update(r.Settings, r.Version != version)
 			if c.start != nil && r.Version == version {

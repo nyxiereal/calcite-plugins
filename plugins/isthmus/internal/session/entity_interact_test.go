@@ -10,7 +10,7 @@ import (
 )
 
 func TestMouseoverLifecycle(t *testing.T) {
-	a, sent := recordingActors()
+	a, sent := recordingActors(t)
 	a.installPrompts()
 	a.add(42, uuid.New(), 92, 0, java.Position{}, 0, false)
 	a.flush()

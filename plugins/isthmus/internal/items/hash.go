@@ -162,6 +162,19 @@ func (c Context) template(p parsed) any {
 // unresolved holder or unimplemented conversion must not become a guessed ID.
 func (c Context) saved(key string, value any) any {
 	switch v := value.(type) {
+	case tracker:
+		out := map[string]any{}
+		if t := v.target; t.Dimension != "" {
+			var pos []byte
+			for _, n := range []int32{t.X, t.Y, t.Z} {
+				pos = binary.BigEndian.AppendUint32(pos, uint32(n))
+			}
+			out["target"] = map[string]any{"dimension": t.Dimension, "pos": array{11, pos}}
+		}
+		if !v.tracked {
+			out["tracked"] = false
+		}
+		return out
 	case int32:
 		switch key {
 		case "max_stack_size", "max_damage", "damage", "repair_cost", "map_id", "ominous_bottle_amplifier", "dyed_color":

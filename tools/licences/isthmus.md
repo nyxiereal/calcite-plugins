@@ -23,3 +23,19 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+## Geyser and game data
+
+Isthmus adapts code from [Geyser](https://github.com/GeyserMC/Geyser) and uses its Java and Bedrock translators as a reference for these features.
+
+- Block use, double chest pairing and block entity fields
+- Trade data, cartography recipe IDs and temporary crafting recipes
+- The window close handshake
+- Shields, swing suppression and attack charge
+- Sounds for the player's own actions and jukebox handles
+- Compass tracking and tracked map objects
+- Fake boss bar actors and the order of tied sidebar scores
+- Dimension switching and collision corrections
+- World border movement checks from `WorldBorder`
+- Advancement progress and menus from `AdvancementsCache`
+- Plugin messages from `JavaCustomPayloadTranslator`

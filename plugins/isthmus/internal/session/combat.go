@@ -38,6 +38,9 @@ func (a *actors) installCombat() {
 	})
 	on(s, func(e java.EntityEvent) {
 		if v := a.ensure(e.EntityID); v != nil {
+			if a.equipmentEvent(v, e.Event) {
+				return
+			}
 			if pk := v.state.Type.Event(v.Runtime, e.Event); pk != nil {
 				s.send(pk)
 			}
@@ -118,6 +121,9 @@ func (a *actors) interact(runtime uint64, attack bool, hand int32, at mgl32.Vec3
 	}
 	// Only the server knows whether a target is in reach or the held item can act on it.
 	if v := a.all[id]; v != nil {
+		if !attack && !a.insideBorderPoint(float64(v.motion.Position[0]), float64(v.motion.Position[2])) {
+			return
+		}
 		if !v.visible || v.state.Type.Java == "minecraft:marker" {
 			return
 		}
@@ -132,6 +138,12 @@ func (a *actors) interact(runtime uint64, attack bool, hand int32, at mgl32.Vec3
 		if !found {
 			return
 		}
+	}
+	if a.joined.GameMode == 3 {
+		if a.uses.Allow() {
+			a.forward(a.java.SpectatorAction(id))
+		}
+		return
 	}
 	if attack {
 		if !piercingWeapon(a.held(false)) && a.attacks.Allow() {
@@ -198,6 +210,10 @@ func (a *actors) attributes(e java.Attributes) {
 			continue
 		}
 		switch name {
+		case "minecraft:movement_speed":
+			v.state.Speed = min(2, max(0, value))
+		case "minecraft:flying_speed":
+			v.state.FlyingSpeed = min(.25, max(0, value))
 		case "minecraft:attack_speed":
 			if v.Runtime == self {
 				a.dispatch(attackSpeed(value))

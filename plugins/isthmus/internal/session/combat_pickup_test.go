@@ -11,7 +11,7 @@ import (
 )
 
 func TestPickupPackets(t *testing.T) {
-	a, sent := recordingActors()
+	a, sent := recordingActors(t)
 	a.add(42, uuid.New(), 50, 0, java.Position{}, 0, false)
 	a.flush()
 	*sent = nil

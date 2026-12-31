@@ -104,3 +104,25 @@ func TestPiercingWeapon(t *testing.T) {
 		t.Fatal(id)
 	}
 }
+
+func TestCompassTargets(t *testing.T) {
+	var l lodestones
+	at := items.Lodestone{Dimension: "minecraft:the_nether", X: 12, Y: -22, Z: -4}
+	if l.track(at) != 1 || l.track(at) != 1 || len(l.targets) != 1 {
+		t.Fatal(l)
+	}
+	if data := l.lookup(1).Payload; data["dim"] != int32(1) || data["id"] != "0x00000001" || data["pos"].([]int32)[1] != -22 {
+		t.Fatal(data)
+	}
+	for _, id := range []int32{-1, 0, 2, math.MaxInt32} {
+		if len(l.lookup(id).Payload) != 0 {
+			t.Fatal(id)
+		}
+	}
+}
+func TestStaleCrossbow(t *testing.T) {
+	loaded := p.ItemStack{NBTData: map[string]any{"chargedItem": map[string]any{"Count": byte(1)}}}
+	if !staleCrossbow(loaded, p.ItemStack{}) || staleCrossbow(loaded, loaded) || staleCrossbow(p.ItemStack{}, loaded) {
+		t.Fatal("crossbow charge check")
+	}
+}

@@ -143,3 +143,37 @@ func TestNetherNetFrames(t *testing.T) {
 		t.Fatal("too many outbound frames", err)
 	}
 }
+
+func TestQueuePressure(t *testing.T) {
+	var p *Player
+	if p.Backlogged() {
+		t.Fatal("no transport")
+	}
+	p = &Player{send: make(chan outgoing, maxSendPackets)}
+	for range 127 {
+		p.send <- outgoing{}
+	}
+	p.queued.Store(1<<20 - 1)
+	if p.Backlogged() {
+		t.Fatal("premature pressure")
+	}
+	p.queued.Add(1)
+	if !p.Backlogged() {
+		t.Fatal("missed byte pressure")
+	}
+	p.queued.Store(512)
+	p.send <- outgoing{}
+	if !p.Backlogged() {
+		t.Fatal("missed packet pressure")
+	}
+	if count, size := p.SendQueue(); count != 128 || size != 512 {
+		t.Fatal(count, size)
+	}
+	for range 128 {
+		<-p.send
+	}
+	p.queued.Store(0)
+	if p.Backlogged() {
+		t.Fatal("drained queue stayed busy")
+	}
+}

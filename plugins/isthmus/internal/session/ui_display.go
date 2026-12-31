@@ -25,12 +25,59 @@ func init() {
 			}
 		})
 		on(s, func(java.Reconfiguring) { clear(bars.bars) })
-		on(s, func(e java.Title) {
-			if p := s.titlePacket(e); p != nil {
-				s.send(p)
-			}
-		})
 	})
+}
+
+func defaultTitleTimes() packet.SetTitle {
+	return packet.SetTitle{ActionType: packet.TitleActionSetDurations, FadeInDuration: 10, RemainDuration: 70, FadeOutDuration: 20}
+}
+
+func (u *ui) serverTitle(e java.Title) {
+	pk := u.titlePacket(e)
+	if pk == nil {
+		return
+	}
+	// Clear the indicator and restore the old timings before forwarding the server packet.
+	u.hideIndicator()
+	c := &u.charge
+	switch e.Action {
+	case "times":
+		if pk.FadeInDuration < 0 {
+			pk.FadeInDuration = c.times.FadeInDuration
+		}
+		if pk.RemainDuration < 0 {
+			pk.RemainDuration = c.times.RemainDuration
+		}
+		if pk.FadeOutDuration < 0 {
+			pk.FadeOutDuration = c.times.FadeOutDuration
+		}
+		c.times = *pk
+		if c.titleTicks > 0 {
+			c.titleTicks = c.titleDuration()
+		}
+	case "title":
+		c.titleTicks = c.titleDuration()
+	case "subtitle":
+		if c.titleTicks == 0 {
+			c.titleTicks = c.titleDuration()
+		}
+	case "actionbar":
+		// Action bars use a fixed three seconds, independent of title times.
+		c.actionBarTicks = 60
+		if pk.Text == "" {
+			c.actionBarTicks = 0
+		}
+	case "clear", "reset":
+		c.titleTicks = 0
+		if e.Action == "reset" {
+			c.times = defaultTitleTimes()
+		}
+	}
+	u.send(pk)
+}
+
+func (c *attackIndicator) titleDuration() int64 {
+	return int64(c.times.FadeInDuration) + int64(c.times.RemainDuration) + int64(c.times.FadeOutDuration)
 }
 
 func (s *session) titlePacket(e java.Title) *packet.SetTitle {

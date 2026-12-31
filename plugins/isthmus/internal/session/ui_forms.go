@@ -181,6 +181,10 @@ func (f *forms) custom(title string, fields []formField, settings bool, submit f
 				if s, ok := value.(string); !ok || len(s) > 1024 {
 					return
 				}
+			case "step_slider":
+				if _, ok := formIndex(value, len(field["steps"].([]string))); !ok {
+					return
+				}
 			case "dropdown":
 				if _, ok := formIndex(value, len(field["options"].([]string))); !ok {
 					return

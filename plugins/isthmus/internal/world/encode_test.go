@@ -47,9 +47,15 @@ func verify(t *testing.T, m networkMode, col model.Column, dim model.Dimension, 
 	air := network(br.AirRuntimeID())
 	water := network(14898)
 	r, def := cube.Range{-64, 319}, uint32(1)
+	if dim.Overworld.MaxY > 320 {
+		r = cube.Range{-512, 511}
+	}
 	switch dim.Name {
 	case "minecraft:the_nether":
 		r, def = cube.Range{0, 127}, 8
+		if dim.NetherRoof {
+			r[1] = 255
+		}
 	case "minecraft:the_end":
 		r, def = cube.Range{0, 255}, 9
 	}
@@ -129,7 +135,9 @@ func TestAllStates(t *testing.T) {
 func TestDimensions(t *testing.T) {
 	for _, dim := range []model.Dimension{
 		{Name: "custom:tall", MinY: -2048, Height: 4096},
+		{Name: "custom:tall", MinY: -2048, Height: 4096, Overworld: model.HeightRange{MinY: -2048, MaxY: 2048}},
 		{Name: "minecraft:the_nether", Height: 256},
+		{Name: "minecraft:the_nether", Height: 256, NetherRoof: true},
 		{Name: "minecraft:the_end", Height: 256},
 		{Name: "custom:short", MinY: -16, Height: 32},
 	} {
@@ -273,6 +281,19 @@ func TestDenseColumn(t *testing.T) {
 		t.Fatalf("expected a near-limit payload, got %d bytes", len(pk.RawPayload))
 	}
 	verify(t, true, col, overworld, regs, pk)
+	dim := model.Dimension{MinY: -512, Height: 1024, Overworld: model.HeightRange{MinY: -512, MaxY: 512}}
+	for len(col.Sections) < 64 {
+		col.Sections = append(col.Sections, col.Sections[len(col.Sections)%24])
+	}
+	pk = Encode(col, dim, regs)
+	if len(pk.RawPayload) > MaxPayload || pk.SubChunkCount >= 64 || pk.SubChunkCount == 0 {
+		t.Fatal(len(pk.RawPayload), pk.SubChunkCount)
+	}
+	buf := bytes.NewBuffer(pk.RawPayload)
+	if _, err := chunk.NetworkDecodeBuffer(decoderRegistry{dragonfly.DefaultBlockRegistry, mode.air()}, buf, int(pk.SubChunkCount), cube.Range{-512, 511}); err != nil {
+		t.Fatal(err)
+	}
+	readActors(t, buf)
 }
 
 func readActors(t *testing.T, buf *bytes.Buffer) []compound {
@@ -295,3 +316,13 @@ func readActors(t *testing.T, buf *bytes.Buffer) []compound {
 }
 
 func biomeIndex(i int) int { return (i>>4)*1024 + ((i>>2)&3)*64 + (i&3)*4 + 0x222 }
+
+func TestExtendedDimensionData(t *testing.T) {
+	if DimensionData(model.HeightRange{}) != nil {
+		t.Fatal("overrode vanilla dimensions")
+	}
+	defs := DimensionData(model.HeightRange{MinY: -2048, MaxY: 480})
+	if len(defs) != 1 || defs[0].MinimumY != -512 || defs[0].HeightRange != 992 || defs[0].DimensionType != 3 {
+		t.Fatal(defs)
+	}
+}

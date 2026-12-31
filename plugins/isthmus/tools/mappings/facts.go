@@ -13,12 +13,12 @@ import (
 )
 
 type factsRow struct {
-	State, Actor, Sounds string
-	Boxes, Outline       []data.Box
-	Tools                []float32
-	Hardness             float32
-	Requires             bool
-	Horizontal, Vertical float64
+	State, Actor, Sounds, Push string
+	Boxes, Outline             []data.Box
+	Tools                      []float32
+	Hardness                   float32
+	Requires                   bool
+	Horizontal, Vertical       float64
 }
 
 func intern[T any](items *[]T) func(T) uint16 {
@@ -91,7 +91,7 @@ func facts(read func(string) []byte, states []javaState) ([]byte, []bool) {
 		}
 		build, use := actions[row.State]
 		delete(actions, row.State)
-		p := data.Profile{Hardness: row.Hardness, Requires: row.Requires, Rule: rule(row.Tools), Sounds: snd, Use: use, Build: build, Horizontal: row.Horizontal, Vertical: row.Vertical}
+		p := data.Profile{Push: row.Push, Hardness: row.Hardness, Requires: row.Requires, Rule: rule(row.Tools), Sounds: snd, Use: use, Build: build, Horizontal: row.Horizontal, Vertical: row.Vertical}
 		state := data.State{BlockID: uint16(blocks[s.Name].ID), Collision: shape(row.Boxes), Outline: shape(row.Outline), Profile: profile(p)}
 		solid[i] = len(row.Boxes) > 0
 		name := strings.TrimPrefix(s.Name, "minecraft:")

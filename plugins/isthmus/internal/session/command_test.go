@@ -2,6 +2,7 @@ package session
 
 import (
 	"bytes"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -21,10 +22,10 @@ func TestCommandGraph(t *testing.T) {
 		{Kind: 1, Name: "hidden", Executable: true, Redirect: -1},
 	}}
 	p := availableCommands(tree)
-	if len(p.Commands) != 3 {
+	if len(p.Commands) != 4 {
 		t.Fatal(p.Commands)
 	}
-	for _, cmd := range p.Commands[1:] {
+	for _, cmd := range p.Commands[2:] {
 		args := cmd.Overloads[0].Parameters
 		if len(args) != 2 || args[0].Type&protocol.CommandArgEnum == 0 || args[0].Optional || !args[1].Optional || args[1].Type != protocol.CommandArgValid|protocol.CommandArgTypeInt {
 			t.Fatal(args)
@@ -76,5 +77,33 @@ func TestCommandLimits(t *testing.T) {
 	p.Marshal(protocol.NewWriter(&b, 0))
 	if b.Len() > 256<<10 {
 		t.Fatal(b.Len())
+	}
+}
+
+func TestCommandRegistries(t *testing.T) {
+	tree := java.Commands{Nodes: []java.CommandNode{{Redirect: -1}}}
+	for _, tc := range []struct{ name, parser, registry string }{
+		{"give", "item_stack", ""}, {"fill", "block_state", ""}, {"summon", "resource", "entity_type"}, {"effect", "resource", "mob_effect"}, {"enchant", "resource", "enchantment"}, {"setblock", "block_state", ""},
+	} {
+		id := int32(len(tree.Nodes))
+		tree.Nodes[0].Children = append(tree.Nodes[0].Children, id)
+		tree.Nodes = append(tree.Nodes, java.CommandNode{Kind: 1, Name: tc.name, Redirect: -1, Children: []int32{id + 1}}, java.CommandNode{Kind: 2, Name: "id", Parser: "minecraft:" + tc.parser, Registry: "minecraft:" + tc.registry, Executable: true, Redirect: -1})
+	}
+	p := commandPacket(tree, map[string][]string{"minecraft:enchantment": {"minecraft:sharpness"}})
+	if len(p.DynamicEnums) != 5 || p.Commands[1].Name != "help" {
+		t.Fatalf("got %d enums", len(p.DynamicEnums))
+	}
+	for i, want := range []string{"diamond_sword", "stone", "cat", "speed", "sharpness", "stone"} {
+		c := p.Commands[i+2]
+		arg := c.Overloads[0].Parameters[0]
+		id := arg.Type & 0xffff
+		if arg.Type&protocol.CommandArgSoftEnum == 0 || !slices.Contains(p.DynamicEnums[id].Values, "minecraft:"+want) || strings.HasPrefix(c.Description, "/") {
+			t.Fatal(c.Name, want)
+		}
+	}
+	var buf bytes.Buffer
+	p.Marshal(protocol.NewWriter(&buf, 0))
+	if buf.Len() > 256<<10 {
+		t.Fatal(buf.Len())
 	}
 }

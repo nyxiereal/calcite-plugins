@@ -14,7 +14,7 @@ import (
 func TestEndurance(t *testing.T) {
 	mode := os.Getenv("ISTHMUS_LOAD")
 	normal := mode == "terrain"
-	if mode != "1" && mode != "smoke" && !normal {
+	if mode != "1" && mode != "smoke" && mode != "recovery" && !normal {
 		t.Skip("run tests/load/run.sh on an idle host")
 	}
 	bin, bundle := os.Getenv("SERVER"), os.Getenv("BUNDLE")
@@ -54,7 +54,10 @@ func TestEndurance(t *testing.T) {
 			})
 		}
 	}
-	if mode == "smoke" {
+	if mode == "smoke" || mode == "recovery" {
+		if mode == "recovery" {
+			pop.pause = make(chan time.Duration, 1)
+		}
 		launch(0, 5)
 		smoke(t, s, pop)
 		return
@@ -144,6 +147,13 @@ func smoke(t *testing.T, s *server, pop *population) {
 		}
 		centers = pop.observerCenters.Load()
 		t.Logf("phase %d, five connected, observer centers %d, chats %d", phase, centers, pop.observerChats.Load())
+		if pop.pause != nil && phase < 2 {
+			select {
+			case pop.pause <- 2 * time.Second:
+			default:
+				t.Fatal("lossy player did not consume the previous pause")
+			}
+		}
 		switch phase {
 		case 0:
 			fmt.Fprintln(s.console, "restart")
@@ -151,4 +161,8 @@ func smoke(t *testing.T, s *server, pop *population) {
 			s.crash(t)
 		}
 	}
+	if pop.pause != nil && (len(pop.pause) != 0 || pop.dropped.Load() == 0) {
+		t.Fatal("loss profile not exercised")
+	}
+	t.Log("dropped datagrams", pop.dropped.Load())
 }

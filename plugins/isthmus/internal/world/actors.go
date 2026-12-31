@@ -114,7 +114,6 @@ func actorPacket(pos model.BlockPos, a data.Actor, tag compound, hooks ActorHook
 		n["Pose"] = map[string]int32{"standing": 0, "sitting": 1, "running": 2, "star": 3}[props["copper_golem_pose"]]
 	case "skull":
 		// The palette identifies the skull type on 26.70.
-
 		if angle, ok := props["rotation"]; ok {
 			n["Rotation"] = float32(number(angle)) * 22.5
 		}
@@ -135,7 +134,7 @@ func actorPacket(pos model.BlockPos, a data.Actor, tag compound, hooks ActorHook
 			if plant == "azalea_bush" || plant == "flowering_azalea_bush" {
 				plant = strings.TrimSuffix(plant, "_bush")
 			}
-			n["PlantBlock"] = bedrockState("minecraft:"+plant, nil)
+			n["PlantBlock"] = MovingBlock(facts.Blocks["minecraft:"+plant].Default)
 		}
 	case "note_block":
 		n["note"] = byte(number(props["note"]))
@@ -152,8 +151,7 @@ func actorPacket(pos model.BlockPos, a data.Actor, tag compound, hooks ActorHook
 	case "piston":
 		n["isMovable"] = byte(1)
 		moved := obj(tag["blockState"])
-		n["movingBlock"] = bedrockState(str(moved["Name"]), obj(moved["Properties"]))
-		n["movingBlockExtra"] = bedrockState("minecraft:air", nil)
+		SetMovingBlock(n, pos, javaState(str(moved["Name"]), obj(moved["Properties"])))
 		n["expanding"] = flag(integer(tag["extending"]) != 0)
 		d := directions[props["facing"]]
 		sign := int32(1)
@@ -240,7 +238,9 @@ func actorPacket(pos model.BlockPos, a data.Actor, tag compound, hooks ActorHook
 			}
 		}
 	case "structure_block":
-		structure(n, tag)
+		if len(tag) >= 5 {
+			structure(n, tag)
+		}
 	case "sculk_sensor", "calibrated_sculk_sensor":
 		n["last_vibration_frequency"] = integer(tag["last_vibration_frequency"])
 	case "sculk_shrieker":
@@ -281,7 +281,7 @@ var blockRegistry = sync.OnceValue(func() *dragonfly.BasicBlockRegistry {
 	return br
 })
 
-func bedrockState(name string, props compound) compound {
+func javaState(name string, props compound) uint32 {
 	b := facts.Blocks[name]
 	id := b.Default
 	if len(props) > 0 {
@@ -295,7 +295,15 @@ func bedrockState(name string, props compound) compound {
 			id += delta
 		}
 	}
-	return MovingBlock(id)
+	return id
+}
+
+// SetMovingBlock carries a pushed piston's own arm state at the destination.
+func SetMovingBlock(n map[string]any, pos model.BlockPos, id uint32) {
+	n["movingBlock"], n["movingBlockExtra"] = MovingBlock(id), MovingBlock(0)
+	if a := facts.Actors[lookup(id).actor]; a.Kind == "piston_arm" {
+		n["movingEntity"] = actorPacket(pos, a, nil, ActorHooks{}).NBTData
+	}
 }
 
 // Waterlogged reports water stored in the second Bedrock layer.

@@ -23,11 +23,29 @@ func (s *session) batchStart(r *reader) error {
 	return r.done()
 }
 
+// ChunkBatch follows the last chunk of a batch when ManualChunkAck is set.
+type ChunkBatch struct{ Size int32 }
+
 func (s *session) batchEnd(r *reader) error {
-	r.check(r.varint() >= 0)
+	size := r.varint()
+	r.check(size >= 0)
+	if s.manualChunkAck {
+		return s.publish(r, ChunkBatch{size})
+	}
+	if err := r.done(); err != nil {
+		return err
+	}
+	return s.AckChunkBatch(8)
+}
+
+// AckChunkBatch releases one batch and asks Calcite for the next delivery rate.
+func (c *Client) AckChunkBatch(chunksPerTick float32) error {
+	if !(chunksPerTick >= 0.01 && chunksPerTick <= 64) {
+		return errInvalid
+	}
 	p := packet{11}
-	p.float(8)
-	return s.reply(r, p)
+	p.float(chunksPerTick)
+	return c.send(p)
 }
 
 func (s *session) unload(r *reader) error {
@@ -38,22 +56,24 @@ func (s *session) unload(r *reader) error {
 func (s *session) gameEvent(r *reader) error {
 	event, param := r.u8(), r.f32()
 	switch event {
+	// Vanilla starts a rain gradient at zero and a clearing gradient at full strength.
 	case 1:
-		s.weather.Raining = true
+		s.weather.Rain = 0
 	case 2:
-		s.weather.Raining = false
+		s.weather.Rain = 1
 	case 3:
 		r.check(param >= 0 && param <= 3 && param == float32(int32(param)))
 		return s.publish(r, GameMode{Mode: int32(param)})
 	case 4:
 		return s.publish(r, Credits{})
 	case 7:
-		s.weather.Rain = param
+		s.weather.Rain = min(1, max(0, param))
 	case 8:
-		s.weather.Thunder = param
+		s.weather.Thunder = min(1, max(0, param))
 	default:
 		return s.publish(r, GameEvent{event, param})
 	}
+	s.weather.Raining = s.weather.Rain > 0
 	return s.publish(r, s.weather)
 }
 

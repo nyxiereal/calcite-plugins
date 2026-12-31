@@ -46,7 +46,7 @@ func (i *inventory) clientClose(e *packet.ContainerClose) {
 		if !m.opened {
 			return
 		}
-		if m.layout.ContainerType != p.ContainerTypeTrade && m.retries < 7 {
+		if m != &i.own && m.layout.ContainerType != p.ContainerTypeTrade && m.retries < 7 {
 			m.opened = false
 			m.retries++
 			m.retryAt = time.Now().Add(150 * time.Millisecond)
@@ -63,13 +63,20 @@ func (i *inventory) clientClose(e *packet.ContainerClose) {
 func (i *inventory) waitForBlock() {
 	i.latency--
 	i.menu.ping = i.latency * 1000000
+	i.menu.retryAt = time.Now().Add(3 * time.Second)
 	i.send(&packet.NetworkStackLatency{Timestamp: i.menu.ping, NeedsResponse: true})
 }
 
 func (i *inventory) windowTick(tick) {
 	m := i.menu
 	if !m.retryAt.IsZero() && !time.Now().Before(m.retryAt) {
-		m.retryAt = time.Time{}
+		if m.ping != 0 {
+			// A client that ignores latency probes must still be able to open its inventory.
+			i.forward(i.java.ContainerClose(m.id))
+			i.closeMenu(false)
+			i.dispatch(inventoryClosed{})
+			return
+		}
 		i.waitForBlock()
 	}
 }
@@ -81,6 +88,7 @@ func (i *inventory) windowReply(e *packet.NetworkStackLatency) {
 		return
 	}
 	m.ping = 0
+	m.retryAt = time.Time{}
 	i.displayMenu()
 }
 

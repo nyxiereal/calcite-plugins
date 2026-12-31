@@ -21,6 +21,7 @@ type inventoryMenu struct {
 	data            [12]int16
 	opened, content bool
 	retryAt         time.Time
+	gridAt          time.Time
 	retries         byte
 	ping            int64
 	properties      uint16
@@ -83,7 +84,16 @@ func (i *inventory) set(dst *inventorySlot, s items.Stack, request int32) bool {
 	if dst.contents != nil && i.ready {
 		i.send(&packet.ContainerRegistryCleanup{RemovedContainers: []p.FullContainerName{dst.contents.Container}})
 	}
-	*dst = inventorySlot{stack: s, view: view, request: request}
+	// A burst of Q presses uses the original network ID and decreasing counts.
+	var previous [4]int32
+	if s.Count > 0 && s.Count < dst.stack.Count && compatible(s, dst.stack) {
+		previous[0] = dst.view.StackNetworkID
+		copy(previous[1:], dst.previous[:])
+		if request == 0 {
+			request = dst.request
+		}
+	}
+	*dst = inventorySlot{stack: s, view: view, request: request, previous: previous}
 	if view.Stack.NBTData["bundle_id"] != nil {
 		if stacks, err := i.ctx.BundleContents(s); err == nil {
 			ids := make([]int32, len(stacks))
@@ -144,8 +154,8 @@ func (i *inventory) listen() {
 		}
 		if i.menu == m {
 			i.set(&i.cursor, e.Carried, 0)
-			if m.pending != nil {
-				i.preview(m, m.pending.output)
+			if slot, ok := m.layout.Java(items.Slot{Container: p.ContainerCreatedOutput, Index: 50}); ok {
+				i.preview(m, slot)
 			}
 		}
 		if changed {

@@ -10,8 +10,10 @@ import (
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/bedrock"
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/control"
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/java"
+	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/model"
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/skin"
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/text"
+	"github.com/sandertv/gophertunnel/minecraft/protocol"
 	"github.com/sandertv/gophertunnel/minecraft/protocol/packet"
 	"golang.org/x/time/rate"
 )
@@ -25,11 +27,14 @@ const moveBurst = 4
 
 type tick struct{}
 type rawInput struct{ packet *packet.PlayerAuthInput }
-type worldReset struct{ KeepTerrain bool }
+type worldReset struct{ KeepTerrain, RespawnInPlace bool }
 type spawned struct{}
 type worldStarted struct{}
 
 type session struct {
+	pendingBed                                *model.Vec3
+	playerState                               playerState
+	permissions                               playerPermissions
 	local                                     *actor
 	clientTick                                uint64
 	rockets                                   int
@@ -99,6 +104,7 @@ func (s *session) send(packets ...packet.Packet) {
 		if s.err != nil {
 			return
 		}
+		s.playerState.remember(pk)
 		s.err = s.writePacket(pk)
 	}
 }
@@ -195,6 +201,9 @@ func (s *session) loop() {
 				s.reason = "Timed out waiting for terrain"
 				return
 			}
+			if s.positioned {
+				s.drainTerrain()
+			}
 			if s.ready {
 				s.dispatch(tick{})
 			}
@@ -208,6 +217,12 @@ func (s *session) receive(pk packet.Packet, moves *rate.Limiter) {
 		if s.ready && moves.Allow() {
 			s.clientTick = pk.Tick
 			s.dispatch(rawInput{pk})
+		}
+	case *packet.PlayerAction:
+		if s.ready {
+			s.dispatch(pk)
+		} else if pk.ActionType == protocol.PlayerActionDimensionChangeDone {
+			s.restorePlayer(pk)
 		}
 	case *packet.ModalFormResponse, *packet.SetLocalPlayerAsInitialised:
 		s.dispatch(pk)
@@ -235,11 +250,12 @@ func (s *session) readBedrock() {
 }
 
 func (s *session) reset(keep bool) {
+	s.pendingBed = nil
 	s.ready, s.positioned, s.grounded = false, false, false
 	s.waiting = nil
 	s.waitingBytes = 0
 	s.deadline = time.Now().Add(90 * time.Second)
-	s.dispatch(worldReset{KeepTerrain: keep})
+	s.dispatch(worldReset{KeepTerrain: keep, RespawnInPlace: keep && s.dead && s.spawned})
 }
 
 func (s *session) handle(e java.Event) {
@@ -274,8 +290,15 @@ func (s *session) handle(e java.Event) {
 		s.backend = backend{events: s.backend.events, playing: true}
 		s.reason = ""
 		s.deadline = time.Now().Add(90 * time.Second)
+		if !s.started {
+			s.terrain.overworld = v.Registries.Overworld
+		}
 		s.joined = v
+		s.joined.Dimension.Overworld = s.terrain.overworld
+		s.joined.Dimension.NetherRoof = s.config.NetherRoofWorkaround
 	case java.Respawn:
+		v.Dimension.Overworld = s.terrain.overworld
+		v.Dimension.NetherRoof = s.config.NetherRoofWorkaround
 		s.reset(v.Dimension == s.joined.Dimension)
 		s.joined.Dimension = v.Dimension
 		s.joined.GameMode = v.GameMode

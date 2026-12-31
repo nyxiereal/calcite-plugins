@@ -40,6 +40,20 @@ func TestSettings(t *testing.T) {
 	}
 }
 
+func TestRoofSettingRequiresRestart(t *testing.T) {
+	b := &Bridge{lines: make(chan string, 1)}
+	s := defaults()
+	s.NetherRoofWorkaround = true
+	b.update(s, false)
+	if !b.Settings().NetherRoofWorkaround || len(b.status().Logs) != 0 {
+		t.Fatal("initial Nether roof setting did not take effect")
+	}
+	b.update(defaults(), false)
+	if !b.Settings().NetherRoofWorkaround || len(b.status().Logs) != 1 {
+		t.Fatal("reload changed the Nether dimension or failed to report the pending setting")
+	}
+}
+
 func TestBoundedLogsAndAdmissions(t *testing.T) {
 	b := &Bridge{settings: defaults(), lines: make(chan string, 2)}
 	b.Log("\x1b\n\u202edummy-secret")

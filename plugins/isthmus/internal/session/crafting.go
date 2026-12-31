@@ -3,9 +3,11 @@ package session
 import (
 	"slices"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/google/uuid"
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/items"
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/java"
 	p "github.com/sandertv/gophertunnel/minecraft/protocol"
@@ -14,14 +16,26 @@ import (
 
 // Java can send the preview a tick after a book placement, trade or button.
 type pendingCraft struct {
-	output, dest int
-	count        int32
+	output       int
+	destinations []craftDestination
 	expected     p.ItemType
 	sell         items.Stack
-	destID       int32
 	request      int32
-	quick        bool
+	times        int32
 	ttl          int
+	consumed     map[int]int32
+}
+type craftDestination struct {
+	slot      int
+	id, count int32
+}
+
+// Bedrock's built-in map extending, cloning, upgrading and locking recipes.
+var cartographyRecipes = []p.MultiRecipe{
+	{UUID: uuid.MustParse("8b36268c-1829-483c-a0f1-993b7156a8f2"), RecipeNetworkID: 1},
+	{UUID: uuid.MustParse("442d85ed-8272-4543-a6f1-418f90ded05d"), RecipeNetworkID: 2},
+	{UUID: uuid.MustParse("98c84b38-1085-46bd-b1ce-dd38c159e6cc"), RecipeNetworkID: 3},
+	{UUID: uuid.MustParse("602234e4-cac1-4353-8bb7-b1ebff70024b"), RecipeNetworkID: 4},
 }
 
 func (i *inventory) crafting() {
@@ -40,6 +54,7 @@ func (i *inventory) crafting() {
 		i.available = items.Recipes{}
 		i.recipeDirty, i.recipeReload = false, false
 		i.recipeIDs = nil
+		i.grids = nil
 		i.products = nil
 	})
 	on(i.session, func(e java.GhostRecipe) {
@@ -51,6 +66,10 @@ func (i *inventory) crafting() {
 	on(i.session, func(tick) {
 		if i.recipeDirty {
 			i.send(i.recipePackets()...)
+		}
+		if m := i.menu; i.ready && !i.blocked() && !m.gridAt.IsZero() && !time.Now().Before(m.gridAt) {
+			m.gridAt = time.Time{}
+			i.gridRecipe(true)
 		}
 		if c := i.menu.pending; c != nil {
 			c.ttl--
@@ -97,6 +116,7 @@ func (i *inventory) recipePackets() []packet.Packet {
 	add := &packet.UnlockedRecipes{UnlockType: packet.UnlockedRecipesTypeNewlyUnlocked}
 	remove := &packet.UnlockedRecipes{UnlockType: packet.UnlockedRecipesTypeRemoveUnlocked}
 	if full {
+		d.MultiRecipes = cartographyRecipes
 		i.recipeIDs = make(map[uint32]string)
 		add.UnlockType = packet.UnlockedRecipesTypeInitiallyUnlocked
 	} else {
@@ -140,6 +160,7 @@ func (i *inventory) recipePackets() []packet.Packet {
 	d.SmithingTrimRecipes = slices.DeleteFunc(d.SmithingTrimRecipes, func(r p.SmithingTrimRecipe) bool {
 		return known(r.RecipeNetworkID, "", nil)
 	})
+	i.indexRecipes(d)
 	data.Data = nil
 	i.available = data
 	if full && !furnace {
@@ -177,7 +198,7 @@ func validRename(s string) bool {
 func (r *inventoryRequest) craft(req p.ItemStackRequest) bool {
 	m := r.menu
 	kind := m.layout.ContainerType
-	c := pendingCraft{dest: -1, ttl: 20, request: r.id}
+	c := pendingCraft{times: 1, ttl: 20, request: r.id}
 	output, hasOutput := m.layout.Java(items.Slot{Container: p.ContainerCreatedOutput, Index: 50})
 	c.output = output
 	var id uint32
@@ -188,13 +209,13 @@ func (r *inventoryRequest) craft(req p.ItemStackRequest) bool {
 		if id == 0 {
 			return false
 		}
-		c.quick = a.NumberOfCrafts > 1
+		c.times = max(1, int32(a.NumberOfCrafts))
 	case *p.AutoCraftRecipeStackRequestAction:
 		id = a.RecipeNetworkID
 		if id == 0 {
 			return false
 		}
-		c.quick = a.NumberOfCrafts > 1
+		c.times = max(1, int32(a.NumberOfCrafts))
 		auto = true
 	case *p.CraftGrindstoneRecipeStackRequestAction:
 		if kind != p.ContainerTypeGrindstone {
@@ -221,6 +242,9 @@ func (r *inventoryRequest) craft(req p.ItemStackRequest) bool {
 		}
 		r.command = func() error { return r.java.ContainerButton(m.id, int32(button)) }
 	case *p.CraftRecipeOptionalStackRequestAction:
+		if kind == p.ContainerTypeCartography || kind == p.ContainerTypeAnvil && len(req.FilterStrings) == 0 {
+			break
+		}
 		n := a.FilterStringIndex
 		if kind != p.ContainerTypeAnvil || n < 0 || int(n) >= len(req.FilterStrings) {
 			return false
@@ -249,6 +273,9 @@ func (r *inventoryRequest) craft(req p.ItemStackRequest) bool {
 	default:
 		return false
 	}
+	if c.times > 64 {
+		return false
+	}
 	if id != 0 {
 		switch kind {
 		case p.ContainerTypeEnchantment:
@@ -267,6 +294,12 @@ func (r *inventoryRequest) craft(req p.ItemStackRequest) bool {
 			c.sell = trade.Sell
 			r.command = func() error { return r.java.SelectTrade(int32(id - 1)) }
 		default:
+			if id > previewBase {
+				if auto || id != r.gridRecipe(false) {
+					return false
+				}
+				break
+			}
 			ref, known := r.available.Lookup(id)
 			if !known {
 				return false
@@ -287,28 +320,42 @@ func (r *inventoryRequest) craft(req p.ItemStackRequest) bool {
 					return false
 				}
 				if auto {
-					r.command = func() error { return r.java.PlaceRecipe(m.id, ref.DisplayID, c.quick) }
+					r.placements = int(c.times)
+					r.command = func() error {
+						for range c.times {
+							if err := r.java.PlaceRecipe(m.id, ref.DisplayID, false); err != nil {
+								return err
+							}
+						}
+						return nil
+					}
 				}
 			default:
 				if !auto || holders[kind] != ref.Station {
 					return false
 				}
-				r.command = func() error { return r.java.PlaceRecipe(m.id, ref.DisplayID, c.quick) }
+				r.command = func() error { return r.java.PlaceRecipe(m.id, ref.DisplayID, false) }
 			}
 		}
 	}
-	used := map[int]int32{}
+	c.consumed = make(map[int]int32)
 	for _, action := range req.Actions[1:] {
 		var src, dest p.StackRequestSlotInfo
 		var count byte
 		switch a := action.(type) {
+		case *p.DestroyStackRequestAction:
+			if kind != p.ContainerTypeBeacon || len(req.Actions) != 2 || a.Count != 1 || r.resolve(a.Source) != 0 {
+				return false
+			}
+			// SetBeacon consumes the payment on Java.
+			continue
 		case *p.ConsumeStackRequestAction:
 			n := r.resolve(a.Source)
 			if n < 0 || a.Count == 0 {
 				return false
 			}
-			used[n] += int32(a.Count)
-			if used[n] > r.slots[n].Count {
+			c.consumed[n] += int32(a.Count)
+			if c.consumed[n] > r.slots[n].Count {
 				return false
 			}
 			continue
@@ -326,20 +373,19 @@ func (r *inventoryRequest) craft(req p.ItemStackRequest) bool {
 		default:
 			return false
 		}
-		if src.Container.ContainerID != p.ContainerCreatedOutput || src.Slot != 50 || count == 0 || c.dest >= 0 {
+		if (src.Container.ContainerID != p.ContainerCreatedOutput && !(kind == p.ContainerTypeCartography && src.Container.ContainerID == p.ContainerCartographyResultPreview)) || src.Slot != 50 || count == 0 {
 			return false
 		}
 		if kind == p.ContainerTypeEnchantment {
 			continue
 		}
-		c.dest = r.resolve(dest)
-		if !hasOutput || c.dest < 0 || c.dest == output {
+		n := r.resolve(dest)
+		if !hasOutput || n < 0 || n == output {
 			return false
 		}
-		c.destID = m.slots[c.dest].view.StackNetworkID
-		c.count = int32(count)
+		c.destinations = append(c.destinations, craftDestination{slot: n, id: m.slots[n].view.StackNetworkID, count: int32(count)})
 	}
-	if c.dest < 0 {
+	if len(c.destinations) == 0 {
 		return r.command != nil
 	}
 	if m.slots[output].stack.Count == 0 || r.command != nil && !c.matches(m.slots[output]) {
@@ -364,16 +410,53 @@ func (r *inventoryRequest) finishCraft(c pendingCraft) bool {
 	if out.Count == 0 || !c.matches(r.menu.slots[c.output]) {
 		return false
 	}
-	if c.quick {
-		if c.dest == r.clickPlan.cursor() || r.slots[r.clickPlan.cursor()].Count != 0 {
+	var total int32
+	for _, d := range c.destinations {
+		if d.id != r.menu.slots[d.slot].view.StackNetworkID {
 			return false
 		}
-		return r.click(c.output, 0, quickMove)
+		total += d.count
 	}
-	return c.count == out.Count && r.move(c.output, c.dest, out.Count)
+	if total != out.Count*c.times {
+		return false
+	}
+	r.consumed = c.consumed
+	// QUICK_MOVE repeats until Java runs out of ingredients. A pickup takes one result.
+	next := 0
+	for range c.times {
+		r.slots[c.output] = out
+		d := &c.destinations[next]
+		if d.count >= out.Count {
+			if !r.move(c.output, d.slot, out.Count) {
+				return false
+			}
+			d.count -= out.Count
+			if d.count == 0 {
+				next++
+			}
+			continue
+		}
+		if !r.take(c.output, out.Count) {
+			return false
+		}
+		for left := out.Count; left > 0; {
+			d = &c.destinations[next]
+			part := min(left, d.count)
+			if d.slot == r.clickPlan.cursor() || !r.place(d.slot, part) {
+				return false
+			}
+			left -= part
+			d.count -= part
+			if d.count == 0 {
+				next++
+			}
+		}
+	}
+	return true
 }
 
 func (i *inventory) preview(m *inventoryMenu, n int) {
+	m.scheduleGrid(n)
 	c := m.pending
 	if c == nil || m != i.menu || n != c.output || m.slots[n].stack.Count == 0 || !c.matches(m.slots[n]) {
 		return
@@ -381,7 +464,7 @@ func (i *inventory) preview(m *inventoryMenu, n int) {
 	m.pending = nil
 	r := i.plan(c.request)
 	reply := p.ItemStackResponse{RequestID: c.request, Status: p.ItemStackResponseStatusError}
-	if m.slots[c.dest].view.StackNetworkID == c.destID && r.finishCraft(*c) && r.commit(&reply) {
+	if r.finishCraft(*c) && r.commit(&reply) {
 		reply.Status = p.ItemStackResponseStatusOK
 	}
 	i.send(&packet.ItemStackResponse{Responses: []p.ItemStackResponse{reply}})

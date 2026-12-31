@@ -100,6 +100,15 @@ impl Supervisor {
         let _ = self.logs.try_send((level, line.into()));
     }
 
+    fn bridge_log(&self, line: String) {
+        let level = if line.starts_with("Warning: ") {
+            WARN
+        } else {
+            INFO
+        };
+        self.log(level, line);
+    }
+
     fn run(&self, mut text: Option<String>) {
         // Only a reload in this same process can retire us. A different process
         // can still lose the handoff, even after its plugin has started.
@@ -251,7 +260,7 @@ impl Supervisor {
                 }
             }
             for line in status.logs.into_iter().flatten() {
-                self.log(INFO, line)
+                self.bridge_log(line)
             }
             if idle {
                 return Ok(Next::Idle);
@@ -424,6 +433,22 @@ pub extern "C" fn calcite_v1_on_call(ctx: u64, kind: u32, target: u64, _len: u32
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_bridge_warning_prefix_changes_the_log_level() {
+        let (_, stop) = mpsc::channel();
+        let (logs, receive) = mpsc::sync_channel(1);
+        let supervisor = Supervisor { stop, logs };
+        for (line, level) in [
+            ("Warning: Garbage collection is busy", WARN),
+            ("Warning:missing space", INFO),
+            ("Message contains Warning: text", INFO),
+            ("Bedrock ready", INFO),
+        ] {
+            supervisor.bridge_log(line.into());
+            assert_eq!(receive.try_recv().unwrap(), (level, line.into()));
+        }
+    }
+
     #[test]
     fn legacy_upgrades_wait_without_refusing_new_logins() {
         let (_, stop) = mpsc::channel();

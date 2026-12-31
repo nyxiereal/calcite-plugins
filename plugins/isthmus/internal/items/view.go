@@ -252,18 +252,25 @@ func (v *view) item(p parsed, networkID int32) protocol.ItemStack {
 		}
 		tag["Fireworks"] = map[string]any{"Flight": byte(fw.flight), "Explosions": list}
 	}
+	if loaded, ok := f["charged_projectiles"].([]parsed); ok && len(loaded) > 0 && loaded[0].Count > 0 {
+		tag["chargedItem"] = v.nested(loaded[0])
+	}
+	if t, ok := f["lodestone_tracker"].(tracker); ok && name == "minecraft:compass" && lodestoneID != 0 {
+		out.NetworkID = lodestoneID
+		var id int32
+		if t.target.Dimension != "" && v.TrackLodestone != nil {
+			id = v.TrackLodestone(t.target)
+		}
+		tag["trackingHandle"] = id
+	}
 	if contents, ok := f["container"].([]parsed); ok {
 		var list []map[string]any
 		for i, slot := range contents {
 			if slot.Count == 0 {
 				continue
 			}
-			inner := v.item(slot, 0)
-			m := table.Items[slot.ID]
-			item := map[string]any{"Slot": byte(i), "Name": table.Registry[m.Index].Name, "Count": byte(inner.Count), "Damage": int16(inner.MetadataValue)}
-			if len(inner.NBTData) > 0 {
-				item["tag"] = inner.NBTData
-			}
+			item := v.nested(slot)
+			item["Slot"] = byte(i)
 			list = append(list, item)
 		}
 		tag["Items"] = list
@@ -364,4 +371,17 @@ func (c Context) EnchantmentID(java int32) (byte, bool) {
 		return 0, false
 	}
 	return byte(id), true
+}
+
+func (v *view) nested(slot parsed) map[string]any {
+	inner := v.item(slot, 0)
+	name := table.Registry[table.Items[slot.ID].Index].Name
+	if inner.NetworkID == lodestoneID {
+		name = "minecraft:lodestone_compass"
+	}
+	item := map[string]any{"Name": name, "Count": byte(inner.Count), "Damage": int16(inner.MetadataValue)}
+	if len(inner.NBTData) > 0 {
+		item["tag"] = inner.NBTData
+	}
+	return item
 }

@@ -26,19 +26,26 @@ type ui struct {
 	charge attackIndicator
 	forms
 	coords, reduced, toasts, credits bool
-	ping, statsRequested             time.Time
-	players                          map[uuid.UUID]tabPlayer
-	header, footer                   string
-	advancements                     map[string]*advancement
-	links                            []string
+	peaceful                         bool
+	settingsAt                       time.Time
+	latency
+	connection      connectionTest
+	statsRequested  time.Time
+	players         map[uuid.UUID]tabPlayer
+	header, footer  string
+	advancements    map[string]*advancement
+	advancementTab  string
+	advancementForm uint32
+	links           []string
 }
 
 func init() {
 	register(func(s *session) {
-		u := &ui{forms: forms{session: s}, toasts: true, players: map[uuid.UUID]tabPlayer{}, advancements: map[string]*advancement{}}
+		u := &ui{forms: forms{session: s}, toasts: true, coords: true, players: map[uuid.UUID]tabPlayer{}, advancements: map[string]*advancement{}}
 		u.installIndicator()
-		settingsLimit := rate.NewLimiter(1, 2)
+		u.installSettings()
 		u.forms.listen()
+		u.pluginForms()
 		u.dialogs()
 		on(s, func(e java.Joined) { u.reduced = e.ReducedDebug })
 		on(s, func(e java.EntityEvent) {
@@ -51,12 +58,7 @@ func init() {
 		on(s, u.command)
 		on(s, u.statistics)
 		on(s, u.advancementUpdate)
-		on(s, func(*packet.ServerSettingsRequest) {
-			if settingsLimit.Allow() {
-				u.preferences(true)
-			}
-		})
-		on(s, func(e java.Difficulty) { s.send(&packet.SetDifficulty{Difficulty: uint32(e.Level)}) })
+		on(s, u.selectAdvancementTab)
 		on(s, func(e java.GameRules) {
 			var rules []p.GameRule
 			for name, value := range e.Values {
@@ -92,12 +94,8 @@ func init() {
 			u.players[e.UUID] = tabPlayer{text.Clip(cmp.Or(e.DisplayName, e.Name), 128), e.ListOrder, e.Latency}
 		})
 		on(s, func(e java.PlayerRemove) { delete(u.players, e.UUID) })
-		on(s, func(r *packet.NetworkStackLatency) {
-			if !r.NeedsResponse && !u.ping.IsZero() && r.Timestamp == u.ping.UnixMilli() {
-				u.notice(fmt.Sprintf("Ping: %d ms", time.Since(u.ping).Milliseconds()))
-				u.ping = time.Time{}
-			}
-		})
+		u.installLatency()
+		u.installDiagnostics()
 		on(s, func(java.Credits) {
 			if !u.credits {
 				u.credits = true
@@ -112,14 +110,14 @@ func init() {
 		})
 		on(s, func(worldReset) {
 			u.close()
-			u.settings = pendingForm{}
+			u.advancementForm = 0
 			u.credits = false
 			u.statsRequested = time.Time{}
-			u.ping = time.Time{}
 		})
 		on(s, func(java.Reconfiguring) {
 			clear(u.players)
 			clear(u.advancements)
+			u.advancementTab = ""
 			u.header, u.footer = "", ""
 			u.links = nil
 			u.reduced = false
@@ -134,6 +132,14 @@ func (u *ui) notice(s string) {
 }
 
 func (u *ui) command(cmd localCommand) {
+	if slices.Contains(adminCommands, string(cmd)) {
+		if u.permissions.level < 2 {
+			u.notice("Only server operators can use this command.")
+			return
+		}
+		u.admin(cmd)
+		return
+	}
 	switch cmd {
 	case "settings":
 		u.preferences(false)
@@ -145,8 +151,7 @@ func (u *ui) command(cmd localCommand) {
 	case "offhand":
 		u.forward(u.java.Dig(java.SwapHands, model.BlockPos{}, 0, 0))
 	case "ping":
-		u.ping = time.Now()
-		u.send(&packet.NetworkStackLatency{Timestamp: u.ping.UnixMilli(), NeedsResponse: true})
+		u.ping = u.probe()
 	case "players":
 		players := make([]tabPlayer, 0, len(u.players))
 		for _, player := range u.players {
@@ -163,12 +168,59 @@ func (u *ui) command(cmd localCommand) {
 	case "links":
 		u.page("Server links", "", "", u.links, 0)
 	default:
-		u.simple("Isthmus", "", localCommands, func(i int) { u.command(localCommand(localCommands[i])) }, nil)
+		actions := localCommands
+		if u.permissions.level >= 2 {
+			actions = slices.Concat(localCommands, adminCommands)
+		}
+		u.simple("Isthmus", "", actions, func(i int) { u.command(localCommand(actions[i])) }, nil)
 	}
 }
 
 func (u *ui) coordinates() {
 	u.send(&packet.GameRulesChanged{GameRules: []p.GameRule{{Name: "showcoordinates", Value: u.coords && !u.reduced}}})
+}
+
+func (u *ui) installSettings() {
+	s := u.session
+	settingsLimit := rate.NewLimiter(1, 1)
+	on(s, func(e java.Difficulty) {
+		u.peaceful = e.Level == 0
+		// Peaceful lets a full Bedrock player eat, which Java refuses.
+		s.send(&packet.SetDifficulty{Difficulty: max(1, uint32(e.Level))})
+	})
+	restore := func() {
+		if u.peaceful && (u.settings.id != 0 || !u.settingsAt.IsZero()) {
+			s.send(&packet.SetDifficulty{Difficulty: 1})
+		}
+		u.settings = pendingForm{}
+		u.settingsAt = time.Time{}
+	}
+	on(s, func(worldReset) { restore() })
+	on(s, func(*packet.ServerSettingsRequest) {
+		if u.settingsAt.IsZero() && settingsLimit.Allow() {
+			u.close()
+			u.settings = pendingForm{}
+			if u.peaceful {
+				s.send(&packet.SetDifficulty{Difficulty: 0})
+			}
+			// MCPE-94012 drops the response if it arrives before the settings screen is ready.
+			u.settingsAt = time.Now().Add(time.Second)
+		}
+	})
+	on(s, func(tick) {
+		if u.settings.id != 0 && time.Now().After(u.settings.until) {
+			restore()
+		}
+		if !u.settingsAt.IsZero() && !time.Now().Before(u.settingsAt) {
+			u.settingsAt = time.Time{}
+			u.preferences(true)
+		}
+	})
+	on(s, func(r *packet.ModalFormResponse) {
+		if u.peaceful && r.FormID != 0 && r.FormID == u.settings.id {
+			s.send(&packet.SetDifficulty{Difficulty: 1})
+		}
+	})
 }
 
 func (u *ui) preferences(settings bool) {

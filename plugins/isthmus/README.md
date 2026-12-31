@@ -6,13 +6,13 @@ Bedrock players can join a [Calcite](https://calcitemc.com) server alongside Jav
 
 **Prototype for Linux x64.** Isthmus targets Calcite for Java 26.4.1 and Bedrock 26.70 and 26.71. It stays out of the store and releases while we test it. [Build the bundle](#build-and-test) and try it on a copy of your world.
 
-## What works
+## What we tested
 
-- Players can see each other, chat, move, mine, place blocks, craft, trade and change dimensions. Expect differences in controls, menus and how entities look.
-- Calcite can keep Bedrock players connected through a hot restart or a game process crash. A crash in the bridge disconnects its Bedrock players.
-- Isthmus verifies Xbox logins. It supports the default Floodgate identity format, global links and local account links.
+We used the Bedrock 1.26.71 client on Linux to join a local Calcite server. The client loaded terrain and mobs, showed maps, scoreboards and titles, and stayed connected through a hot restart and recovery after a game process crash.
 
-Automated tests use local clients. Test a real Bedrock device over your public connection before moving players. [Known issues](docs/known-issues.md) include items held on the inventory cursor during a crash.
+We mined and placed blocks, opened chests, crafted items, traded, slept, died and respawned. We also rode a horse, used a boat and travelled to the Nether. A crash in the bridge itself still disconnects Bedrock players. [Known issues](docs/known-issues.md) include losing items held on the inventory cursor during a server crash.
+
+We haven't tested phones, consoles, touch controls, sound or a connection over the internet. Try the devices and public connection your players will use before moving them.
 
 ## Install
 
@@ -78,6 +78,7 @@ Stop Calcite, move the Isthmus bundle out of `plugins/` and restore any forwardi
 | `advertised` | `[]` | Literal IPs of the bind family, required for wildcard binds |
 | `tls_cert`, `tls_key` | `""` | Certificate and private key paths relative to the server directory. Set both to enable TLS |
 | `view_distance` | `8` | View distance in chunks, 2 to 32 |
+| `nether_roof_workaround` | `false` | Allow Nether travel through Y 255. Bedrock uses the End sky with red Nether fog |
 | `motd` | `"A Calcite server"` | Server list description |
 | `player_limit` | `20` | Concurrent Bedrock sessions, 1 to 10000 |
 | `grace_seconds` | `60` | Time to wait for Calcite to reconnect, 5 to 3600 seconds |
@@ -86,11 +87,11 @@ Stop Calcite, move the Isthmus bundle out of `plugins/` and restore any forwardi
 | `link_file` | `""` | Optional local links file, relative to the server directory. Local entries take priority |
 | `relays` | `[]` | Trusted forwarders that share a source IP. Supply CIDR prefixes such as `["10.0.0.1/32"]` |
 | `proxy_protocol` | `false` | Require a PROXY v2 header on TCP connections from trusted relays. Requires at least one relay |
-| `memory_limit_mib` | `512` | Go runtime memory target in MiB, at least 16 |
-| `memory_cap_mib` | `768` | Exit when resident memory reaches this many MiB. Must exceed the Go target |
+| `memory_limit_mib` | Automatic, initially 512 | Go runtime memory target in MiB, at least 16 |
+| `memory_cap_mib` | Automatic, initially 768 | Exit when resident memory reaches this many MiB. Must exceed the Go target |
 | `force_upgrade` | `false` | Replace a different bridge version even with active players. This disconnects them |
 
-Use `plugin reload isthmus` in the console to reread the settings. New sessions use the updated Java target, secret, view distance and player limit. The MOTD, grace period and memory limits also update. Restart the bridge to change listener, relay or linking settings. If a reload fails validation, the plugin keeps the running bridge's settings and retries automatically. Never expose an unverified listener through a tunnel or port forward.
+Use `plugin reload isthmus` in the console to reread the settings. New sessions use the updated Java target, secret, view distance and player limit. The MOTD, grace period and memory limits also update. Restart the bridge to change the listener, relays, account linking or `nether_roof_workaround`. If a reload fails validation, the plugin keeps the running bridge's settings and retries automatically. Never expose an unverified listener through a tunnel or port forward.
 
 For a plain nftables forward with masquerading on a VPS, set only `relays` to the source address Calcite sees. Enable `proxy_protocol` only if the forwarder sends PROXY v2. Trust only the specific addresses you control. Relays share the global connection limit.
 
@@ -107,6 +108,18 @@ Give each bridge release a new version. Keep control protocol 1 compatible acros
 A console `stop` ends the bridge. If both Calcite processes disappear, the bridge exits after the grace period. Set it above your longest expected recovery time. With `deep-sleep=true`, Calcite stops the bridge when the server sleeps. Bedrock clients cannot wake it. Use `pause-when-empty-seconds` with deep sleep off to keep accepting Bedrock connections.
 
 ### Memory and systemd
+
+Leave both memory settings commented out to size the bridge for `player_limit` and `view_distance`. The bridge starts with a 512 MiB Go target and a 768 MiB resident memory cap. At the default 20 players and view distance 8, those limits stay in effect.
+
+In a load test with 50 active players on normal terrain at view distance 10, the bridge used about 1 GiB of memory. Budget separately for Calcite and leave room for peaks.
+
+The estimated target in MiB is `128 + player_limit × (4 + ceil(view_distance² / 5))`. Isthmus keeps the automatic target between 512 and 2048 MiB. The cap is 1.5 times the target, rounded up. At 50 players and view distance 10, that gives a 1328 MiB target and a 1992 MiB cap. Isthmus warns if the estimate exceeds the automatic ceiling.
+
+- Setting only `memory_limit_mib` keeps the same 1.5 multiplier for the cap.
+- Setting only `memory_cap_mib` limits the automatic target to two thirds of the cap, rounded down. Use at least 24 MiB for a cap on its own.
+- Setting both overrides the calculation. Existing config files with both numbers keep them. Comment out both lines to switch to automatic sizing.
+
+If garbage collection uses over 30% of bridge CPU for three consecutive ten-second intervals, Isthmus logs a warning with both limits. Check the service's free memory before raising either one. Reducing the view distance also reduces memory use.
 
 The bridge shares Calcite's service memory budget. Leave room for both processes under `MemoryMax`. The bridge checks resident memory every 250 ms and logs the reason before exiting at the cap. A sudden allocation can exceed the cap between checks. The bridge sets its own `oom_score_adj` to 1000 so the kernel prefers it under memory pressure. This does not guarantee which process the kernel kills.
 

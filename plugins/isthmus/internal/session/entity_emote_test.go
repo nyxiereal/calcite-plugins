@@ -10,19 +10,20 @@ import (
 	"github.com/sandertv/gophertunnel/minecraft/protocol/packet"
 )
 
-func recordingActors() (*actors, *[]packet.Packet) {
+func recordingActors(t *testing.T) (*actors, *[]packet.Packet) {
 	a := testActors()
 	a.err = nil
 	a.handlers = make(map[reflect.Type][]func(any))
 	a.results = make(chan any, 8)
+	rules := bedrockRules{t: t}
 	var sent []packet.Packet
-	a.writePacket = func(pk packet.Packet) error { sent = append(sent, pk); return nil }
+	a.writePacket = func(pk packet.Packet) error { rules.check(pk); sent = append(sent, pk); return nil }
 	return a, &sent
 }
 
 func TestRelayEmote(t *testing.T) {
-	a, _ := recordingActors()
-	b, sent := recordingActors()
+	a, _ := recordingActors(t)
+	b, sent := recordingActors(t)
 	a.bed.Identity = model.Identity{Verified: true, XUID: 1234, UUID: uuid.New()}
 	defer a.joinSkins()()
 	defer b.joinSkins()()

@@ -19,6 +19,8 @@ type inventoryRequest struct {
 	before        bool
 	command       func() error
 	wait          *pendingCraft
+	placements    int
+	consumed      map[int]int32
 }
 
 func (i *inventory) plan(id int32) *inventoryRequest {
@@ -96,6 +98,11 @@ func (i *inventory) requests(batch []p.ItemStackRequest) {
 func (r *inventoryRequest) apply(req p.ItemStackRequest) bool {
 	if len(req.Actions) == 0 || r.menu.pending != nil {
 		return false
+	}
+	if len(req.Actions) > 1 {
+		if src, _, _, ok := transferAction(req.Actions[0]); ok && src.Container.ContainerID == p.ContainerFurnaceResult {
+			return r.splitFurnace(req.Actions)
+		}
 	}
 	if handled, ok := r.bundleRequest(req.Actions); handled {
 		return ok
@@ -191,6 +198,44 @@ func (r *inventoryRequest) apply(req p.ItemStackRequest) bool {
 	return len(r.clicks) > 0 || r.creativeSlot >= 0
 }
 
+func transferAction(action p.StackRequestAction) (src, dst p.StackRequestSlotInfo, count byte, ok bool) {
+	switch a := action.(type) {
+	case *p.TakeStackRequestAction:
+		return a.Source, a.Destination, a.Count, true
+	case *p.PlaceStackRequestAction:
+		return a.Source, a.Destination, a.Count, true
+	}
+	return
+}
+
+// Java cannot put a remainder back into the furnace output.
+func (r *inventoryRequest) splitFurnace(actions []p.StackRequestAction) bool {
+	src, _, _, _ := transferAction(actions[0])
+	n := r.resolve(src)
+	if n < 0 {
+		return false
+	}
+	var count int32
+	for _, a := range actions {
+		_, _, amount, ok := transferAction(a)
+		if !ok || amount == 0 {
+			return false
+		}
+		count += int32(amount)
+	}
+	if count != r.slots[n].Count && count != (r.slots[n].Count+1)/2 || !r.take(n, count) {
+		return false
+	}
+	for _, a := range actions {
+		from, to, amount, _ := transferAction(a)
+		dest := r.resolve(to)
+		if r.resolve(from) != n || dest < 0 || dest == r.clickPlan.cursor() || !r.place(dest, int32(amount)) {
+			return false
+		}
+	}
+	return true
+}
+
 func (r *inventoryRequest) transfer(src, dest p.StackRequestSlotInfo, count int32, creative uint32) bool {
 	to := r.resolve(dest)
 	if to < 0 || count <= 0 {
@@ -233,10 +278,10 @@ func (r *inventoryRequest) transfer(src, dest p.StackRequestSlotInfo, count int3
 }
 
 func (r *inventoryRequest) commit(response *p.ItemStackResponse) bool {
-	if len(r.clicks) > r.budget || r.creativeStack.PreviewOnly() {
+	if len(r.clicks)+r.placements > r.budget || r.creativeStack.PreviewOnly() {
 		return false
 	}
-	r.budget -= len(r.clicks)
+	r.budget -= len(r.clicks) + r.placements
 	send := func(err error) bool { r.forward(err); return err == nil }
 	if r.command != nil && !send(r.command()) {
 		return false
@@ -256,6 +301,9 @@ func (r *inventoryRequest) commit(response *p.ItemStackResponse) bool {
 	}
 	if !r.before && r.creativeSlot >= 0 && !send(r.java.CreativeSlot(int16(r.creativeSlot), r.creativeStack)) {
 		return false
+	}
+	for n := range r.consumed {
+		r.menu.slots[n].request = r.id
 	}
 	changed := false
 	for n, s := range r.slots {

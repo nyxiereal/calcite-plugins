@@ -272,3 +272,28 @@ func WithProperty(id uint32, key, value string) uint32 {
 	}
 	return id - values[Property(id, key)] + next
 }
+
+// PistonMovable excludes blocks that Java breaks, leaves behind or only pushes forward.
+func PistonMovable(id uint32, pushing bool) bool {
+	if id >= stateCount || Collision(id) != Solid {
+		return false
+	}
+	info := Info(id)
+	switch info.Name {
+	case "minecraft:obsidian", "minecraft:crying_obsidian", "minecraft:respawn_anchor", "minecraft:reinforced_deepslate", "minecraft:piston_head":
+		return false
+	case "minecraft:piston", "minecraft:sticky_piston":
+		return Property(id, "extended") == "false"
+	}
+	s := facts.States[id]
+	if info.Hardness < 0 || s.Actor != 0 && facts.Actors[s.Actor].Type >= 0 {
+		return false
+	}
+	switch facts.Profiles[s.Profile].Push {
+	case "PUSH":
+		return pushing
+	case "PUSH_PULL", "IGNORE_ENTITY":
+		return true
+	}
+	return false
+}

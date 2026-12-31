@@ -18,11 +18,25 @@ type borderQuery struct {
 	bounds *collision.Border
 }
 
+func (s *session) insideBorderPoint(x, z float64) bool {
+	q := borderQuery{now: time.Now()}
+	s.dispatch(&q)
+	b := q.bounds
+	return b == nil || x > b.MinX && x < b.MaxX && z > b.MinZ && z < b.MaxZ
+}
+
+func (s *session) insideBorder(pos model.BlockPos) bool {
+	return s.insideBorderPoint(float64(pos.X)+.5, float64(pos.Z)+.5)
+}
+
 func init() {
 	register(func(s *session) {
 		shown := make(map[uuid.UUID]bool)
 		changes := make(map[uuid.UUID]p.Waypoint)
-		var ticks int
+		edge := borderView{session: s, warning: 5}
+		on(s, edge.update)
+		on(s, func(tick) { edge.refresh() })
+		on(s, func(worldReset) { edge.show(nil, false); edge = borderView{session: s, warning: 5} })
 		on(s, func(e java.Waypoint) {
 			id := e.UUID
 			if id == uuid.Nil && e.Name != "" {
@@ -76,16 +90,7 @@ func init() {
 				clear(changes)
 				s.send(pk)
 			}
-			ticks++
-			if ticks%10 == 0 {
-				q := borderQuery{now: time.Now()}
-				s.dispatch(&q)
-				if q.bounds != nil {
-					for _, v := range borderPoints(s.pos.Pos, q.bounds) {
-						s.send(&packet.LevelEvent{EventType: packet.LevelEventParticleLegacyEvent | packet.ParticleTypeRisingBorderDust, Position: v})
-					}
-				}
-			}
+
 		})
 	})
 }
