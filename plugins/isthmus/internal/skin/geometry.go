@@ -15,7 +15,8 @@ var (
 
 type patch struct {
 	Geometry struct {
-		Default string `json:"default"`
+		Default      string `json:"default"`
+		AnimatedFace string `json:"animated_face,omitempty"`
 	} `json:"geometry"`
 }
 
@@ -142,7 +143,10 @@ func normalizeGeometry(s *protocol.Skin) bool {
 		return false
 	}
 	var p patch
-	if !boundedJSON(s.SkinResourcePatch) || json.Unmarshal(s.SkinResourcePatch, &p) != nil || !geometryID.MatchString(p.Geometry.Default) {
+	if !boundedJSON(s.SkinResourcePatch) || json.Unmarshal(s.SkinResourcePatch, &p) != nil {
+		return false
+	}
+	if !geometryID.MatchString(p.Geometry.Default) || p.Geometry.AnimatedFace != "" && !geometryID.MatchString(p.Geometry.AnimatedFace) {
 		return false
 	}
 	s.SkinResourcePatch, _ = json.Marshal(p)
@@ -156,7 +160,7 @@ func normalizeGeometry(s *protocol.Skin) bool {
 			return false
 		}
 		s.SkinGeometry = []byte("{}")
-		return p.Geometry.Default == "geometry.humanoid.custom" || p.Geometry.Default == "geometry.humanoid.customSlim"
+		return p.Geometry.AnimatedFace == "" && (p.Geometry.Default == "geometry.humanoid.custom" || p.Geometry.Default == "geometry.humanoid.customSlim")
 	}
 	if !version.MatchString(file.Version) || len(file.Models) > 8 {
 		return false
@@ -170,7 +174,7 @@ func normalizeGeometry(s *protocol.Skin) bool {
 		}
 		seen[g.Description.ID] = true
 	}
-	if !seen[p.Geometry.Default] {
+	if !seen[p.Geometry.Default] || p.Geometry.AnimatedFace != "" && !seen[p.Geometry.AnimatedFace] {
 		return false
 	}
 	s.SkinGeometry, _ = json.Marshal(file)

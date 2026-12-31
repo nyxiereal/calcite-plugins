@@ -24,7 +24,7 @@ func testBlocks() *blockActions {
 
 func TestDigSpeed(t *testing.T) {
 	a := testBlocks()
-	d := &excavation{state: 1, rule: world.Mining{Tool: "diamond_pickaxe", Efficiency: 2}}
+	d := &excavation{digTarget: digTarget{state: 1}, rule: world.Mining{Tool: "diamond_pickaxe", Efficiency: 2}}
 	base := a.speed(d)
 	if math.Abs(float64(base-13.0/45)) > 1e-6 {
 		t.Fatal(base)
@@ -114,11 +114,57 @@ func TestDigEffects(t *testing.T) {
 		return nil
 	}
 	for face := range byte(6) {
-		d := &excavation{state: 1, face: face, pos: model.BlockPos{Y: 3}}
+		d := &excavation{digTarget: digTarget{state: 1, face: face, pos: model.BlockPos{Y: 3}}}
 		a.destroyEffects(d)
 		if len(events) != 2 || events[0].EventType != packet.LevelEventParticlesCrackBlockDown+int32(face) || events[1].EventType != packet.LevelEventParticlesDestroyBlock || events[1].Position[1] != 3 || events[1].EventData != int32(world.NetworkID(1)) {
 			t.Fatal(events)
 		}
 		events = nil
+	}
+}
+
+func TestPredictedDigWaitsForFullProgress(t *testing.T) {
+	a := testBlocks()
+	a.java = new(java.Client)
+	first, second := model.BlockPos{}, model.BlockPos{X: 1}
+	a.terrain.set(model.BlockChange{Pos: second, State: 1}, 0)
+	rules := bedrockRules{t: t}
+	var restored []p.BlockPos
+	a.writePacket = func(pk packet.Packet) error {
+		rules.check(pk)
+		if u, ok := pk.(*packet.UpdateBlock); ok && u.Layer == 0 {
+			restored = append(restored, u.Position)
+		}
+		return nil
+	}
+	a.action(p.PlayerActionStartBreak, bedPos(first), 1)
+	for range 104 {
+		a.mineTick()
+	}
+	a.action(p.PlayerActionPredictDestroyBlock, bedPos(first), 1)
+	a.action(p.PlayerActionStopBreak, bedPos(first), 1)
+	a.action(p.PlayerActionContinueDestroyBlock, bedPos(second), 1)
+	a.action(p.PlayerActionStopBreak, bedPos(second), 1)
+	for range 44 {
+		a.mineTick()
+	}
+	if a.seq != 1 || len(restored) != 0 || a.dig == nil || a.dig.pos != first {
+		t.Fatalf("tick 149: sequence %d, restored %v, dig %+v", a.seq, restored, a.dig)
+	}
+	a.mineTick()
+	if a.predictions[first] != 2 || len(restored) != 0 {
+		t.Fatalf("tick 150: predictions %v, restored %v", a.predictions, restored)
+	}
+	a.mineTick()
+	if a.seq != 3 || a.dig == nil || a.dig.pos != second || a.dig.progress != float64(a.dig.rate) {
+		t.Fatalf("next block did not start with one swing: %+v", a.dig)
+	}
+	a.ack(2)
+	if len(restored) != 1 || restored[0] != bedPos(first) {
+		t.Fatalf("Java refused the first break, restored %v", restored)
+	}
+	a.action(p.PlayerActionAbortBreak, bedPos(second), -1)
+	if a.dig != nil || len(restored) != 2 || restored[1] != bedPos(second) {
+		t.Fatalf("abort restored %v", restored)
 	}
 }

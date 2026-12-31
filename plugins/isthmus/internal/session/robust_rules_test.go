@@ -14,6 +14,7 @@ import (
 // One checker per Bedrock client. A recipe delta depends on every preceding
 // packet, including the last full clear and any open container.
 type bedrockRules struct {
+	overworldSections         uint32
 	t                         testing.TB
 	buf                       bytes.Buffer
 	creative, screen, furnace bool
@@ -126,8 +127,18 @@ func (r *bedrockRules) validate(pk packet.Packet) error {
 				return fmt.Errorf("end gateway has no exit coordinates")
 			}
 		}
+	case *packet.DimensionData:
+		for _, def := range v.Definitions {
+			if def.Name != "minecraft:overworld" {
+				continue
+			}
+			if def.MinimumY < -512 || def.MinimumY > -64 || def.HeightRange < 384 || def.HeightRange > 1024 || def.MinimumY+def.HeightRange > 512 || def.MinimumY+def.HeightRange < 320 || def.HeightRange%16 != 0 || def.MinimumY%16 != 0 {
+				return fmt.Errorf("invalid Overworld range %d + %d", def.MinimumY, def.HeightRange)
+			}
+			r.overworldSections = uint32(def.HeightRange / 16)
+		}
 	case *packet.LevelChunk:
-		if v.Dimension < 0 || v.Dimension > 2 || v.SubChunkCount > [3]uint32{24, 8, 16}[v.Dimension] {
+		if v.Dimension < 0 || v.Dimension > 2 || v.SubChunkCount > [3]uint32{max(24, r.overworldSections), 8, 16}[v.Dimension] {
 			return fmt.Errorf("dimension %d with %d sections", v.Dimension, v.SubChunkCount)
 		}
 	case *packet.MovePlayer:
@@ -200,4 +211,14 @@ func TestBedrockRules(t *testing.T) {
 			t.Errorf("accepted invalid %T", pk)
 		}
 	}
+}
+
+func TestDeclaredHeight(t *testing.T) {
+	r := bedrockRules{t: t}
+	col := &packet.LevelChunk{SubChunkCount: 64}
+	if r.validate(col) == nil {
+		t.Fatal("accepted extended terrain before DimensionData")
+	}
+	r.check(&packet.DimensionData{Definitions: []p.DimensionDefinition{{Name: "minecraft:overworld", MinimumY: -512, HeightRange: 1024}}})
+	r.check(col)
 }

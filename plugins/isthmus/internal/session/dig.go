@@ -13,10 +13,15 @@ import (
 	"github.com/sandertv/gophertunnel/minecraft/protocol/packet"
 )
 
+type digTarget struct {
+	pos       model.BlockPos
+	state     uint32
+	face      byte
+	predicted bool
+}
+
 type excavation struct {
-	pos      model.BlockPos
-	state    uint32
-	face     byte
+	digTarget
 	slot     int32
 	tool     items.Stack
 	rule     world.Mining
@@ -85,11 +90,17 @@ func (a *blockActions) action(action int32, pos p.BlockPos, face int32) {
 	case p.PlayerActionStopSleeping:
 		a.forward(a.java.StopSleeping())
 	case p.PlayerActionAbortBreak:
+		if a.queuedDig != nil && a.queuedDig.pos == at {
+			a.cancelQueuedDig()
+			return
+		}
 		a.endDig(false)
 	case p.PlayerActionStopBreak, p.PlayerActionPredictDestroyBlock:
-		// Calcite counts the first swing and accepts STOP at 70 percent.
-		if d := a.dig; d != nil && d.pos == at && float32(d.progress) >= .7 && d.slot == a.heldSlot() && equalStack(d.tool, a.held(false)) {
-			a.endDig(true)
+		// Bedrock can predict air early. Only the mining tick may finish the break.
+		if d := a.dig; d != nil && d.pos == at {
+			d.predicted = true
+		} else if q := a.queuedDig; q != nil && q.pos == at {
+			q.predicted = true
 		} else if state, ok := a.target(at); ok && state != 0 {
 			a.restore(at)
 		}
@@ -108,6 +119,18 @@ func (a *blockActions) action(action int32, pos p.BlockPos, face int32) {
 			if d.face != byte(face) {
 				d.face = byte(face)
 				a.forward(a.java.Dig(java.ChangeDestroyDirection, at, d.face, a.next()))
+			}
+			return
+		}
+		// One input can finish a block and continue straight into the next.
+		if a.queuedDig != nil || a.dig != nil && a.dig.predicted {
+			if q := a.queuedDig; q != nil && q.pos == at {
+				q.face = byte(face)
+				return
+			}
+			a.cancelQueuedDig()
+			if state, ok := a.target(at); ok && state != 0 && a.predictions[at] == 0 {
+				a.queuedDig = &digTarget{pos: at, face: byte(face), state: state}
 			}
 			return
 		}
@@ -143,7 +166,7 @@ func (a *blockActions) startDig(at model.BlockPos, face byte) {
 		return
 	}
 	tool := a.held(false)
-	d := &excavation{pos: at, state: state, face: face, slot: a.heldSlot(), tool: tool, rule: a.itemContext().Mining(tool)}
+	d := &excavation{digTarget: digTarget{pos: at, state: state, face: face}, slot: a.heldSlot(), tool: tool, rule: a.itemContext().Mining(tool)}
 	d.rate = a.speed(d)
 	a.forward(a.java.Dig(java.StartDestroy, at, face, a.next()))
 	if a.joined.GameMode == 1 || d.rate >= 1 {
@@ -171,7 +194,17 @@ func (a *blockActions) destroyEffects(d *excavation) {
 	a.send(d.particle(packet.LevelEventParticlesCrackBlockDown+int32(d.face)), d.particle(packet.LevelEventParticlesDestroyBlock))
 }
 
+func (a *blockActions) cancelQueuedDig() {
+	if q := a.queuedDig; q != nil && q.predicted {
+		a.restore(q.pos)
+	}
+	a.queuedDig = nil
+}
+
 func (a *blockActions) endDig(finish bool) {
+	if !finish {
+		a.cancelQueuedDig()
+	}
 	d := a.dig
 	if d == nil {
 		return
@@ -186,6 +219,8 @@ func (a *blockActions) endDig(finish bool) {
 	if finish {
 		a.destroyEffects(d)
 		a.predict(d.pos)
+	} else if d.predicted {
+		a.restore(d.pos)
 	}
 }
 
@@ -206,6 +241,19 @@ func (a *blockActions) mineTick() {
 	}
 	d := a.dig
 	if d == nil {
+		if q := a.queuedDig; q != nil {
+			if state, ok := a.target(q.pos); !ok || state != q.state || a.joined.GameMode == 3 {
+				a.cancelQueuedDig()
+				return
+			}
+			a.queuedDig = nil
+			a.startDig(q.pos, q.face)
+			if a.dig != nil && a.dig.pos == q.pos {
+				a.dig.predicted = q.predicted
+			} else if q.predicted {
+				a.restore(q.pos)
+			}
+		}
 		return
 	}
 	if state, ok := a.target(d.pos); !ok || state != d.state || a.joined.GameMode == 3 {

@@ -45,6 +45,7 @@ type blockActions struct {
 	pose                               int32
 	reach                              float64
 	dig                                *excavation
+	queuedDig                          *digTarget
 	remote                             map[int32]cracks
 	effects                            [3]miningEffect
 	lastUse                            *interaction
@@ -94,6 +95,7 @@ func init() {
 				a.confirmSound(c)
 				delete(a.predictions, c.Pos)
 				if a.dig != nil && a.dig.pos == c.Pos && a.dig.state != c.State {
+					a.dig.predicted = false
 					a.endDig(false)
 				}
 			}

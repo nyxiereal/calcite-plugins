@@ -28,7 +28,7 @@ restart-pack e2e-pack:
 	+flock build/pack.lock $(MAKE) pack $(if $(filter restart-pack,$@),BRIDGE=tests/restart BUNDLE=$(FIXTURE),TAGS=-tags=isthmus_stats BUNDLE=$(STATS))
 
 unit:
-	CALCITE= go test -race ./internal/... ./tools/... ./tests/restart
+	CALCITE= go test -race ./cmd/bridge ./internal/... ./tools/... ./tests/restart
 	cargo test --locked -p isthmus
 
 # Each suite has a separate range of loopback ports. Only e2e needs the stats build.

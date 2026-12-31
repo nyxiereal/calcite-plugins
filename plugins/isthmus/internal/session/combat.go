@@ -20,34 +20,16 @@ type frameAction struct {
 func (a *actors) installCombat() {
 	s := a.session
 	a.installEmotes()
+	a.installEditors()
 	on(s, a.equipment)
 	on(s, func(q *actorOwner) { q.unique = a.owners[q.id] })
 	on(s, a.attributes)
 	on(s, a.effect)
-	on(s, func(e java.Animation) {
-		if v := a.ensure(e.EntityID); v != nil {
-			if pk := entity.Animation(v.Runtime, e.Action); pk != nil {
-				s.send(pk)
-			}
-		}
-	})
-	on(s, func(e java.SwingAnimation) {
-		if v := a.ensure(e.EntityID); v != nil && v.Runtime != self {
-			s.send(entity.Swing(v.Runtime, e.Hand == 1))
-		}
-	})
-	on(s, func(e java.EntityEvent) {
-		if v := a.ensure(e.EntityID); v != nil {
-			if a.equipmentEvent(v, e.Event) {
-				return
-			}
-			if pk := v.state.Type.Event(v.Runtime, e.Event); pk != nil {
-				s.send(pk)
-			}
-		}
-	})
-	on(s, func(e java.Hurt) { a.hurt(e.EntityID) })
-	on(s, func(e java.Damage) { a.hurt(e.EntityID) })
+	on(s, func(e java.Animation) { a.actorEvent(e.EntityID, e) })
+	on(s, func(e java.SwingAnimation) { a.actorEvent(e.EntityID, e) })
+	on(s, func(e java.EntityEvent) { a.actorEvent(e.EntityID, e) })
+	on(s, func(e java.Hurt) { a.actorEvent(e.EntityID, e) })
+	on(s, func(e java.Damage) { a.actorEvent(e.EntityID, java.Hurt{EntityID: e.EntityID}) })
 	on(s, a.pickup)
 	on(s, func(e java.Leash) {
 		if v := a.all[e.EntityID]; v != nil {
@@ -67,7 +49,7 @@ func (a *actors) installCombat() {
 	})
 	on(s, func(pk *packet.InventoryTransaction) {
 		u, ok := pk.TransactionData.(*p.UseItemOnEntityTransactionData)
-		if !ok || u == nil || s.dead || u.ActionType < 0 || u.ActionType > p.UseItemOnEntityActionAttack || u.Hand > p.HandSlotOffHand || u.HotBarSlot < 0 || u.HotBarSlot >= 9 {
+		if !ok || u == nil || !a.canInteract() || u.ActionType < 0 || u.ActionType > p.UseItemOnEntityActionAttack || u.Hand > p.HandSlotOffHand || u.HotBarSlot < 0 || u.HotBarSlot >= 9 {
 			return
 		}
 		slot := 36 + u.HotBarSlot
@@ -86,7 +68,7 @@ func (a *actors) installCombat() {
 		a.interact(u.TargetEntityRuntimeID, u.ActionType == p.UseItemOnEntityActionAttack, hand, at)
 	})
 	on(s, func(e *packet.Animate) {
-		if e.EntityRuntimeID == self && e.ActionType == packet.AnimateActionSwingArm && !s.dead && a.uses.Allow() {
+		if e.EntityRuntimeID == self && e.ActionType == packet.AnimateActionSwingArm && a.canInteract() && a.uses.Allow() {
 			s.dispatch(armSwing{animate: true})
 		}
 	})
@@ -97,7 +79,7 @@ func (a *actors) ensure(id int32) *actor {
 	if v == nil {
 		return nil
 	}
-	if !v.visible {
+	if !v.visible || len(v.pendingEffects) > 0 || len(v.pendingEvents) > 0 {
 		a.publishActor(v)
 	}
 	if !v.visible || v.frame != nil {
@@ -106,8 +88,16 @@ func (a *actors) ensure(id int32) *actor {
 	return v
 }
 
+func (a *actors) canInteract() bool {
+	if a.dead || a.local == nil || a.inventory == nil || a.inventory.menu != nil && a.inventory.menu.opened {
+		return false
+	}
+	_, sleeping := a.local.state.BedPosition()
+	return !sleeping
+}
+
 func (a *actors) interact(runtime uint64, attack bool, hand int32, at mgl32.Vec3) {
-	if a.dead || runtime <= self {
+	if runtime <= self || !a.canInteract() {
 		return
 	}
 	id, ok := a.ids.Java(runtime)
@@ -151,15 +141,50 @@ func (a *actors) interact(runtime uint64, attack bool, hand int32, at mgl32.Vec3
 			a.dispatch(armSwing{})
 		}
 	} else if a.uses.Allow() {
+		if _, ok := a.commandCart(runtime); ok {
+			a.send(&packet.ContainerOpen{WindowID: 1, ContainerType: p.ContainerTypeCommandBlock, ContainerEntityUniqueID: int64(runtime)})
+			return
+		}
 		a.forward(a.java.Interact(id, hand, model.Vec3{X: float64(at[0]), Y: float64(at[1]), Z: float64(at[2])}, a.sneaking))
 	}
 }
 
-func (a *actors) hurt(id int32) {
-	if v := a.ensure(id); v != nil && !v.hurt {
-		a.send(&packet.ActorEvent{EntityRuntimeID: v.Runtime, EventType: packet.ActorEventHurt})
-		v.hurt = true
-		a.dirty[v] = true
+func (a *actors) actorEvent(id int32, e java.Event) {
+	if !a.ready {
+		// Cap transient animations separately from persistent effects and passenger state.
+		if v := a.all[id]; v != nil && len(v.pendingEvents) < 16 {
+			v.pendingEvents = append(v.pendingEvents, e)
+			a.dirty[v] = true
+		}
+		return
+	}
+	if v := a.ensure(id); v != nil {
+		a.sendActorEvent(v, e)
+	}
+}
+
+func (a *actors) sendActorEvent(v *actor, event java.Event) {
+	switch e := event.(type) {
+	case java.Animation:
+		if pk := entity.Animation(v.Runtime, e.Action); pk != nil {
+			a.send(pk)
+		}
+	case java.SwingAnimation:
+		if v.Runtime != self {
+			a.send(entity.Swing(v.Runtime, e.Hand == 1))
+		}
+	case java.EntityEvent:
+		if !a.equipmentEvent(v, e.Event) {
+			if pk := v.state.Type.Event(v.Runtime, e.Event); pk != nil {
+				a.send(pk)
+			}
+		}
+	case java.Hurt:
+		if !v.hurt {
+			a.send(&packet.ActorEvent{EntityRuntimeID: v.Runtime, EventType: packet.ActorEventHurt})
+			v.hurt = true
+			a.dirty[v] = true
+		}
 	}
 }
 
@@ -173,8 +198,14 @@ func (a *actors) equipment(e java.Equipment) {
 	}
 	a.dirty[v] = true
 	for _, slot := range e.Slots {
-		if v.player && !a.config.Unverified && a.skins != nil && slot.Slot == byte(entity.Head) && a.helmetTexture(slot.Stack) != (heads.Texture{}) {
-			slot.Stack = items.Stack{}
+		if !a.config.Unverified && a.skins != nil && slot.Slot == byte(entity.Head) && (v.player || v.state.Type.Java == "minecraft:armor_stand") {
+			texture := a.helmetTexture(slot.Stack)
+			if !v.player {
+				a.dispatch(standHead{v, texture})
+			}
+			if texture != (heads.Texture{}) {
+				slot.Stack = items.Stack{}
+			}
 		}
 		pk, err := v.state.Equip(a.context(), v.equipment, v.Runtime, entity.Slot(slot.Slot), slot.Stack)
 		if err != nil {
@@ -208,6 +239,9 @@ func (a *actors) attributes(e java.Attributes) {
 		name, value, ok := entity.AttributeValue(attr.ID, attr.Base, mods)
 		if !ok {
 			continue
+		}
+		if v.Runtime == self {
+			a.playerState.rememberAttribute(attr.ID, value)
 		}
 		switch name {
 		case "minecraft:movement_speed":
@@ -250,6 +284,24 @@ func (a *actors) attributes(e java.Attributes) {
 }
 
 func (a *actors) effect(e java.MobEffect) {
+	if !a.ready {
+		v := a.all[e.EntityID]
+		if v == nil {
+			return
+		}
+		if e.Remove {
+			delete(v.pendingEffects, e.Effect)
+			return
+		}
+		if pk := entity.Effect(v.Runtime, e.Effect, e.Amplifier, e.Duration, e.Flags, packet.MobEffectAdd); pk != nil {
+			if v.pendingEffects == nil {
+				v.pendingEffects = make(map[int32]*packet.MobEffect)
+			}
+			v.pendingEffects[e.Effect] = pk
+			a.dirty[v] = true
+		}
+		return
+	}
 	v := a.ensure(e.EntityID)
 	if v == nil || e.Effect < 0 || e.Effect >= 64 {
 		return

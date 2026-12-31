@@ -12,13 +12,23 @@ import (
 
 func init() {
 	register(func(s *session) {
-		bars := bossBars{session: s, next: 1 << 48, bars: make(map[uuid.UUID]packet.BossEvent)}
+		bars := bossBars{session: s, initialised: s.spawned, next: 1 << 48, bars: make(map[uuid.UUID]packet.BossEvent)}
 		on(s, bars.update)
-		on(s, func(spawned) {
-			for _, bar := range bars.bars {
-				bars.show(bar)
+		show := func() {
+			if bars.initialised && s.ready && !s.playerState.dimension {
+				for _, bar := range bars.bars {
+					bars.show(bar)
+				}
+			}
+		}
+		on(s, func(pk *packet.SetLocalPlayerAsInitialised) {
+			if pk.EntityRuntimeID == self && !bars.initialised {
+				bars.initialised = true
+				show()
 			}
 		})
+		on(s, func(spawned) { show() })
+		on(s, func(dimensionReady) { show() })
 		on(s, func(worldReset) {
 			for _, bar := range bars.bars {
 				bars.hide(bar)
@@ -105,6 +115,7 @@ func (s *session) titlePacket(e java.Title) *packet.SetTitle {
 }
 
 type bossBars struct {
+	initialised bool
 	*session
 	next int64
 	bars map[uuid.UUID]packet.BossEvent
@@ -120,7 +131,7 @@ func (b *bossBars) update(e java.BossBar) {
 		bar.BossEntityUniqueID = b.next
 	}
 	if e.Action == 1 {
-		if b.ready {
+		if b.initialised && b.ready && !b.playerState.dimension {
 			b.hide(bar)
 		}
 		delete(b.bars, e.ID)
@@ -141,7 +152,7 @@ func (b *bossBars) update(e java.BossBar) {
 	}
 	old := b.bars[e.ID]
 	b.bars[e.ID] = bar
-	if !b.ready || bar == old {
+	if !b.initialised || !b.ready || b.playerState.dimension || bar == old {
 		return
 	}
 	if !exists {

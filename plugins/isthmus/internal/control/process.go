@@ -121,6 +121,7 @@ func (b *Bridge) guardMemory(ctx context.Context) {
 	gc := time.NewTicker(10 * time.Second)
 	defer gc.Stop()
 	pressure := gcPressure{previous: readCPU()}
+	var previous int
 	for {
 		select {
 		case <-ctx.Done():
@@ -129,12 +130,19 @@ func (b *Bridge) guardMemory(ctx context.Context) {
 			pressure.observe(b, readCPU())
 		case <-ticker.C:
 			b.mu.RLock()
-			capMiB := b.settings.MemoryCapMiB
+			pending := b.pendingCapMiB
 			b.mu.RUnlock()
-			if capMiB == 0 {
-				capMiB = initialCapMiB
+			first := pending != 0 && pending != previous
+			if first {
+				// A forced GC can take longer than a control socket deadline.
+				debug.FreeOSMemory()
 			}
-			if err := checkMemory(capMiB); err != nil {
+			previous = pending
+			rss, err := residentBytes()
+			if err == nil {
+				err = b.checkMemory(rss, pending, first)
+			}
+			if err != nil {
 				fmt.Fprintln(os.Stderr, err)
 				os.Exit(1)
 			}
@@ -142,21 +150,41 @@ func (b *Bridge) guardMemory(ctx context.Context) {
 	}
 }
 
-func checkMemory(capMiB int) error {
+func (b *Bridge) checkMemory(rss int64, pending int, first bool) error {
+	b.mu.Lock()
+	capMiB := b.settings.MemoryCapMiB
+	if capMiB == 0 {
+		capMiB = initialCapMiB
+	}
+	// Leave 10% for allocations between samples. A newer reload supersedes this one.
+	waiting := pending != 0 && b.pendingCapMiB == pending
+	if waiting && rss <= (int64(pending)<<20)*9/10 {
+		b.settings.MemoryCapMiB = pending
+		b.pendingCapMiB = 0
+		waiting = false
+	}
+	b.mu.Unlock()
+	if rss >= int64(capMiB)<<20 {
+		return fmt.Errorf("bridge RSS reached %d MiB, exiting at memory_cap_mib=%d", rss>>20, capMiB)
+	}
+	if waiting && first {
+		b.Log(fmt.Sprintf("Warning: Keeping the %d MiB cap until RSS falls to 90%% of memory_cap_mib=%d. Current RSS is %d MiB.", capMiB, pending, rss>>20))
+	}
+	return nil
+}
+
+func residentBytes() (int64, error) {
 	data, err := os.ReadFile("/proc/self/statm")
 	if err != nil {
-		return err
+		return 0, err
 	}
 	fields := bytes.Fields(data)
 	if len(fields) < 2 {
-		return fmt.Errorf("cannot read bridge RSS")
+		return 0, fmt.Errorf("cannot read bridge RSS")
 	}
 	pages, err := strconv.ParseInt(string(fields[1]), 10, 64)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if rss := pages * int64(os.Getpagesize()); rss >= int64(capMiB)<<20 {
-		return fmt.Errorf("bridge RSS reached %d MiB, exiting at memory_cap_mib=%d", rss>>20, capMiB)
-	}
-	return nil
+	return pages * int64(os.Getpagesize()), nil
 }

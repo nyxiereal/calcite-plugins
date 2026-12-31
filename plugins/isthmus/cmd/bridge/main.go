@@ -63,6 +63,7 @@ func serve(ctx context.Context, c control.Settings, b *control.Bridge) error {
 	}
 	b.Log("Isthmus is accepting Bedrock players")
 	var players sync.WaitGroup
+	refusals := make(chan struct{}, 8)
 	// Disconnect admitted players with the shutdown reason before closing their transport.
 	ctx, cancel := context.WithCancel(ctx)
 	ctx = text.WithLanguages(ctx, "plugins/isthmus/lang", b.Log)
@@ -94,7 +95,7 @@ func serve(ctx context.Context, c control.Settings, b *control.Bridge) error {
 			return err
 		case p := <-incoming:
 			if !b.Admit() {
-				_ = p.Disconnect("Server full or restarting")
+				refuse(&players, refusals, p)
 				continue
 			}
 			players.Go(func() {
@@ -119,5 +120,22 @@ func serve(ctx context.Context, c control.Settings, b *control.Bridge) error {
 				session.Run(ctx, p, b.Settings(), skins, b.Log)
 			})
 		}
+	}
+}
+
+// A graceful disconnect can take two seconds. Keep accepting new players
+// even when all refusal slots are waiting for their clients to drain.
+func refuse(players *sync.WaitGroup, slots chan struct{}, p interface {
+	Disconnect(string) error
+	Close() error
+}) {
+	select {
+	case slots <- struct{}{}:
+		players.Go(func() {
+			defer func() { <-slots }()
+			_ = p.Disconnect("Server full or restarting")
+		})
+	default:
+		_ = p.Close()
 	}
 }

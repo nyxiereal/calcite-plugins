@@ -18,6 +18,7 @@ type attackIndicator struct {
 
 func (u *ui) installIndicator() {
 	reset := func(worldReset) {
+		u.hideIndicator()
 		u.charge = attackIndicator{mode: u.charge.mode, speed: 4, held: -1, times: defaultTitleTimes()}
 	}
 	reset(worldReset{})

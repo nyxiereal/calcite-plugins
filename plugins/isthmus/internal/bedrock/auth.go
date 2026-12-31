@@ -41,14 +41,21 @@ type claims struct {
 	Name string `json:"xname"`
 }
 
-func (a *authenticator) verifyOffer(ctx context.Context, remote *nethernet.RemoteIdentity) (uint64, *ecdsa.PublicKey, error) {
+func (a *authenticator) verifyOffer(ctx context.Context, remote *nethernet.RemoteIdentity) (*offerState, error) {
 	if a.test {
 		key, err := remote.PublicKey(true)
-		return 0, key, err
+		return &offerState{key: key}, err
 	}
 	c, key, err := a.verify(ctx, remote.Assertion.Token, nil)
+	if err != nil {
+		return nil, err
+	}
+	issued := c.IssuedAt
+	if issued == nil {
+		issued = c.NotBefore
+	}
 	xuid, _ := strconv.ParseUint(c.XUID, 10, 63)
-	return xuid, key, err
+	return &offerState{xuid: xuid, key: key, issued: issued.Time()}, nil
 }
 
 func (a *authenticator) verify(ctx context.Context, token string, peer *ecdsa.PublicKey) (claims, *ecdsa.PublicKey, error) {

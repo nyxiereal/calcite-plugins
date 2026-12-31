@@ -213,6 +213,8 @@ func (e *encoder) biomes(s *model.Section, regs model.Registries, fallback uint3
 		if uint64(id) < uint64(len(regs.Biomes)) {
 			if mapped, ok := biomeIDs[regs.Biomes[id]]; ok {
 				biome = mapped
+			} else if rid := regs.CustomBiomes[id]; rid >= firstCustomBiome && rid < firstCustomBiome+maxCustomBiomes {
+				biome = uint32(rid)
 			}
 		}
 		cells[i] = e.add(uint16(biome))

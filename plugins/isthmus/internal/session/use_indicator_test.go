@@ -117,6 +117,12 @@ func TestServerTitlePriority(t *testing.T) {
 	d.dispatch(attackCharge{})
 	tickN(1)
 	expectIndicator()
+
+	d.reset(false)
+	if len(titles) != 2 || titles[0].ActionType != packet.TitleActionClear || titles[1].ActionType != packet.TitleActionSetDurations ||
+		titles[1].FadeInDuration != 5 || titles[1].RemainDuration != 100 || titles[1].FadeOutDuration != 10 {
+		t.Fatalf("world reset did not restore the server title times: %v", titles)
+	}
 }
 
 func TestActionBarIndicatorAfterTitleReset(t *testing.T) {

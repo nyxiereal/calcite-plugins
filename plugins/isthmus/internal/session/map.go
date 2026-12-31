@@ -3,6 +3,7 @@ package session
 import (
 	"image"
 	"image/color"
+	"slices"
 	"time"
 
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/entity"
@@ -50,7 +51,13 @@ func decoration(icon java.MapIcon, lang text.Language) (p.MapDecoration, bool) {
 	return d, true
 }
 
+const (
+	mapCacheSize = 512
+	maxMapFrames = 1024
+)
+
 type mapImage struct {
+	frames                            int
 	pixels                            [128 * 128]byte
 	dirty                             image.Rectangle
 	icons                             []p.MapDecoration
@@ -58,22 +65,47 @@ type mapImage struct {
 	locked, wanted, updated, received bool
 	last                              time.Time
 }
+type mapFrame struct {
+	kind  entity.Type
+	image *mapImage
+}
+
+func (f *mapFrame) set(img *mapImage) {
+	if f.image != nil {
+		f.image.frames--
+	}
+	f.image = img
+	if img != nil {
+		img.frames++
+	}
+}
+
 type mapCache struct {
 	*session
-	images            map[int32]*mapImage
-	frames            map[int32]entity.Type
-	requests, updates *rate.Limiter
+	images                      map[int32]*mapImage
+	frames                      map[int32]*mapFrame
+	requests, pictures, markers *rate.Limiter
 }
 
 func init() {
 	register(func(s *session) {
-		m := mapCache{s, make(map[int32]*mapImage), make(map[int32]entity.Type), rate.NewLimiter(6, 12), rate.NewLimiter(10, 3)}
+		m := mapCache{s, make(map[int32]*mapImage), make(map[int32]*mapFrame), rate.NewLimiter(6, 12), rate.NewLimiter(20, 4), rate.NewLimiter(10, 3)}
 		pending := make(map[int32]bool)
-		on(s, func(worldReset) { clear(m.frames); clear(pending) })
+		on(s, func(worldReset) {
+			for _, f := range m.frames {
+				f.set(nil)
+			}
+			clear(m.frames)
+			clear(pending)
+		})
 		on(s, func(java.Reconfiguring) { clear(m.images) })
 		on(s, func(spawned) { m.item(s.held(false)); m.item(s.held(true)) })
 		on(s, func(e java.MapData) {
-			m.get(e.ID).apply(e, s.language)
+			img := m.get(e.ID)
+			if img == nil {
+				return
+			}
+			img.apply(e, s.language)
 			if pending[e.ID] {
 				m.request(e.ID)
 				delete(pending, e.ID)
@@ -93,64 +125,94 @@ func init() {
 		})
 		on(s, func(heldChanged) { m.item(s.held(false)); m.item(s.held(true)) })
 		on(s, func(e java.EntitySpawn) {
-			if t, ok := entity.Lookup(e.Type); ok && (t.Java == "minecraft:item_frame" || t.Java == "minecraft:glow_item_frame") && len(m.frames) < 1024 {
-				m.frames[e.EntityID] = t
+			if t, ok := entity.Lookup(e.Type); ok && (t.Java == "minecraft:item_frame" || t.Java == "minecraft:glow_item_frame") && len(m.frames) < maxMapFrames {
+				if previous := m.frames[e.EntityID]; previous != nil {
+					previous.set(nil)
+				}
+				m.frames[e.EntityID] = &mapFrame{kind: t}
 			}
 		})
-		on(s, func(e java.EntityRemove) { delete(m.frames, e.EntityID) })
+		on(s, func(e java.EntityRemove) {
+			if f := m.frames[e.EntityID]; f != nil {
+				f.set(nil)
+				delete(m.frames, e.EntityID)
+			}
+		})
 		on(s, func(e java.EntityMetadata) {
-			if t, ok := m.frames[e.EntityID]; ok {
-				fields, err := t.DecodeMetadata(e.Data)
+			if f, ok := m.frames[e.EntityID]; ok {
+				fields, err := f.kind.DecodeMetadata(e.Data)
 				if err != nil {
 					return
 				}
 				for _, field := range fields {
 					if stack, ok := field.Data.(items.Stack); ok {
-						m.item(stack)
+						f.set(m.item(stack))
 					}
 				}
 			}
 		})
-		on(s, func(tick) {
-			for id, img := range m.images {
-				if img.wanted && img.received && img.updated {
-					if !m.updates.Allow() {
-						return
-					}
-					s.send(img.packet(id, byte(s.terrain.dimension)))
-				}
-			}
-		})
+		on(s, func(tick) { m.flush() })
 	})
 }
 
-func (m *mapCache) item(stack items.Stack) {
+// Moving markers on a wall of maps must not delay pictures the player has not seen yet.
+func (m *mapCache) flush() {
+	if m.bed.Backlogged() {
+		return
+	}
+	for _, picture := range []bool{true, false} {
+		limit := m.markers
+		if picture {
+			limit = m.pictures
+		}
+		for id, img := range m.images {
+			if !img.wanted || !img.received || !img.updated || img.dirty.Empty() == picture {
+				continue
+			}
+			if !limit.Allow() {
+				break
+			}
+			m.send(img.packet(id, byte(m.terrain.dimension)))
+		}
+	}
+}
+
+func (m *mapCache) item(stack items.Stack) *mapImage {
 	for _, component := range stack.Added {
 		if items.ComponentName(component.Type) != "minecraft:map_id" {
 			continue
 		}
 		if view, err := m.itemContext().Bedrock(stack, 1); err == nil {
 			if id, ok := view.Stack.NBTData["map_uuid"].(int64); ok {
-				m.request(int32(id))
+				return m.request(int32(id))
 			}
 		}
-		return
+		break
 	}
+	return nil
 }
 
 func (m *mapCache) get(id int32) *mapImage {
 	img := m.images[id]
 	if img == nil {
-		if len(m.images) >= 32 {
+		if len(m.images) >= mapCacheSize {
 			var victim int32
 			var oldest time.Time
 			for k, v := range m.images {
+				if v.frames > 0 || v.wanted && v.updated {
+					continue
+				}
 				if oldest.IsZero() || v.last.Before(oldest) {
 					oldest = v.last
 					victim = k
 				}
 			}
-			delete(m.images, victim)
+			if !oldest.IsZero() {
+				delete(m.images, victim)
+			} else if len(m.images) >= mapCacheSize+maxMapFrames {
+				// All entries are pinned. Bound memory even if Java never sends an image.
+				return nil
+			}
 		}
 		img = &mapImage{}
 		m.images[id] = img
@@ -159,27 +221,43 @@ func (m *mapCache) get(id int32) *mapImage {
 	return img
 }
 
-func (m *mapCache) request(id int32) {
+func (m *mapCache) request(id int32) *mapImage {
 	img := m.get(id)
+	if img == nil {
+		return nil
+	}
 	img.wanted, img.updated = true, true
 	img.dirty = image.Rect(0, 0, 128, 128)
+	return img
 }
 
 func (img *mapImage) apply(e java.MapData, lang text.Language) {
-	img.updated, img.received = true, true
-	img.scale, img.locked = min(e.Scale, 4), e.Locked
+	// Java repeats the markers of framed maps even when nothing moved.
+	scale := min(e.Scale, 4)
+	img.updated = img.updated || scale != img.scale || e.Locked != img.locked
+	img.scale, img.locked = scale, e.Locked
 	if e.Icons != nil {
-		img.icons = img.icons[:0]
+		var icons []p.MapDecoration
 		for _, icon := range e.Icons[:min(len(e.Icons), 128)] {
 			if d, ok := decoration(icon, lang); ok {
-				img.icons = append(img.icons, d)
+				icons = append(icons, d)
 			}
 		}
+		img.updated = img.updated || !slices.Equal(icons, img.icons)
+		img.icons = icons
 	}
 	x, y, w, h := int(e.X), int(e.Y), int(e.Width), int(e.Height)
 	if w == 0 || h == 0 || x+w > 128 || y+h > 128 || len(e.Colors) != w*h {
 		return
 	}
+	// A patch cannot reconstruct a map that Java sent before cache eviction.
+	if !img.received {
+		if w != 128 || h != 128 {
+			return
+		}
+		img.received = true
+	}
+	img.updated = true
 	img.dirty = img.dirty.Union(image.Rect(x, y, x+w, y+h))
 	for row := range h {
 		copy(img.pixels[(y+row)*128+x:], e.Colors[row*w:(row+1)*w])
@@ -187,6 +265,9 @@ func (img *mapImage) apply(e java.MapData, lang text.Language) {
 }
 
 func (img *mapImage) packet(id int32, dimension byte) *packet.ClientBoundMapItemData {
+	if !img.received {
+		return nil
+	}
 	objects := make([]p.MapTrackedObject, len(img.icons))
 	for i := range objects {
 		objects[i].EntityUniqueID = p.Option(int64(i) + 1)

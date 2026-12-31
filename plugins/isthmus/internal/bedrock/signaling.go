@@ -2,6 +2,8 @@ package bedrock
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -78,7 +80,7 @@ func (s *signaling) reserveLocked(ip string, xuid uint64, fingerprint string) (u
 			count++
 		}
 	}
-	if handshakes >= 24 || (xuid != 0 && account >= 3) || (count >= s.l.cfg.MaxPendingPerIP && !s.l.cfg.relay(addr)) {
+	if handshakes >= 24 || (xuid != 0 && account >= 3) || (count >= s.l.cfg.MaxPendingPerIP && !s.l.cfg.sharedRelay(addr)) {
 		return 0, nil
 	}
 	s.next++
@@ -145,11 +147,6 @@ func (s *signaling) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	ip, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
 	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
 	if err != nil {
 		w.WriteHeader(http.StatusRequestEntityTooLarge)
@@ -168,9 +165,6 @@ func (s *signaling) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	conn := r.Context().Value(httpConnKey{}).(*httpConn)
-	if conn.source.IsValid() {
-		ip = conn.source.String()
-	}
 	desc, err := nethernet.ParseDescription(&offer)
 	if err != nil || desc.Identity == nil || len(desc.DTLS.Fingerprints) != 1 {
 		w.WriteHeader(http.StatusForbidden)
@@ -181,8 +175,8 @@ func (s *signaling) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	xuid, key, err := s.l.auth.verifyOffer(r.Context(), desc.Identity)
-	if err != nil || desc.Identity.Verify(desc, key) != nil {
+	state, err := s.l.auth.verifyOffer(r.Context(), desc.Identity)
+	if err != nil || desc.Identity.Verify(desc, state.key) != nil {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
@@ -197,22 +191,27 @@ func (s *signaling) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	fingerprint = strings.Clone(fingerprint)
 	desc.DTLS.Fingerprints[0].Value = fingerprint
 	conn.active.Store(true)
-	state := &offerState{ip: ip, xuid: xuid, key: key, fingerprint: fingerprint, remote: desc.ICE, dtls: desc.DTLS, sctp: desc.SCTP}
-	answer, err := s.answer(state)
+	state.ip = conn.ip
+	if conn.source.IsValid() {
+		state.ip = conn.source
+	}
+	state.digest = sha256.Sum256(data)
+	state.fingerprint = fingerprint
+	state.remote, state.dtls, state.sctp = desc.ICE, desc.DTLS, desc.SCTP
+	state.local.UsernameFragment, state.local.Password = rand.Text()[:16], rand.Text()
+	state = s.park(state)
+	if state == nil {
+		w.WriteHeader(http.StatusTooManyRequests)
+		return
+	}
+	answer, err := state.answer()
 	if err != nil {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	if !s.park(state) {
-		w.WriteHeader(http.StatusTooManyRequests)
-		return
-	}
 	w.Header().Set("Content-Type", "application/sdp")
-	if _, err = io.WriteString(w, answer); err != nil {
-		s.mu.Lock()
-		delete(s.waiting, state.local.UsernameFragment)
-		s.mu.Unlock()
-	}
+	// The client can retry the same offer if this write fails.
+	_, _ = io.WriteString(w, answer)
 }
 
 // go-nethernet writes a loopback origin even behind NAT. Replace it and

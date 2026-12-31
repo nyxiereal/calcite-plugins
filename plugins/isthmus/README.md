@@ -8,11 +8,23 @@ Bedrock players can join a [Calcite](https://calcitemc.com) server alongside Jav
 
 ## What we tested
 
-We used the Bedrock 1.26.71 client on Linux to join a local Calcite server. The client loaded terrain and mobs, showed maps, scoreboards and titles, and stayed connected through a hot restart and recovery after a game process crash.
+We joined a local Calcite server with the Bedrock 1.26.71 client on Linux. We stayed connected through a hot restart. We also stayed on our horse through a game process crash. A crash in the bridge itself still disconnects Bedrock players.
 
-We mined and placed blocks, opened chests, crafted items, traded, slept, died and respawned. We also rode a horse, used a boat and travelled to the Nether. A crash in the bridge itself still disconnects Bedrock players. [Known issues](docs/known-issues.md) include losing items held on the inventory cursor during a server crash.
+- We mined and placed blocks, opened chests, crafted items, traded and used signs. We saw one message when we got into bed and slept through the night. We respawned instantly without a loading screen.
+- The death screen and Respawn button worked when we died during a server crash and when we joined while dead. Boss bars and our view direction survived a crash and a trip to the Nether.
+- We swam, used a boat and flew with an elytra and rockets. Terrain and mobs loaded. We saw fog at the world border and could not cross it.
+- A wall of 96 different maps filled in five seconds. We also saw banners, scoreboards and team colours on named mobs.
+- Titles stayed on screen when we switched items. We typed an answer in a dialog and confirmed the command.
+- We saw our own Character Creator skin and tested player heads on the floor, on walls and on armour stands.
 
-We haven't tested phones, consoles, touch controls, sound or a connection over the internet. Try the devices and public connection your players will use before moving them.
+### Known limits
+
+- Players using a Character Creator skin see a plain default head when they wear a player head.
+- A wall with more than 512 different maps can have blank maps.
+- Bedrock dialogs take an extra step to choose a button.
+- A server crash can [lose items on the inventory cursor](docs/known-issues.md).
+
+We haven't tested phones, consoles, touch controls, sound, play over the internet or how two real Bedrock clients see each other.
 
 ## Install
 
@@ -97,6 +109,18 @@ For a plain nftables forward with masquerading on a VPS, set only `relays` to th
 
 The bridge keeps its server key and cached global links in `plugins/isthmus/`. The plugin sets that directory to mode 0700.
 
+## Internet access
+
+The bridge needs outbound HTTPS for Xbox login verification. At startup it discovers the Minecraft authentication service and downloads its signing keys. It retries if that fails. Until it has a matching key, it refuses the login. A running bridge can still verify tokens with keys it already has.
+
+| Request | What happens during an outage |
+| --- | --- |
+| With global linking enabled, Isthmus sends the verified Xbox ID to `api.geysermc.org` unless a local link matches. | It uses a confirmed answer less than seven days old. Without one it asks the player to retry, so they cannot join under the wrong identity. |
+| Isthmus reads English from Calcite's vanilla cache or downloads it from `piston-data.mojang.com`. It gets the language index from `piston-meta.mojang.com` and translations from `resources.download.minecraft.net`. | It uses cached translations, then English or built-in fallback text. It checks the index and English files against pinned SHA-256 hashes and other translations against the SHA-1 hashes in the index, including on cache reads. |
+| Isthmus requests linked Java profiles by UUID from `sessionserver.mojang.com` and downloads skins and capes from `textures.minecraft.net`. | If a profile or texture is unavailable, the player can still join. Isthmus uses cached textures or a default skin. A missing cape does not hide an available skin. |
+
+The bridge keeps the language files in `plugins/isthmus/lang/`, textures in `plugins/isthmus/skins/` and global link answers in `plugins/isthmus/links-cache.json`.
+
 ## Restarts and updates
 
 Use Calcite's console `restart` for a hot handoff. The plugin reconnects after a handoff, child recovery or plugin reload, including while Calcite has paused an empty world. Calcite can close connections that have yet to finish login. A bridge crash disconnects its Bedrock players. Isthmus retries after half a second and doubles the delay up to 30 seconds.
@@ -118,6 +142,8 @@ The estimated target in MiB is `128 + player_limit × (4 + ceil(view_distance² 
 - Setting only `memory_limit_mib` keeps the same 1.5 multiplier for the cap.
 - Setting only `memory_cap_mib` limits the automatic target to two thirds of the cap, rounded down. Use at least 24 MiB for a cap on its own.
 - Setting both overrides the calculation. Existing config files with both numbers keep them. Comment out both lines to switch to automatic sizing.
+
+When a reload lowers the cap, Isthmus applies the new Go target first and asks Go to release unused memory. The old cap stays in force until resident memory falls to 90% of the new cap or less. Isthmus logs a warning if it has to wait. This also applies when lowering `player_limit` or `view_distance` reduces the automatic cap.
 
 If garbage collection uses over 30% of bridge CPU for three consecutive ten-second intervals, Isthmus logs a warning with both limits. Check the service's free memory before raising either one. Reducing the view distance also reduces memory use.
 

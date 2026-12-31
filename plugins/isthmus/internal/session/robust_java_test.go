@@ -104,11 +104,17 @@ func TestSessionJavaWire(t *testing.T) {
 	// Inputs before terrain, even valid ones, must not reach the server.
 	d.inputPacket(1, 1)
 	d.inputPacket(3, 5)
+	d.handle(java.Health{Health: 0})
 	d.spawn()
 	read(44)
 	if data := read(22); string(data) != "\x12minecraft:registerfloodgate:form" {
 		t.Fatalf("channel registration %q", data)
 	}
+	d.inputPacket(10, 0)
+	if data := read(12); !bytes.Equal(data, []byte{0}) {
+		t.Fatal("missing respawn request after zero-health join", data)
+	}
+	d.handle(java.Health{Health: 20})
 	send(append([]byte("\x19\x0efloodgate:form\x01\x12\x34"), `{"type":"modal","title":"Ready","content":"Play?","button1":"Yes","button2":"No"}`...))
 	d.handle(next().(java.CustomPayload))
 	d.dispatch(&packet.ModalFormResponse{FormID: d.rules.formID, ResponseData: p.Option([]byte("true"))})
@@ -162,6 +168,18 @@ func TestSessionJavaWire(t *testing.T) {
 	if d.rules.screen || d.inventory.own.opened || !bytes.Equal(read(19), []byte{0}) {
 		t.Fatal("window 255 did not close inventory")
 	}
+	d.dispatch(worldReset{})
+	d.ready = false
+	release := &packet.PlayerAuthInput{InputData: p.NewInputFlags(packet.InputFlagCount)}
+	release.InputData.Set(packet.InputFlagStopSneaking)
+	d.receive(release, d.moves)
+	d.ready = true
+	d.inputPacket(0, 0)
+	if data := read(43); !bytes.Equal(data, []byte{0}) {
+		t.Fatal("missing initial input after world change", data)
+	}
+	read(31)
+	read(13)
 	// A batch with nine columns still queued after a tick must wait for credit.
 	send([]byte{13})
 	for i := range int32(17) {

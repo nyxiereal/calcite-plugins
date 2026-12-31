@@ -20,10 +20,17 @@ import (
 
 const self = 1
 
-// One movement per client tick, with up to 200 ms of credit for delayed packets.
-// The existing 16-packet input queue preserves order with inventory and block actions.
+// Touchstone credits up to three seconds of silence. Drain delayed ticks at
+// twice the normal rate, with at most four moves in one burst.
 const movesPerSecond = 20
 const moveBurst = 4
+
+func moveLimits() (peak, moves *rate.Limiter) {
+	peak = rate.NewLimiter(2*movesPerSecond, moveBurst)
+	moves = rate.NewLimiter(movesPerSecond, 3*movesPerSecond)
+	moves.AllowN(time.Now(), moves.Burst()-moveBurst)
+	return
+}
 
 type tick struct{}
 type rawInput struct{ packet *packet.PlayerAuthInput }
@@ -33,6 +40,7 @@ type worldStarted struct{}
 
 type session struct {
 	pendingBed                                *model.Vec3
+	pendingFlags                              [len(transitions)]int
 	playerState                               playerState
 	permissions                               playerPermissions
 	local                                     *actor
@@ -135,7 +143,7 @@ func Run(parent context.Context, p *bedrock.Player, c control.Settings, skins *s
 		deadline: time.Now().Add(45 * time.Second),
 	}
 	if err := s.dial(); err != nil {
-		s.retry("Cannot connect to Calcite")
+		s.connectionFailed(err)
 	}
 	defer func() {
 		if s.java != nil {
@@ -161,12 +169,12 @@ func Run(parent context.Context, p *bedrock.Player, c control.Settings, skins *s
 }
 
 func (s *session) loop() {
-	moves := rate.NewLimiter(movesPerSecond, moveBurst)
+	peak, moves := moveLimits()
 	clock := time.NewTicker(time.Second / movesPerSecond)
 	defer clock.Stop()
 	for s.err == nil {
 		input := s.input
-		if s.ready && moves.Tokens() < 1 {
+		if s.ready && peak.Tokens() < 1 {
 			// Backpressure only the Bedrock reader. Java corrections and ticks must still run.
 			input = nil
 		}
@@ -182,7 +190,7 @@ func (s *session) loop() {
 		case e, ok := <-s.backend.events:
 			if !ok {
 				if !s.backend.playing {
-					s.retry("")
+					s.connectionFailed(s.java.Err())
 					continue
 				}
 				s.err = s.java.Err()
@@ -192,6 +200,9 @@ func (s *session) loop() {
 		case result := <-s.results:
 			s.dispatch(result)
 		case pk := <-input:
+			if _, ok := pk.(*packet.PlayerAuthInput); ok && s.ready {
+				peak.Allow()
+			}
 			s.receive(pk, moves)
 		case now := <-clock.C:
 			if !s.connectTick(now) {
@@ -214,17 +225,20 @@ func (s *session) loop() {
 func (s *session) receive(pk packet.Packet, moves *rate.Limiter) {
 	switch pk := pk.(type) {
 	case *packet.PlayerAuthInput:
-		if s.ready && moves.Allow() {
-			s.clientTick = pk.Tick
-			s.dispatch(rawInput{pk})
+		if !s.ready || !moves.Allow() {
+			s.mergeFlags(pk, false)
+			return
 		}
+		s.mergeFlags(pk, true)
+		s.clientTick = pk.Tick
+		s.dispatch(rawInput{pk})
 	case *packet.PlayerAction:
 		if s.ready {
 			s.dispatch(pk)
 		} else if pk.ActionType == protocol.PlayerActionDimensionChangeDone {
 			s.restorePlayer(pk)
 		}
-	case *packet.ModalFormResponse, *packet.SetLocalPlayerAsInitialised:
+	case *packet.Respawn, *packet.ServerBoundLoadingScreen, *packet.ModalFormResponse, *packet.SetLocalPlayerAsInitialised:
 		s.dispatch(pk)
 	default:
 		if s.ready {
@@ -258,13 +272,22 @@ func (s *session) reset(keep bool) {
 	s.dispatch(worldReset{KeepTerrain: keep, RespawnInPlace: keep && s.dead && s.spawned})
 }
 
+// One Java player-list packet can decode into thousands of updates. Keep
+// consecutive updates together until Bedrock can receive their skin packets.
+type pendingPlayers []java.Event
+
 func (s *session) handle(e java.Event) {
 	switch v := e.(type) {
+	case java.Objective, java.DisplayObjective, java.Score, java.Team,
+		java.RecipeUpdate, java.Tags, java.Advancements, java.AdvancementTab:
+		// These handlers cache the state. Only their visible effects need a position.
+		s.dispatch(v)
+		return
 	case java.Dialog, java.CodeOfConduct:
 		s.dispatch(v)
 		return
 	case java.Disconnect:
-		if v.Phase == "login" || v.Phase == "configuration" {
+		if (v.Phase == "login" || v.Phase == "configuration") && restarting(v.Reason) {
 			s.retry(v.Reason)
 			return
 		}
@@ -299,9 +322,20 @@ func (s *session) handle(e java.Event) {
 	case java.Respawn:
 		v.Dimension.Overworld = s.terrain.overworld
 		v.Dimension.NetherRoof = s.config.NetherRoofWorkaround
+		old := s.local
 		s.reset(v.Dimension == s.joined.Dimension)
 		s.joined.Dimension = v.Dimension
 		s.joined.GameMode = v.GameMode
+		s.dispatch(v)
+		if v.KeepData&1 == 0 {
+			s.playerState.attributes = nil
+		} else {
+			if old != nil && s.local != nil {
+				s.local.health = old.health
+			}
+			s.dispatch(java.Attributes{EntityID: s.joined.EntityID, Attributes: s.playerState.attributes})
+		}
+		return
 	case java.Position:
 		s.pos = v
 		if !s.positioned {
@@ -311,6 +345,12 @@ func (s *session) handle(e java.Event) {
 				return
 			}
 			for _, event := range s.waiting {
+				if players, ok := event.(pendingPlayers); ok {
+					for _, update := range players {
+						s.dispatch(update)
+					}
+					continue
+				}
 				s.dispatch(event)
 			}
 			s.waiting = nil
@@ -325,6 +365,16 @@ func (s *session) handle(e java.Event) {
 			if len(s.waiting) >= 4096 || s.waitingBytes > 16<<20 {
 				s.err = errors.New("too many events before position")
 				return
+			}
+			switch e.(type) {
+			case java.PlayerInfo, java.PlayerRemove:
+				if last := len(s.waiting) - 1; last >= 0 {
+					if group, ok := s.waiting[last].(pendingPlayers); ok && len(group) < 256 {
+						s.waiting[last] = append(group, e)
+						return
+					}
+				}
+				e = pendingPlayers{e}
 			}
 			s.waiting = append(s.waiting, e)
 			return

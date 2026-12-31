@@ -4,6 +4,8 @@ Start on an idle Linux host with `CALCITE=/absolute/path/to/calcite tests/load/r
 
 Use `--recovery` to repeat the five-player check with the fifth client dropping every hundredth inbound datagram and pausing reads for two seconds at each worker transition. All five clients must stay online. The first client must keep moving.
 
+Use `--persona` for a 45-second run with 50 generated 256×256 Character Creator skins. Every client drops every hundredth inbound datagram. Each client must stay connected and receive all 50 distinct skins with their geometry, pieces, tints and animation frames. The test reports login and player list payload bytes before compression and saves a heap profile at 30 seconds.
+
 The first 20 players join over five seconds. At two minutes the population rises to 50. They walk in eight directions at 3.6 blocks per second with a view distance of 10 chunks. Each sends one chat message every 25 seconds. One in ten regularly disconnects and rejoins. Another one in ten drops every hundredth inbound UDP datagram. The first player stays connected throughout. Its received chat and changes of chunk center check that regular play continues.
 
 At five minutes the test asks Calcite to restart. At seven and a half minutes it checks the replacement worker's process group and working directory before sending it SIGKILL. After ten minutes the bots leave and the test keeps the empty server running for 22 seconds to measure cleanup.

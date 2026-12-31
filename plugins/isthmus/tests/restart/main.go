@@ -83,6 +83,9 @@ func serve(ctx context.Context, s control.Settings, b *control.Bridge) error {
 		_ = conn.Close()
 	}
 	for ctx.Err() == nil && b.Settings().MOTD != "updated" {
+		if s.MOTD == "heartbeat" && os.Remove("warn") == nil {
+			b.Log("Warning: Test heartbeat")
+		}
 		select {
 		case <-ctx.Done():
 		case <-time.After(100 * time.Millisecond):

@@ -62,3 +62,19 @@ func TestBatchPressure(t *testing.T) {
 		t.Fatal("did not recover")
 	}
 }
+
+func TestPositionWhileWaitingForGround(t *testing.T) {
+	d := driveSession(t, &java.Client{})
+	d.join()
+	d.handle(java.Position{Pos: model.Vec3{Y: 64}})
+	pos := model.ChunkPos{X: 1}
+	d.handle(java.Chunk{Column: &model.Column{Pos: pos, Sections: make([]model.Section, 24)}})
+	d.drainTerrain()
+	if d.ready {
+		t.Fatal("spawned without the first target's ground")
+	}
+	d.handle(java.Position{Pos: model.Vec3{X: 16, Y: 64}})
+	if !d.ready || d.err != nil {
+		t.Fatalf("still waiting on already sent ground: %v", d.err)
+	}
+}

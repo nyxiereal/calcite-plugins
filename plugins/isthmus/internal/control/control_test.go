@@ -259,7 +259,7 @@ func TestMemoryAndRelayLimits(t *testing.T) {
 	if !s.valid() {
 		t.Fatal("valid limits rejected")
 	}
-	if err := checkMemory(0); err == nil || !strings.Contains(err.Error(), "memory_cap_mib") {
+	if err := (&Bridge{settings: s}).checkMemory(64<<20, 0, false); err == nil || !strings.Contains(err.Error(), "memory_cap_mib") {
 		t.Fatal("missing cap diagnostic")
 	}
 }

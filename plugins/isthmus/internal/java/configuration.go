@@ -1,6 +1,11 @@
 package java
 
-import "github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/model"
+import (
+	"strconv"
+	"strings"
+
+	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/model"
+)
 
 func init() {
 	play.register((*session).reconfigure, 121)
@@ -121,6 +126,18 @@ func (s *session) registry(r *reader) error {
 				bounds.MaxY = max(bounds.MaxY, y+height)
 			}
 			s.dimensions = append(s.dimensions, model.Dimension{MinY: y, Height: height, Skybox: skybox})
+		} else if name == "minecraft:worldgen/biome" && present && len(s.registries.Climates) < 512 && !strings.HasPrefix(names[i], "minecraft:") {
+			fields, _ := r.nbt(true).(map[string]any)
+			if c, ok := biomeClimate(fields); ok {
+				if s.registries.Climates == nil {
+					s.registries.Climates = make(map[uint32]model.BiomeClimate)
+				}
+				s.registries.Climates[uint32(i)] = c
+				s.registryBytes += 48
+				if s.registryBytes > 8<<20 {
+					return errInvalid
+				}
+			}
 		} else if name == "minecraft:jukebox_song" && present {
 			before, kept := len(r.b), r.retained
 			fields, _ := r.nbt(true).(map[string]any)
@@ -196,4 +213,22 @@ func (s *session) tags(r *reader) error {
 		return s.emit(Tags{Tags: sets})
 	}
 	return nil
+}
+
+func biomeClimate(fields map[string]any) (model.BiomeClimate, bool) {
+	temp, tok := fields["temperature"].(float32)
+	rainfall, dok := fields["downfall"].(float32)
+	rain, rok := fields["has_precipitation"].(int32)
+	if !tok || !dok || !rok || !(temp >= -10 && temp <= 10 && rainfall >= 0 && rainfall <= 1) {
+		return model.BiomeClimate{}, false
+	}
+	c := model.BiomeClimate{Temperature: temp, Downfall: rainfall, Rain: rain != 0}
+	effects, _ := fields["effects"].(map[string]any)
+	colour, _ := effects["water_color"].(string)
+	if len(colour) == 7 && colour[0] == '#' {
+		if rgb, err := strconv.ParseUint(colour[1:], 16, 24); err == nil {
+			c.Water = int32(rgb | 0xff000000)
+		}
+	}
+	return c, true
 }

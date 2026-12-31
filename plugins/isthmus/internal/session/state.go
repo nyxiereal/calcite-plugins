@@ -60,7 +60,8 @@ func (s *session) requestGameMode(p *packet.SetPlayerGameType) {
 
 type survival struct {
 	*session
-	respawning bool
+	respawning, resumeDeath, requested bool
+	message                            string
 }
 
 func init() {
@@ -78,6 +79,21 @@ func init() {
 			s.resendAbilities()
 		})
 		on(s, func(e java.Health) {
+			s.dead = e.Health <= 0
+			if !s.dead {
+				h.respawning, h.resumeDeath, h.message = false, false, ""
+				if s.terrain.holdDeath {
+					s.terrain.holdDeath = false
+					s.terrain.respawnInPlace = true
+				}
+			} else if !s.ready && !s.terrain.respawning {
+				// Calcite sends no ground until a dead player asks to respawn.
+				h.resumeDeath = !s.terrain.holdDeath
+				if !s.spawned {
+					s.placeholderTerrain(s.terrain.dimension)
+				}
+				s.finishSpawn()
+			}
 			maximum := float32(20)
 			if s.local != nil {
 				s.local.health = e.Health
@@ -97,7 +113,14 @@ func init() {
 				return
 			}
 			s.dead = true
-			s.send(&packet.DeathInfo{Cause: e.Message}, &packet.ActorEvent{EntityRuntimeID: self, EventType: packet.ActorEventDeath}, &packet.Respawn{EntityRuntimeID: self, State: packet.RespawnStateSearchingForSpawn})
+			h.message = e.Message
+			h.showDeath()
+		})
+		on(s, func(dimensionReady) { h.restoreDeath() })
+		on(s, func(pk *packet.SetLocalPlayerAsInitialised) {
+			if pk.EntityRuntimeID == self {
+				h.restoreDeath()
+			}
 		})
 		on(s, func(p *packet.Respawn) {
 			if p.State == packet.RespawnStateClientReadyToSpawn {
@@ -109,12 +132,38 @@ func init() {
 				h.respawn()
 			}
 		})
-		on(s, func(spawned) { h.respawning = false })
+		on(s, func(spawned) {
+			h.respawning = false
+			if h.requested {
+				h.requested = false
+				h.respawn()
+			}
+		})
 	})
+}
+
+func (h *survival) showDeath() {
+	h.send(&packet.DeathInfo{Cause: h.message}, &packet.ActorEvent{EntityRuntimeID: self, EventType: packet.ActorEventDeath}, &packet.Respawn{EntityRuntimeID: self, State: packet.RespawnStateSearchingForSpawn})
+}
+
+func (h *survival) restoreDeath() {
+	if !h.resumeDeath || !h.dead || h.respawning {
+		return
+	}
+	h.resumeDeath = false
+	// Bedrock enters the death screen on a transition through zero.
+	for _, hp := range []float32{1, 0} {
+		h.send(&packet.UpdateAttributes{EntityRuntimeID: self, Attributes: []protocol.Attribute{healthAttribute(hp, 20, true)}})
+	}
+	h.showDeath()
 }
 
 func (h *survival) respawn() {
 	if h.dead && !h.respawning {
+		if !h.ready {
+			h.requested = true
+			return
+		}
 		h.respawning = true
 		h.forward(h.java.Respawn())
 	}

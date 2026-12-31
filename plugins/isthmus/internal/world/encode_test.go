@@ -84,6 +84,8 @@ func verify(t *testing.T, m networkMode, col model.Column, dim model.Dimension, 
 					if uint64(b) < uint64(len(regs.Biomes)) {
 						if mapped, ok := biomeIDs[regs.Biomes[b]]; ok {
 							biome = mapped
+						} else if custom, ok := regs.CustomBiomes[b]; ok {
+							biome = uint32(custom)
 						}
 					}
 				}

@@ -35,7 +35,7 @@ func TestTransferDestination(t *testing.T) {
 func TestReconnectPhases(t *testing.T) {
 	for _, phase := range []string{"configuration", "login", "play"} {
 		s := &session{}
-		e := java.Disconnect{Phase: phase, Reason: "reason"}
+		e := java.Disconnect{Phase: phase, Reason: "The server is restarting. Join again in a moment."}
 		s.handle(e)
 		if phase == "play" {
 			if s.err == nil || s.reason != e.Reason || !s.backend.retryAt.IsZero() {
@@ -95,25 +95,41 @@ func TestEarlyEvents(t *testing.T) {
 	}
 }
 
+func checkedPosition(m *movement, p *packet.PlayerAuthInput) (java.Position, bool) {
+	target, ok := m.position(p)
+	if ok {
+		ok = m.confirmTeleport(p, &target)
+	}
+	return target, ok
+}
+
 func TestMovementSequence(t *testing.T) {
 	s := &session{pos: java.Position{Sequence: 5, Pos: model.Vec3{X: 1, Y: 1}}}
 	m := movement{session: s, teleport: true}
 	pk := &packet.PlayerAuthInput{Tick: 1, InputMode: packet.InputModeMouse, InputData: protocol.NewInputFlags(packet.InputFlagCount)}
 	pk.Position = eyes(s.pos.Pos)
 	pk.Position[0] += .15
-	if _, ok := m.position(pk); ok || !m.teleport {
+	if _, ok := checkedPosition(&m, pk); ok || !m.teleport {
 		t.Fatal("stale movement acknowledged a teleport")
 	}
+	pk.Tick++
 	pk.InputData.Set(packet.InputFlagHandledTeleport)
-	if target, ok := m.position(pk); !ok || target.Sequence != 5 || m.teleport {
+	s.pos.Pos.X += 8
+	s.pos.Sequence++
+	if _, ok := checkedPosition(&m, pk); ok || !m.teleport {
+		t.Fatal("accepted the previous teleport acknowledgement")
+	}
+	pk.Tick++
+	pk.Position[0] += 8
+	if target, ok := checkedPosition(&m, pk); !ok || target.Sequence != 6 || m.teleport {
 		t.Fatal("missing movement sequence")
 	}
-	if _, ok := m.position(pk); ok {
+	if _, ok := checkedPosition(&m, pk); ok {
 		t.Fatal("duplicate tick")
 	}
 	pk.Tick++
 	pk.Position[1] = float32(math.NaN())
-	if _, ok := m.position(pk); ok {
+	if _, ok := checkedPosition(&m, pk); ok {
 		t.Fatal("nonfinite position")
 	}
 }

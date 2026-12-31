@@ -30,8 +30,14 @@ def processes(folder, session):
 
 
 def sockets(pid):
-    return {link for fd in Path(f"/proc/{pid}/fd").iterdir()
-            if (link := str(fd.readlink())).startswith("socket:")}
+    held = set()
+    for fd in Path(f"/proc/{pid}/fd").iterdir():
+        # A descriptor can close between listing the directory and reading the link.
+        with contextlib.suppress(FileNotFoundError):
+            link = os.readlink(fd)
+            if link.startswith("socket:"):
+                held.add(link)
+    return held
 
 
 class Server:
@@ -89,6 +95,18 @@ class Server:
         assert len(children) == 1, children
         return children[0]
 
+    def failed_handoff(self):
+        properties = self.path / "server.properties"
+        original = properties.read_text()
+        properties.write_text(original + "management-server-enabled=true\nmanagement-server-host=127.0.0.1\n"
+                              "management-server-port=27311\nmanagement-server-secret=too-short\n"
+                              "management-server-tls-enabled=false\n")
+        child = self.child()
+        self.command("restart")
+        self.wait("RESTART FAILED")
+        properties.write_text(original)
+        assert self.child() == child
+
     def fixture(self):
         pid, address = (self.path / "fixture").read_text().split()
         pid = int(pid)
@@ -142,6 +160,7 @@ def server(port, **kwargs):
 
 def process_limits():
     with socket.socket() as sock, tempfile.TemporaryFile() as log:
+        assert os.readlink(f"/proc/self/fd/{sock.fileno()}") in sockets(os.getpid())
         mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR2})
         try:
             subprocess.run([f"{BUNDLE}.bridge", "check", str(sock.fileno())],
@@ -157,16 +176,7 @@ def paused_reload():
         s.wait("Test connection open")
         s.wait("Server empty for 2 seconds, pausing")
         first = s.fixture()
-        properties = s.path / "server.properties"
-        original = properties.read_text()
-        properties.write_text(original + "management-server-enabled=true\nmanagement-server-host=127.0.0.1\n"
-                              "management-server-port=27311\nmanagement-server-secret=too-short\n"
-                              "management-server-tls-enabled=false\n")
-        child = s.child()
-        s.command("restart")
-        s.wait("RESTART FAILED")
-        properties.write_text(original)
-        assert s.child() == child
+        s.failed_handoff()
         pidfd = os.pidfd_open(first[0])
         try:
             assert not select.select([pidfd], [], [], 6)[0], "failed restart lost the bridge"
@@ -198,6 +208,24 @@ def paused_reload():
         print("Paused reload kept the bridge and retried invalid settings")
 
 
+def heartbeat_logs():
+    with server(27313, config='motd="heartbeat"') as s:
+        s.wait("Test connection open")
+        first = s.fixture()
+        s.failed_handoff()
+        (s.path / "warn").touch()
+        s.wait("Warning: Test heartbeat", timeout=5)
+        (s.path / "plugins/isthmus/config.toml").write_text("bad_name=true")
+        s.command("plugin reload isthmus")
+        s.wait("Keeping current Bedrock settings")
+        start = len(s.lines)
+        (s.path / "warn").touch()
+        s.wait("Warning: Test heartbeat", start, timeout=5)
+        assert s.fixture()[:2] == first[:2]
+        s.stop()
+        print("Resumed control and forwarded logs during invalid settings")
+
+
 def failures():
     with socket.socket() as busy:
         busy.bind(("127.0.0.1", 27310))
@@ -211,6 +239,23 @@ def failures():
             s.wait("Test connection open")
             s.stop()
             print("Redacted listener error and recovery")
+    with server(27312, config='motd="memory test"\nmemory_limit_mib=96\nmemory_cap_mib=128') as s:
+        s.wait("Test connection open")
+        first = s.fixture()
+        config = s.path / "plugins/isthmus/config.toml"
+        config.write_text('motd="updated"\nmemory_limit_mib=16\nmemory_cap_mib=32')
+        s.command("plugin reload isthmus")
+        s.wait("Reloaded plugin")
+        pidfd = os.pidfd_open(first[0])
+        try:
+            assert not select.select([pidfd], [], [], 2)[0], "lowering the cap killed the bridge"
+        finally:
+            os.close(pidfd)
+        s.wait("Warning: .*memory_cap_mib=32", timeout=5)
+        assert s.fixture()[:2] == first[:2]
+        assert (s.path / "updated").read_text() == f"{first[0]} 16 128"
+        s.stop()
+        print("Memory target dropped without killing the occupied bridge")
     with server(27308, config='motd="memory test"\nmemory_limit_mib=16\nmemory_cap_mib=32') as s:
         s.wait("Bedrock stderr: .*memory_cap_mib=32")
         assert s.proc.poll() is None
@@ -233,10 +278,20 @@ def deep_sleep():
         print("Deep sleep stopped the bridge")
 
 
+def documented_downloads():
+    guide = Path("README.md").read_text()
+    for path in Path("internal").rglob("*.go"):
+        if not path.name.endswith("_test.go"):
+            for host in re.findall(r'"https://([a-z0-9.-]+)', path.read_text()):
+                assert f"`{host}`" in guide, f"Document {host} from {path} in README.md"
+
+
 def run():
+    documented_downloads()
     process_limits()
     deep_sleep()
     paused_reload()
+    heartbeat_logs()
     failures()
     with server(27300, stale=True) as a:
         a.wait("Test connection open", timeout=5)

@@ -100,6 +100,7 @@ func TestUIParity(t *testing.T) {
 func TestMobTeam(t *testing.T) {
 	b := start(t, false, nil)
 	b.until("commands", func(pk packet.Packet) bool { _, ok := pk.(*packet.AvailableCommands); return ok })
+	b.command(`execute at @p run summon cow ~ ~ ~1 {NoAI:1b}`)
 	b.command(`execute at @p run summon cow ~ ~ ~2 {NoAI:1b,CustomName:"Daisy",CustomNameVisible:1b}`)
 	var cow uint64
 	waitName := func(what, want string, always byte) {
@@ -128,7 +129,7 @@ func TestMobTeam(t *testing.T) {
 	b.command("team add green")
 	b.command("team modify green color green")
 	b.command(`team modify green prefix "[G]"`)
-	b.command("team join green @e[type=cow,limit=1]")
+	b.command("team join green @e[type=cow,name=Daisy,limit=1]")
 	waitName("team prefix and colour", "§a[G]§r§aDaisy§r§a", 1)
 	b.command("team modify green nametagVisibility never")
 	waitName("hidden team name", "", 0)

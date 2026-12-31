@@ -170,3 +170,27 @@ func TestTouchstoneLag(t *testing.T) {
 	s.at(b)
 	s.checkpoint(b, "lag")
 }
+
+func TestTouchstoneStall(t *testing.T) {
+	s := start(t)
+	b := join(t, "Stalled")
+	s.tp(b, .5, -60, .5, 0, 0)
+	b.stand(4)
+	b.stage = "stall"
+	var burst []*packet.PlayerAuthInput
+	ticks(40, func(int) {
+		b.pos[2] += .2
+		burst = append(burst, b.sample(packet.InputFlagUp))
+	})
+	for _, p := range burst {
+		check(t, b.WritePacket(p))
+	}
+	check(t, b.Flush())
+	ticks(44, func(int) {
+		b.pos[2] += .2
+		b.write(b.sample(packet.InputFlagUp))
+	})
+	b.stand(4)
+	s.at(b)
+	s.checkpoint(b, "stall")
+}

@@ -12,6 +12,11 @@ import (
 	"github.com/sandertv/gophertunnel/minecraft/protocol/packet"
 )
 
+type standHead struct {
+	actor   *actor
+	texture heads.Texture
+}
+
 type headSkin struct {
 	ID   uuid.UUID
 	Skin protocol.Skin
@@ -86,6 +91,16 @@ func init() {
 				m.Wear(e.ID, e.Skin, texture)
 			}
 		})
+		on(s, func(e standHead) {
+			v := e.actor
+			m.Stand(v.Java, e.texture, func() heads.Pose {
+				pitch, yaw, scale := v.state.StandHead()
+				origin := v.motion.Position
+				origin[1] += 1.4375 * scale
+				return heads.Pose{Position: origin, Yaw: v.motion.Yaw + yaw, Pitch: pitch, Scale: 1.16 * scale}
+			})
+		})
+		on(s, func(e java.EntitySpawn) { m.Stand(e.EntityID, heads.Texture{}, nil) })
 		on(s, func(e java.PlayerSpawn) { players[e.EntityID] = e.UUID })
 		on(s, func(e java.Equipment) {
 			id, ok := players[e.EntityID]
@@ -99,6 +114,7 @@ func init() {
 			}
 		})
 		on(s, func(e java.EntityRemove) {
+			m.Stand(e.EntityID, heads.Texture{}, nil)
 			if id, ok := players[e.EntityID]; ok {
 				delete(players, e.EntityID)
 				delete(textures, id)

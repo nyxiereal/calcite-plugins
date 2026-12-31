@@ -77,19 +77,34 @@ func TestSkinUpdate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	s.PersonaSkin, s.PremiumSkin = true, true
+	s.SkinImageWidth, s.SkinImageHeight = 256, 256
+	s.SkinData = make([]byte, 256*256*4)
+	s.SkinData[0] = 45
+	s.SkinGeometry = []byte("{}")
+	persona, err := p.marshal(&packet.PlayerSkin{Skin: s})
+	if err != nil {
+		t.Fatal(err)
+	}
 	var stream bytes.Buffer
 	enc := packet.NewEncoder(&stream)
-	if err = enc.Encode([][]byte{data[:2], data}); err != nil {
+	if err = enc.Encode([][]byte{data[:2], data, persona}); err != nil {
 		t.Fatal(err)
 	}
 	p.dec = packet.NewDecoder(&stream)
 	p.rate = rate.NewLimiter(0, 400)
-	for _, want := range []byte{skin.Default().SkinData[0], 120} {
+	for _, want := range []byte{skin.Default().SkinData[0], 120, 45} {
 		pk, err := p.read(false)
 		if err != nil {
 			t.Fatal(err)
 		}
 		update := pk.(*packet.PlayerSkin)
+		if want == 45 {
+			trusted, ok := update.Skin.Trusted.Value()
+			if !update.Skin.PersonaSkin || !ok || trusted || update.Skin.PremiumSkin {
+				t.Fatal("invalid persona trust")
+			}
+		}
 		if update.UUID != p.Identity.UUID || update.Skin.SkinData[0] != want {
 			t.Fatal("incorrect skin update")
 		}

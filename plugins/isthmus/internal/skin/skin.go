@@ -19,10 +19,12 @@ import (
 )
 
 const (
-	maxSkin     = 256 << 10
-	maxGeometry = 160 << 10
-	maxFrames   = 128 << 10
-	maxImage    = 128 * 128 * 4
+	maxSkin      = 256 << 10
+	maxGeometry  = 160 << 10
+	maxFrames    = 128 << 10
+	maxImage     = 128 * 128 * 4
+	personaImage = 256 * 256 * 4
+	maxPersona   = personaImage + 128<<10
 )
 
 var errInvalid = errors.New("invalid player skin")
@@ -74,6 +76,17 @@ func classic(img, cape *image.NRGBA, slim bool) protocol.Skin {
 	return out
 }
 
+func largePersona(s protocol.Skin) bool {
+	return s.PersonaSkin && s.SkinImageWidth == 256 && s.SkinImageHeight == 256
+}
+
+func skinLimit(s protocol.Skin) int {
+	if largePersona(s) {
+		return maxPersona
+	}
+	return maxSkin
+}
+
 func finish(s protocol.Skin, trusted bool) (protocol.Skin, error) {
 	// Don't let a client poison the appearance cache by reusing somebody else's ID.
 	s.SkinID, s.FullID, s.CapeID = "", "", ""
@@ -85,7 +98,7 @@ func finish(s protocol.Skin, trusted bool) (protocol.Skin, error) {
 	var b bytes.Buffer
 	s.Marshal(protocol.NewWriter(&b, 0))
 	// Reserve room for the generated IDs.
-	if b.Len()+256 > maxSkin {
+	if b.Len()+256 > skinLimit(s) {
 		return Default(), errInvalid
 	}
 	sum := sha256.Sum256(b.Bytes())
@@ -119,7 +132,7 @@ func FromBedrock(s protocol.Skin) (protocol.Skin, error) {
 
 func valid(s protocol.Skin) bool {
 	w, h := s.SkinImageWidth, s.SkinImageHeight
-	if !(w == 64 && (h == 32 || h == 64) || w == 128 && h == 128) || len(s.SkinData) != int(w*h*4) {
+	if !(w == 64 && (h == 32 || h == 64) || w == 128 && h == 128 || largePersona(s)) || len(s.SkinData) != int(w*h*4) {
 		return false
 	}
 	cw, ch := s.CapeImageWidth, s.CapeImageHeight
@@ -148,7 +161,7 @@ func valid(s protocol.Skin) bool {
 			return false
 		}
 	}
-	if total+len(s.SkinData)+len(s.CapeData)+len(s.SkinGeometry)+len(s.SkinResourcePatch)+len(s.AnimationData) > maxSkin {
+	if total+len(s.SkinData)+len(s.CapeData)+len(s.SkinGeometry)+len(s.SkinResourcePatch)+len(s.AnimationData) > skinLimit(s) {
 		return false
 	}
 	for _, piece := range s.PersonaPieces {

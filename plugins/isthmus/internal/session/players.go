@@ -1,6 +1,8 @@
 package session
 
 import (
+	"crypto/md5"
+	"strconv"
 	"sync"
 	"time"
 
@@ -98,9 +100,7 @@ func init() {
 		on(s, p.changeSkin)
 		on(s, func(tick) {
 			p.flushMoves()
-			if !s.bed.Backlogged() {
-				p.flushSkins(time.Now())
-			}
+			p.flushSkins(time.Now())
 		})
 		on(s, p.info)
 		on(s, p.spawn)
@@ -143,20 +143,47 @@ func (p *players) remove(id uuid.UUID) {
 	delete(p.ids, id)
 }
 
+// Bedrock matches local appearance updates against its login UUID. Only Java
+// and the server-side profile cache use the Floodgate UUID for this player.
+func (p *players) listIdentity(id uuid.UUID) (uuid.UUID, string) {
+	if p.ids[id] != self || !p.bed.Identity.Verified {
+		return id, ""
+	}
+	xuid := strconv.FormatUint(p.bed.Identity.XUID, 10)
+	// Gophertunnel login.identityFromXUID uses a non-UUID namespace for v3.
+	u := md5.Sum([]byte("pocket-auth-1-xuid:" + xuid))
+	u[6] = u[6]&15 | 0x30
+	u[8] = u[8]&63 | 0x80
+	return u, xuid
+}
+
 func (p *players) unlist(id uuid.UUID) {
 	p.dispatch(listedPlayer{p.profiles[id].Name, 0})
+	id, _ = p.listIdentity(id)
 	p.send(&packet.PlayerList{Entries: []protocol.PlayerListEntry{{ActionType: protocol.PlayerListActionRemove, UUID: id}}})
 }
 
 var defaultSkin = skin.Default()
 
 func (p *players) list(info java.PlayerInfo, id int64) {
+	look := p.looks[info.UUID]
+	// AddPlayer needs a list entry immediately. Coalesce the login and spawn
+	// entries into one deferred appearance update for large remote skins.
+	if id != self && (look.PersonaSkin || len(look.SkinData)+len(look.SkinGeometry)+len(look.CapeData) > 64<<10 || len(look.Animations) > 0) {
+		p.pending[info.UUID] = time.Now().Add(100 * time.Millisecond)
+		look = defaultSkin
+	}
+	p.listSkin(info, id, look)
+}
+
+func (p *players) listSkin(info java.PlayerInfo, id int64, look protocol.Skin) {
 	p.dispatch(listedPlayer{info.Name, id})
+	wireID, xuid := p.listIdentity(info.UUID)
 	name := info.DisplayName
 	if name == "" {
 		name = info.Name
 	}
-	p.send(&packet.PlayerList{Entries: []protocol.PlayerListEntry{{ActionType: protocol.PlayerListActionAdd, BuildPlatform: int32(protocol.DeviceUnknown), UUID: info.UUID, EntityUniqueID: id, Username: name, Skin: p.looks[info.UUID]}}})
+	p.send(&packet.PlayerList{Entries: []protocol.PlayerListEntry{{ActionType: protocol.PlayerListActionAdd, BuildPlatform: int32(protocol.DeviceUnknown), UUID: wireID, XUID: xuid, EntityUniqueID: id, Username: name, Skin: look}}})
 }
 
 func (p *players) info(e java.PlayerInfo) {
@@ -176,7 +203,10 @@ func (p *players) info(e java.PlayerInfo) {
 		if !local && e.Textures != "" && !p.config.Unverified {
 			result := p.skins.Request(p.ctx, e.Textures)
 			go func() {
-				p.post(appearance{id: e.UUID, texture: e.Textures, skin: <-result})
+				select {
+				case p.results <- appearance{id: e.UUID, texture: e.Textures, skin: <-result}:
+				case <-p.ctx.Done():
+				}
 			}()
 		}
 	}
@@ -228,16 +258,21 @@ func (p *players) changeSkin(a wornSkin) {
 }
 
 func (p *players) flushSkins(now time.Time) {
+	if len(p.pending) == 0 || p.bed.Backlogged() {
+		return
+	}
 	for id, due := range p.pending {
 		if now.Before(due) {
 			continue
 		}
 		delete(p.pending, id)
 		info := p.profiles[id]
-		p.list(info, p.ids[id])
+		p.listSkin(info, p.ids[id], p.looks[id])
 		if !info.Listed {
 			p.unlist(id)
 		}
+		// Leave room for terrain and control packets on this tick.
+		return
 	}
 }
 

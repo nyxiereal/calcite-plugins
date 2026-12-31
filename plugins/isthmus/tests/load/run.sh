@@ -8,7 +8,8 @@ exec 9>"$out/lock"
 flock -n 9 || { echo "A load run already holds the test ports"; exit 1; }
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' plugin.toml)
 echo '{"Replace":{"internal/session/load_metrics.go":"tests/load/metrics.go.in"}}' > "$out/overlay.json"
-CGO_ENABLED=0 go build -trimpath -overlay "$out/overlay.json" -ldflags="-X $(go list -m)/internal/control.version=$version" -o "$out/bridge" ./cmd/bridge
+module=$(go list -m)
+CGO_ENABLED=0 go build -trimpath -overlay "$out/overlay.json" -ldflags="-X $module/internal/control.version=$version -X $module/internal/session.loadMode=${1-}" -o "$out/bridge" ./cmd/bridge
 ISTHMUS_BRIDGE="$out/bridge" CARGO_TARGET_DIR="$out/target" cargo build --jobs 4 --manifest-path Cargo.toml --release --locked
 pack=$(mktemp -d "$out/pack-XXXXXX")
 trap 'rm -rf "$pack" "$pack.calcite"' EXIT
@@ -26,8 +27,9 @@ run_load() {
 case ${1-} in
     --smoke) run_load smoke ;;
     --recovery) run_load recovery ;;
+    --persona) run_load persona ;;
     --normal) run_load terrain ;;
     --terrain) status=0; run_load 1 || status=$?; run_load terrain; exit "$status" ;;
     "") run_load 1 ;;
-    *) echo "Use --build, --smoke, --recovery, --normal, --terrain or no argument" >&2; exit 2 ;;
+    *) echo "Use --build, --smoke, --recovery, --persona, --normal, --terrain or no argument" >&2; exit 2 ;;
 esac

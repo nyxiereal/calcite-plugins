@@ -46,6 +46,7 @@ func (c *lossy) ReadFrom(b []byte) (int, net.Addr, error) {
 }
 
 type population struct {
+	persona                                         *personaTraffic
 	pause                                           chan time.Duration
 	fly                                             bool
 	online, chats, inputs, chunks, centers, dropped atomic.Int64
@@ -86,7 +87,7 @@ func (pop *population) visit(ctx context.Context, id int) error {
 	if err != nil {
 		return fmt.Errorf("bind")
 	}
-	if id%10 == 9 || pop.pause != nil && id == 4 {
+	if pop.persona != nil || id%10 == 9 || pop.pause != nil && id == 4 {
 		socket = &lossy{PacketConn: socket, dropped: &pop.dropped, pause: pop.pause}
 	}
 	mux := ice.NewUDPMuxDefault(ice.UDPMuxParams{UDPConn: socket})
@@ -99,6 +100,10 @@ func (pop *population) visit(ctx context.Context, id int) error {
 	settings.SetIPFilter(func(i webrtc.IPFilterInfo) bool { return i.IP.IsLoopback() })
 	network := minecraft.NetherNet{Dialer: nethernet.Dialer{API: webrtc.NewAPI(webrtc.WithSettingEngine(settings))}}
 	d := minecraft.Dialer{IdentityData: login.IdentityData{DisplayName: fmt.Sprintf("Walker%02d", id)}}
+	if pop.persona != nil {
+		d.ClientData = personaData(id)
+		d.PacketFunc = pop.persona.count
+	}
 	join, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	start := time.Now()
@@ -126,12 +131,21 @@ func (pop *population) visit(ctx context.Context, id int) error {
 	go func() {
 		defer close(done)
 		var last protocol.BlockPos
+		var seen uint64
 		for {
 			pk, err := c.ReadPacket()
 			if err != nil {
 				return
 			}
 			switch p := pk.(type) {
+			case *packet.PlayerList:
+				if pop.persona != nil {
+					for _, e := range p.Entries {
+						if e.ActionType == protocol.PlayerListActionAdd && e.Skin.PersonaSkin {
+							pop.persona.observe(&seen, e.Skin)
+						}
+					}
+				}
 			case *packet.LevelChunk:
 				pop.chunks.Add(1)
 			case *packet.NetworkChunkPublisherUpdate:
@@ -166,7 +180,7 @@ func (pop *population) visit(ctx context.Context, id int) error {
 	tick := time.NewTicker(50 * time.Millisecond)
 	defer tick.Stop()
 	var leave <-chan time.Time
-	if id%10 == 7 {
+	if id%10 == 7 && pop.persona == nil {
 		leave = time.After(time.Duration(42+id%17) * time.Second)
 	}
 	flags := protocol.NewInputFlags(packet.InputFlagCount)

@@ -58,6 +58,7 @@ func init() {
 		on(s, u.command)
 		on(s, u.statistics)
 		on(s, u.advancementUpdate)
+		on(s, u.showToast)
 		on(s, u.selectAdvancementTab)
 		on(s, func(e java.GameRules) {
 			var rules []p.GameRule

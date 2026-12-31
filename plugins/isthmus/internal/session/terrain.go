@@ -17,7 +17,10 @@ import (
 )
 
 type terrain struct {
+	biomes            world.BiomePalette
 	respawnInPlace    bool
+	respawning        bool
+	holdDeath         bool
 	overworld         model.HeightRange
 	replay            map[model.ChunkPos]bool // true if replacing a column already sent
 	order             []model.ChunkPos
@@ -35,9 +38,15 @@ func init() {
 	register(func(s *session) {
 		t := &s.terrain
 		t.columns = make(map[model.ChunkPos]*model.Column)
+		on(s, func(java.Joined) {
+			if t.biomes.Reconcile(&s.joined.Registries) && s.started {
+				s.send(t.biomes.Definitions())
+			}
+		})
 		t.replay = make(map[model.ChunkPos]bool)
 		on(s, func(r worldReset) {
 			t.respawnInPlace = r.RespawnInPlace
+			t.respawning, t.holdDeath = false, false
 			t.order = t.order[:0]
 			if r.RespawnInPlace {
 				return
@@ -47,9 +56,17 @@ func init() {
 				clear(t.columns)
 			}
 		})
+		on(s, func(java.Respawn) { t.respawning = s.dead })
 		on(s, func(java.Reconfiguring) { t.batches = 0; t.pressured = false })
 		on(s, func(java.ChunkBatch) { t.batches++ })
 		on(s, s.queueColumn)
+		on(s, func(e java.Position) {
+			// A second position during loading can land on ground already sent.
+			pos := chunkOf(e.Pos)
+			if _, queued := t.replay[pos]; !s.ready && !queued && t.columns[pos] != nil {
+				s.finishSpawn()
+			}
+		})
 		on(s, s.unloadColumn)
 		on(s, func(e java.SpawnPosition) {
 			dim := model.Dimension{Name: e.Dimension, NetherRoof: s.config.NetherRoofWorkaround}
@@ -75,8 +92,7 @@ func init() {
 			}
 		})
 		on(s, func(e java.ViewCenter) {
-			t.center = e.Pos
-			t.order = t.order[:0]
+			t.centerOn(e.Pos)
 			s.publish()
 		})
 		on(s, func(e java.ViewDistance) {
@@ -97,26 +113,48 @@ func chunkOf(v model.Vec3) model.ChunkPos {
 
 func (t *terrain) inView(p model.ChunkPos) bool {
 	// Calcite sends one extra ring for the edges of the view.
-	r := int64(t.radius + 2)
+	return t.within(p, t.radius+2)
+}
+
+func (t *terrain) within(p model.ChunkPos, radius int) bool {
+	r := int64(radius)
 	dx, dz := int64(p.X)-int64(t.center.X), int64(p.Z)-int64(t.center.Z)
 	return dx >= -r && dx <= r && dz >= -r && dz <= r
 }
 
-func (s *session) publish() {
-	t := &s.terrain
+func (t *terrain) centerOn(pos model.ChunkPos) {
+	if t.center == pos {
+		return
+	}
+	t.center = pos
+	t.order = t.order[:0]
 	for p := range t.columns {
 		if !t.inView(p) {
 			delete(t.columns, p)
 			delete(t.replay, p)
 		}
 	}
+}
+
+func (s *session) publish() {
+	t := &s.terrain
 	pos := protocol.BlockPos{t.center.X*16 + 8, int32(math.Floor(s.pos.Pos.Y)), t.center.Z*16 + 8}
 	s.send(&packet.NetworkChunkPublisherUpdate{Position: pos, Radius: uint32(bedrock.PublisherRadius(t.radius)) * 16})
 }
 
 func (s *session) resize() {
 	t := &s.terrain
+	previous := t.radius
 	t.radius = max(2, min(t.requested, int(s.joined.ViewDistance)))
+	// Java may coalesce rapid settings changes and never resend the outer ring.
+	if t.radius > previous {
+		for p := range t.columns {
+			if _, queued := t.replay[p]; !queued && t.inView(p) && !t.within(p, previous) {
+				t.replay[p] = true
+			}
+		}
+		t.order = t.order[:0]
+	}
 	s.send(&packet.ChunkRadiusUpdated{ChunkRadius: bedrock.PublisherRadius(t.radius)})
 	s.publish()
 }
@@ -124,16 +162,21 @@ func (s *session) resize() {
 func (s *session) enterWorld() {
 	t := &s.terrain
 	dim := world.DimensionID(s.joined.Dimension)
-	t.center = chunkOf(s.pos.Pos)
+	t.centerOn(chunkOf(s.pos.Pos))
 	pos := eyes(s.pos.Pos)
 	mode := bedrockMode(s.joined.GameMode)
+	// A fake dimension switch closes an existing death screen. Keep it
+	// open while Java restores the same world after a crash.
+	t.holdDeath = s.spawned && s.dead && !t.respawning && dim == t.dimension
+	if t.holdDeath {
+		s.dispatch(worldStarted{})
+		s.publish()
+		return
+	}
 	if t.respawnInPlace {
 		// The client still has the world. Only wait if the new ground has yet to reach it.
 		s.send(&packet.SetPlayerGameType{GameType: mode})
 		s.publish()
-		if _, queued := t.replay[t.center]; !queued && t.columns[t.center] != nil {
-			s.finishSpawn()
-		}
 		return
 	}
 	if !s.started {
@@ -158,7 +201,7 @@ func (s *session) enterWorld() {
 		t.requested = t.radius
 		s.input = make(chan packet.Packet, 16)
 		go s.readBedrock()
-		s.send(world.BiomeDefinitions(), entity.ActorIdentifiers())
+		s.send(t.biomes.Definitions(), entity.ActorIdentifiers())
 		s.forward(s.java.Settings(s.locale, t.radius))
 	} else {
 		if dim == t.dimension {
@@ -203,8 +246,13 @@ func (s *session) enterWorld() {
 
 func (s *session) changeDimension(dim int32) {
 	s.terrain.screen++
-	s.send(&packet.ChangeDimension{Dimension: dim, Position: eyes(s.pos.Pos), Respawn: s.dead, LoadingScreenID: protocol.Option(s.terrain.screen)})
+	s.send(&packet.ChangeDimension{Dimension: dim, Position: eyes(s.pos.Pos), Respawn: s.terrain.respawning, LoadingScreenID: protocol.Option(s.terrain.screen)})
 	s.send(&packet.StopSound{StopAll: true})
+	s.placeholderTerrain(dim)
+	s.send(&packet.PlayerAction{EntityRuntimeID: self, ActionType: protocol.PlayerActionDimensionChangeDone})
+}
+
+func (s *session) placeholderTerrain(dim int32) {
 	// Even the temporary dimension needs sections before the client can respawn.
 	// Send full air columns so no fake block update can survive a delayed chunk.
 	target := model.Dimension{Overworld: s.terrain.overworld, Name: [3]string{"minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"}[dim]}
@@ -214,7 +262,6 @@ func (s *session) changeDimension(dim int32) {
 			s.send(world.Empty(model.ChunkPos{X: center.X + x, Z: center.Z + z}, target))
 		}
 	}
-	s.send(&packet.PlayerAction{EntityRuntimeID: self, ActionType: protocol.PlayerActionDimensionChangeDone})
 }
 
 func (s *session) initialSpawn() {
@@ -234,8 +281,8 @@ func (s *session) finishSpawn() {
 		move := movePlayer(self, s.pos, s.pos.Rotation.Yaw, false, false)
 		move.Mode = packet.MoveModeReset
 		s.send(&packet.Respawn{State: packet.RespawnStateReadyToSpawn, Position: move.Position}, move)
-	} else {
-		if s.dead {
+	} else if !s.terrain.holdDeath {
+		if s.terrain.respawning {
 			s.send(&packet.Respawn{EntityRuntimeID: self, State: packet.RespawnStateReadyToSpawn, Position: eyes(s.pos.Pos)})
 		}
 		s.send(&packet.PlayStatus{Status: packet.PlayStatusPlayerSpawn})
@@ -243,7 +290,7 @@ func (s *session) finishSpawn() {
 	if s.err != nil {
 		return
 	}
-	s.ready, s.dead = true, false
+	s.ready, s.terrain.respawning = true, false
 	s.forward(s.java.PlayerLoaded())
 	s.dispatch(spawned{})
 }

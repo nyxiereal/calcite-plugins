@@ -5,6 +5,7 @@ import (
 	"context"
 	"slices"
 
+	"github.com/go-gl/mathgl/mgl32"
 	"github.com/google/uuid"
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/model"
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/world"
@@ -40,7 +41,15 @@ func (m *Manager) request(t Texture) <-chan protocol.Skin {
 	return ch
 }
 
+type Pose struct {
+	Position          mgl32.Vec3
+	Yaw, Pitch, Scale float32
+}
+
 type placed struct {
+	failed  bool
+	stand   func() Pose
+	pose    Pose
 	pos     model.BlockPos
 	texture Texture
 	state   uint32
@@ -61,6 +70,7 @@ type Manager struct {
 	cache  Cache
 	send   func(packet.Packet)
 	placed map[model.BlockPos]*placed
+	stands map[int32]*placed
 	worn   map[uuid.UUID]worn
 	nearby []*placed
 	next   uint64
@@ -70,7 +80,7 @@ type Manager struct {
 }
 
 func New(ctx context.Context, cache Cache, send func(packet.Packet)) *Manager {
-	return &Manager{ctx: ctx, cache: cache, send: send, next: 1 << 52, placed: make(map[model.BlockPos]*placed), worn: make(map[uuid.UUID]worn)}
+	return &Manager{ctx: ctx, cache: cache, send: send, next: 1 << 52, placed: make(map[model.BlockPos]*placed), stands: make(map[int32]*placed), worn: make(map[uuid.UUID]worn)}
 }
 
 // Place records the profile while the column is still being encoded. The state
@@ -86,6 +96,27 @@ func (m *Manager) Place(pos model.BlockPos, texture Texture) {
 	}
 	m.placed[pos] = &placed{pos: pos, texture: texture}
 	m.bytes += texture.size()
+}
+
+// Stand tracks an equipped skull. Movement uses the latest entity pose when
+// the texture arrives, even if the stand moved during the fetch.
+func (m *Manager) Stand(id int32, texture Texture, pose func() Pose) {
+	if h := m.stands[id]; h != nil {
+		if h.texture == texture && pose != nil {
+			h.stand = pose
+			return
+		}
+		m.hide(h)
+		delete(m.stands, id)
+		m.bytes -= h.texture.size()
+		m.dirty = true
+	}
+	if pose == nil || texture.size() == 0 || texture.size() > 16<<10 || len(m.stands) >= maxHeads || m.bytes+texture.size() > maxTextures {
+		return
+	}
+	m.stands[id] = &placed{stand: pose, texture: texture}
+	m.bytes += texture.size()
+	m.dirty = true
 }
 
 func (m *Manager) hide(h *placed) {
@@ -124,6 +155,9 @@ func (m *Manager) Reset(keepTerrain bool) {
 			m.Remove(pos)
 		}
 	}
+	for id := range m.stands {
+		m.Stand(id, Texture{}, nil)
+	}
 	clear(m.worn)
 	clear(m.nearby)
 	m.nearby = m.nearby[:0]
@@ -152,6 +186,25 @@ func (m *Manager) selectHeads(feet model.Vec3, block func(model.BlockPos) (uint3
 			m.hide(h)
 			continue
 		}
+		m.nearby = append(m.nearby, h)
+	}
+	for _, h := range m.stands {
+		next := h.stand()
+		x, y, z := float64(next.Position[0])-feet.X, float64(next.Position[1])-feet.Y, float64(next.Position[2])-feet.Z
+		h.dist = x*x + y*y + z*z
+		if h.dist > distance*distance || next.Scale <= 0 {
+			m.hide(h)
+			continue
+		}
+		if h.pose.Scale != next.Scale {
+			m.hide(h)
+		}
+		if h.runtime != 0 && h.pose != next {
+			eye := next.Position
+			eye[1] += 1.62
+			m.send(&packet.MovePlayer{EntityRuntimeID: h.runtime, Position: eye, Yaw: next.Yaw, HeadYaw: next.Yaw, Pitch: next.Pitch, OnGround: true})
+		}
+		h.pose = next
 		m.nearby = append(m.nearby, h)
 	}
 	slices.SortFunc(m.nearby, func(a, b *placed) int {
@@ -183,7 +236,7 @@ func (m *Manager) Tick(feet model.Vec3, block func(model.BlockPos) (uint32, bool
 		default:
 		}
 	}
-	if m.dirty || feet != m.last {
+	if m.dirty || feet != m.last || len(m.stands) > 0 {
 		m.selectHeads(feet, block)
 	}
 	available := 8
@@ -193,7 +246,7 @@ func (m *Manager) Tick(feet model.Vec3, block func(model.BlockPos) (uint32, bool
 		}
 	}
 	for _, h := range m.nearby {
-		if h.runtime != 0 {
+		if h.runtime != 0 || h.failed {
 			continue
 		}
 		if h.pending == nil {
@@ -222,7 +275,7 @@ func (m *Manager) Tick(feet model.Vec3, block func(model.BlockPos) (uint32, bool
 // previous channel also prevents a late texture from replacing a newer one.
 func (m *Manager) Wear(id uuid.UUID, base protocol.Skin, texture Texture) {
 	old, ok := m.worn[id]
-	if texture.size() == 0 || texture.size() > 16<<10 {
+	if base.PersonaSkin || texture.size() == 0 || texture.size() > 16<<10 {
 		if ok {
 			m.send(&packet.PlayerSkin{UUID: id, Skin: base})
 			m.Forget(id)

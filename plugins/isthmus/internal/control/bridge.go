@@ -51,12 +51,13 @@ func (s Settings) valid() bool {
 }
 
 type Bridge struct {
-	mu       sync.RWMutex
-	settings Settings
-	players  int
-	draining bool
-	lines    chan string
-	dropped  atomic.Uint64
+	mu            sync.RWMutex
+	settings      Settings
+	pendingCapMiB int
+	players       int
+	draining      bool
+	lines         chan string
+	dropped       atomic.Uint64
 }
 
 // Settings returns a snapshot for a new session. Listener settings stay fixed.
@@ -136,6 +137,12 @@ func (b *Bridge) update(s Settings, drain bool) {
 		s.GlobalLinking, s.LinkFile, s.Relays = old.GlobalLinking, old.LinkFile, old.Relays
 		s.Bind, s.Port, s.Advertised = old.Bind, old.Port, old.Advertised
 		s.TLSCert, s.TLSKey, s.Unverified = old.TLSCert, old.TLSKey, old.Unverified
+	}
+	// Only the guard can lower an active cap, after reclaiming unused memory.
+	b.pendingCapMiB = 0
+	if s.MemoryCapMiB < old.MemoryCapMiB {
+		b.pendingCapMiB = s.MemoryCapMiB
+		s.MemoryCapMiB = old.MemoryCapMiB
 	}
 	b.settings = s
 	b.draining = drain

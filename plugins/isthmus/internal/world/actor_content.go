@@ -324,7 +324,7 @@ func sherd(stack compound) string {
 }
 
 func structure(n, tag compound) {
-	n["structureName"], n["dataField"] = str(tag["name"]), ""
+	n["structureName"], n["dataField"] = str(tag["name"]), str(tag["metadata"])
 	n["data"] = int32(1)
 	switch strings.ToUpper(str(tag["mode"])) {
 	case "LOAD":
@@ -343,7 +343,13 @@ func structure(n, tag compound) {
 	n["integrity"] = integrity
 	x, z := integer(tag["sizeX"]), integer(tag["sizeZ"])
 	n["xStructureSize"], n["yStructureSize"], n["zStructureSize"] = x, integer(tag["sizeY"]), z
-	// Bedrock anchors the minimum corner. Java rotates about the origin.
+	dx, dz := StructureOffset(x, z, mirror, rotation)
+	n["xStructureOffset"], n["zStructureOffset"] = integer(tag["posX"])+dx, integer(tag["posZ"])+dz
+	n["yStructureOffset"] = integer(tag["posY"])
+}
+
+// StructureOffset converts Java's rotation origin to Bedrock's minimum corner.
+func StructureOffset(x, z int32, mirror, rotation byte) (int32, int32) {
 	dx, dz := max(1, x)-1, max(1, z)-1
 	if mirror == 1 {
 		dx = -dx
@@ -354,6 +360,5 @@ func structure(n, tag compound) {
 	for range rotation {
 		dx, dz = -dz, dx
 	}
-	n["xStructureOffset"], n["zStructureOffset"] = integer(tag["posX"])+min(dx, 0), integer(tag["posZ"])+min(dz, 0)
-	n["yStructureOffset"] = integer(tag["posY"])
+	return min(dx, 0), min(dz, 0)
 }

@@ -23,10 +23,20 @@ A LevelChunk ends with a zero border count and a stream of NBT compounds. Each a
 | Piston | A base uses PistonArm. An animated arm carries AttachedBlocks as an int array. A moving block includes the moved state and an air extra layer. A pushed piston carries its own arm at the destination. |
 | Other actors | Where the reference sends an empty actor, the bridge also preserves available container contents, timer and redstone fields for interactions. Bedrock-only actors such as beds, flower pots and note blocks come from the Java state. Pot updates repeat the block before sending the plant to refresh the client. |
 
+## Editors and player heads
+
+Creative operators can edit nearby command blocks, command minecarts, jigsaws and structure blocks. The editor uses the server's block state and the position in the packet header. The bridge sends typed Java fields and discards unrelated NBT. Structure previews use dimensions already confirmed by Java. Only an explicit save or load can change a structure.
+
+The bridge sends a fixed skull model over the native skull or on an armour stand. It uses 64-row UV coordinates even for legacy skins and clears the unused opaque hat rectangle on old textures. Classic player skins can wear a replacement face. Persona models keep their own geometry and use the native helmet. The client can therefore show a plain face on a persona even when the placed head has a texture.
+
 ## Chunks and dimension changes
 
-The client uses hashed block IDs. Version 9 subchunks carry absolute section Y. The encoder clips the Overworld to Y -64 through 319, the Nether to 0 through 127 and the End to 0 through 255. It sends full air sections and a dimension biome for missing terrain so each placeholder is independently decodable. Only equal consecutive biome sections inherit storage. The Nether roof is outside the native Nether height. The bridge keeps the native Nether dimension and lighting.
+The client uses hashed block IDs. Version 9 subchunks carry absolute section Y. The native ranges are Y -64 through 319 in the Overworld, 0 through 127 in the Nether and 0 through 255 in the End. Before StartGame the bridge can extend the Overworld to match the Java dimension types, up to Y -512 through 511. The range stays fixed for that Bedrock connection. A column above 768 KiB loses whole upper subchunks first. The encoder keeps every biome section and sends air for missing terrain. Only equal consecutive biome sections inherit storage.
 
-A same-ID reload goes through an interim dimension. For each change, the bridge stops sounds, sends a seven by seven square of valid air columns and acknowledges the change. The reference acknowledges first and uses empty payloads plus a block update. Full columns avoid a temporary solid block. The bridge waits for real center terrain before sending the spawn status. A real Bedrock 1.26.71 client completed both a Nether round trip and server crash recovery in this order.
+With `nether_roof_workaround` enabled, Bedrock receives the Nether as the End with Nether fog. That enables Y 128 through 255 at the cost of native Nether lighting. The default keeps the native Nether dimension.
+
+Custom biome definitions carry temperature, downfall, precipitation and map water colour. The bridge assigns up to 512 IDs per connection. It keeps IDs stable when the Java registry changes order. Missing or changed climates use the dimension default. A resource pack would be needed for custom fog and foliage textures.
+
+A reload that needs a fresh world with the same Bedrock ID goes through an interim dimension. A same-world death can reuse the loaded terrain. For each change, the bridge stops sounds, sends a seven by seven square of valid air columns and acknowledges the change. The reference acknowledges first and uses empty payloads plus a block update. Full columns avoid a temporary solid block. The bridge waits for real center terrain before sending the spawn status. A real Bedrock 1.26.71 client completed both a Nether round trip and server crash recovery in this order.
 
 Item frames are replayed after a column replacement. The radius limit also bounds the amount of terrain requested by console clients. Door halves depend on neighboring state, so the session handles them outside the column encoder.

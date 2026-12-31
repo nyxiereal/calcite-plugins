@@ -63,7 +63,10 @@ func (a *actors) mount() *actor {
 func (a *actors) dismount(v *actor) {
 	if mount := v.vehicle; mount != nil {
 		mount.riders = slices.DeleteFunc(mount.riders, func(r *actor) bool { return r == v })
-		a.send(&packet.SetActorLink{EntityLink: p.EntityLink{RiderEntityUniqueID: v.Unique, RiddenEntityUniqueID: mount.Unique, Type: p.EntityLinkRemove, Immediate: true}})
+		if v.pendingLink == nil {
+			a.send(&packet.SetActorLink{EntityLink: p.EntityLink{RiderEntityUniqueID: v.Unique, RiddenEntityUniqueID: mount.Unique, Type: p.EntityLinkRemove, Immediate: true}})
+		}
+		v.pendingLink = nil
 		v.vehicle = nil
 		v.state.SetSeat(nil, false, false)
 		v.metadata = true
@@ -93,18 +96,38 @@ func (v *actor) rider() entity.Rider {
 	return entity.Rider{IDs: v.IDs, Type: v.state.Type, Baby: v.state.Baby(), Sitting: v.state.Sitting()}
 }
 
+// Calcite can send the rider list and vehicle corrections before the ground chunk.
+func (a *actors) rideActor(id int32) *actor {
+	if a.ready {
+		return a.ensure(id)
+	}
+	v := a.all[id]
+	if v != nil && (v.state.Type.Bedrock == "minecraft:frame" || v.state.Type.Bedrock == "minecraft:glow_frame") {
+		return nil
+	}
+	return v
+}
+
+// Either end of the link may finish spawning first.
+func (a *actors) linkIfReady(v *actor) {
+	if v.pendingLink != nil && v.visible && !v.metadata && v.vehicle.visible {
+		a.send(&packet.SetActorLink{EntityLink: *v.pendingLink})
+		v.pendingLink = nil
+	}
+}
+
 func (a *actors) passengers(e java.Passengers) {
 	if len(e.Passengers) > 64 {
 		return
 	}
-	mount := a.ensure(e.Vehicle)
+	mount := a.rideActor(e.Vehicle)
 	if mount == nil {
 		return
 	}
 	next := make([]*actor, 0, len(e.Passengers))
 	riders := make([]entity.Rider, 0, len(e.Passengers))
 	for _, id := range e.Passengers {
-		rider := a.ensure(id)
+		rider := a.rideActor(id)
 		if rider == nil {
 			continue
 		}
@@ -136,11 +159,13 @@ func (a *actors) passengers(e java.Passengers) {
 			a.jumpLock(mount.state.LockJump())
 			mount.state.LocalRider = true
 			mount.metadata = true
+			a.dirty[mount] = true
 			a.publishActor(mount)
 		}
 		r.metadata = true
+		r.pendingLink = &links[i].Link
+		a.dirty[r] = true
 		a.publishActor(r)
-		a.send(&packet.SetActorLink{EntityLink: links[i].Link})
 	}
 	mount.riders = next
 }
@@ -224,7 +249,7 @@ func (a *actors) steer(e blockInput) {
 }
 
 func (a *actors) jumpLock(locked bool) {
-	if locked == a.jumpLocked {
+	if locked == a.jumpLocked || locked && !a.ready {
 		return
 	}
 	a.jumpLocked = locked

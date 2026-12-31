@@ -2,6 +2,7 @@ package session
 
 import (
 	"cmp"
+	"container/heap"
 	"slices"
 	"strconv"
 	"strings"
@@ -27,11 +28,46 @@ type scoreObjective struct {
 	title  string
 	format scoreFormat
 }
+
+const (
+	maxScores      = 16384
+	maxTeams       = 2048
+	maxTeamMembers = 16384
+)
+
 type scoreRow struct {
-	owner, display string
-	value          int32
-	format         scoreFormat
+	objective, folded string
+	index             int
+	owner, display    string
+	value             int32
+	format            scoreFormat
 }
+
+// Keep the lowest score at the root so a late high score can replace it.
+type scoreHeap []*scoreRow
+
+func rankScore(a, b *scoreRow) int {
+	return cmp.Or(cmp.Compare(b.value, a.value), strings.Compare(a.folded, b.folded), strings.Compare(a.owner, b.owner), strings.Compare(a.objective, b.objective))
+}
+func (h scoreHeap) Len() int           { return len(h) }
+func (h scoreHeap) Less(i, j int) bool { return rankScore(h[i], h[j]) > 0 }
+func (h scoreHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].index, h[j].index = i, j
+}
+func (h *scoreHeap) Push(v any) {
+	r := v.(*scoreRow)
+	r.index = len(*h)
+	*h = append(*h, r)
+}
+func (h *scoreHeap) Pop() any {
+	n := len(*h) - 1
+	r := (*h)[n]
+	(*h)[n] = nil
+	*h = (*h)[:n]
+	return r
+}
+
 type scoreTeam struct {
 	prefix, suffix    string
 	color, visibility int32
@@ -48,8 +84,8 @@ type playerTag struct{ score string }
 type scoreboard struct {
 	language   text.Language
 	objectives map[string]scoreObjective
-	rows       map[string]map[string]scoreRow
-	count      int
+	rows       map[string]map[string]*scoreRow
+	scores     scoreHeap
 	teams      map[string]scoreTeam
 	members    map[string]string
 	slots      [19]string
@@ -63,7 +99,7 @@ type scoreboard struct {
 }
 
 func newScoreboard(lang text.Language) scoreboard {
-	return scoreboard{language: lang, listed: map[string]int64{}, objectives: map[string]scoreObjective{}, rows: map[string]map[string]scoreRow{}, teams: map[string]scoreTeam{}, members: map[string]string{}, players: map[uuid.UUID]string{}, actors: map[int32]uuid.UUID{}, tags: map[uint64]playerTag{}}
+	return scoreboard{language: lang, listed: map[string]int64{}, objectives: map[string]scoreObjective{}, rows: map[string]map[string]*scoreRow{}, teams: map[string]scoreTeam{}, members: map[string]string{}, players: map[uuid.UUID]string{}, actors: map[int32]uuid.UUID{}, tags: map[uint64]playerTag{}}
 }
 
 func init() {
@@ -174,7 +210,9 @@ func (b *scoreboard) objective(e java.Objective) {
 	b.dirty = true
 	if e.Action == 1 {
 		delete(b.objectives, e.Name)
-		b.count -= len(b.rows[e.Name])
+		for _, row := range b.rows[e.Name] {
+			heap.Remove(&b.scores, row.index)
+		}
 		delete(b.rows, e.Name)
 		for i, name := range b.slots {
 			if name == e.Name {
@@ -195,9 +233,9 @@ func (b *scoreboard) score(e java.Score) {
 	b.dirty = true
 	if e.Reset {
 		for name, rows := range b.rows {
-			if _, ok := rows[e.Owner]; ok && (e.Objective == "" || name == e.Objective) {
+			if row, ok := rows[e.Owner]; ok && (e.Objective == "" || name == e.Objective) {
 				delete(rows, e.Owner)
-				b.count--
+				heap.Remove(&b.scores, row.index)
 			}
 		}
 		return
@@ -207,23 +245,35 @@ func (b *scoreboard) score(e java.Score) {
 	}
 	rows := b.rows[e.Objective]
 	if rows == nil {
-		rows = map[string]scoreRow{}
+		rows = map[string]*scoreRow{}
 		b.rows[e.Objective] = rows
 	}
-	if _, ok := rows[e.Owner]; !ok {
-		if b.count >= 4096 {
-			return
+	r := rows[e.Owner]
+	if r == nil {
+		r = &scoreRow{objective: e.Objective, owner: e.Owner, folded: strings.ToLower(e.Owner), value: e.Value}
+		if len(b.scores) >= maxScores {
+			worst := b.scores[0]
+			if rankScore(r, worst) >= 0 {
+				return
+			}
+			delete(b.rows[worst.objective], worst.owner)
+			heap.Pop(&b.scores)
 		}
-		b.count++
+		rows[e.Owner] = r
+		heap.Push(&b.scores, r)
+	} else if r.value != e.Value {
+		r.value = e.Value
+		heap.Fix(&b.scores, r.index)
 	}
-	rows[e.Owner] = scoreRow{e.Owner, text.Clip(b.language.Plain(e.Display), 256), e.Value, b.numberFormat(e.Format)}
+	r.display = text.Clip(b.language.Plain(e.Display), 256)
+	r.format = b.numberFormat(e.Format)
 }
 func (b *scoreboard) team(e java.Team) {
 	if e.Name == "" || len(e.Name) > 128 {
 		return
 	}
 	b.dirty = true
-	if e.Action == 0 || e.Action == 1 {
+	if _, exists := b.teams[e.Name]; exists && (e.Action == 0 || e.Action == 1) {
 		for player, team := range b.members {
 			if team == e.Name {
 				delete(b.members, player)
@@ -235,7 +285,7 @@ func (b *scoreboard) team(e java.Team) {
 		}
 	}
 	if e.Action == 0 || e.Action == 2 {
-		if _, ok := b.teams[e.Name]; !ok && len(b.teams) >= 256 {
+		if _, ok := b.teams[e.Name]; !ok && len(b.teams) >= maxTeams {
 			return
 		}
 		b.teams[e.Name] = scoreTeam{text.Clip(b.language.Plain(e.Prefix), 128), text.Clip(b.language.Plain(e.Suffix), 128), e.Color, e.NameTags}
@@ -248,7 +298,7 @@ func (b *scoreboard) team(e java.Team) {
 			if b.members[name] == e.Name {
 				delete(b.members, name)
 			}
-		} else if len(b.members) < 4096 {
+		} else if len(b.members) < maxTeamMembers || b.members[name] != "" {
 			b.members[name] = e.Name
 		}
 	}
@@ -275,12 +325,15 @@ func (b *scoreboard) tag(name string) playerTag {
 	if !ok {
 		return tag
 	}
-	row, exists := b.rows[slot][name]
 	f := obj.format
-	if exists && row.format.kind >= 0 {
-		f = row.format
+	var score int32
+	if row := b.rows[slot][name]; row != nil {
+		score = row.value
+		if row.format.kind >= 0 {
+			f = row.format
+		}
 	}
-	n := strconv.Itoa(int(row.value))
+	n := strconv.Itoa(int(score))
 	switch f.kind {
 	case 0:
 		n = ""
@@ -293,21 +346,26 @@ func (b *scoreboard) tag(name string) playerTag {
 	return tag
 }
 
-func (b *scoreboard) sorted(name string, sidebar bool, ids map[string]int64) []scoreRow {
-	rows := make([]scoreRow, 0, len(b.rows[name]))
-	for _, r := range b.rows[name] {
-		if !strings.HasPrefix(r.owner, "#") && (sidebar || ids[r.owner] != 0) {
-			rows = append(rows, r)
+func (b *scoreboard) sorted(name string, sidebar bool, ids map[string]int64) []*scoreRow {
+	if !sidebar {
+		rows := make([]*scoreRow, 0, min(len(ids), len(b.rows[name])))
+		for owner, id := range ids {
+			if r := b.rows[name][owner]; id != 0 && r != nil && !strings.HasPrefix(owner, "#") {
+				rows = append(rows, r)
+			}
 		}
+		slices.SortFunc(rows, rankScore)
+		return rows
 	}
-	slices.SortFunc(rows, func(a, b scoreRow) int {
-		if a.value != b.value {
-			return cmp.Compare(b.value, a.value)
+	// A sidebar shows only the best 15 entries, even on a large server.
+	rows := make([]*scoreRow, 0, 16)
+	for _, r := range b.rows[name] {
+		if strings.HasPrefix(r.owner, "#") || len(rows) == 15 && rankScore(r, rows[14]) >= 0 {
+			continue
 		}
-		return cmp.Or(strings.Compare(strings.ToLower(a.owner), strings.ToLower(b.owner)), strings.Compare(a.owner, b.owner))
-	})
-	if sidebar && len(rows) > 15 {
-		rows = rows[:15]
+		i, _ := slices.BinarySearchFunc(rows, r, rankScore)
+		rows = slices.Insert(rows, i, r)
+		rows = rows[:min(15, len(rows))]
 	}
 	return rows
 }

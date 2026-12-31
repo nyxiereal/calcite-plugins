@@ -99,14 +99,15 @@ func TestVerifiedIdentity(t *testing.T) {
 		})
 	}
 	remote := &nethernet.RemoteIdentity{Assertion: nethernet.IdentityAssertion{Token: forged}}
-	if _, _, err := auth.verifyOffer(t.Context(), remote); err == nil {
+	if _, err := auth.verifyOffer(t.Context(), remote); err == nil {
 		t.Fatal("accepted self-signed offer")
 	}
 	remote.Assertion.Token = token
-	xuid, peer, err := auth.verifyOffer(t.Context(), remote)
-	if err != nil || xuid != 2535400000000001 || !peer.Equal(&key.PublicKey) {
+	state, err := auth.verifyOffer(t.Context(), remote)
+	if err != nil || state.xuid != 2535400000000001 || !state.key.Equal(&key.PublicKey) || !state.issued.Equal(valid.IssuedAt.Time()) {
 		t.Fatal("valid offer rejected", err)
 	}
+	peer := state.key
 	data := request(token, key)
 	id, client, err := auth.login(t.Context(), data, peer, "127.0.0.1")
 	if err != nil || !id.Verified || id.XUID != 2535400000000001 || id.Name != ".Local_Test" || client.LanguageCode != "pl_PL" || client.MaxViewDistance != 32 || client.DeviceOS != 1 || client.CurrentInputMode != 2 {

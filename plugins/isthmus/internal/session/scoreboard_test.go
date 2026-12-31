@@ -45,15 +45,47 @@ func TestScoreboard(t *testing.T) {
 		t.Fatal(b.tag("p19"))
 	}
 	b.score(java.Score{Owner: "p19", Reset: true})
-	if b.count != 20 {
-		t.Fatal(b.count)
+	if len(b.scores) != 20 {
+		t.Fatal(len(b.scores))
 	}
 	b.objective(java.Objective{Name: "coins", Action: 2, Title: "Money"})
 	if len(render()) < 2 {
 		t.Fatal("missing replacement objective")
 	}
 	b.objective(java.Objective{Name: "coins", Action: 1})
-	if b.count != 0 || len(render()) != 1 || len(render()) != 0 {
+	if len(b.scores) != 0 || len(render()) != 1 || len(render()) != 0 {
 		t.Fatal("stale objective")
+	}
+}
+
+func TestScoreboardPriority(t *testing.T) {
+	b := newScoreboard(text.Language{})
+	b.objective(java.Objective{Name: "a"})
+	b.objective(java.Objective{Name: "b"})
+	for i := range maxScores {
+		b.score(java.Score{Owner: fmt.Sprint(i), Value: int32(i), Objective: "a"})
+	}
+	b.score(java.Score{Owner: "0", Objective: "a", Value: maxScores + 1})
+	b.score(java.Score{Owner: "new", Objective: "b", Value: maxScores + 2})
+	b.score(java.Score{Owner: "low", Objective: "b", Value: -1})
+	if b.rows["a"]["1"] != nil || b.rows["b"]["low"] != nil || b.rows["b"]["new"] == nil || len(b.scores) != maxScores {
+		t.Fatal("wrong eviction")
+	}
+	b.score(java.Score{Owner: "new", Objective: "b", Value: -4})
+	b.score(java.Score{Owner: "late", Objective: "a", Value: maxScores + 3})
+	rows := b.sorted("a", true, nil)
+	if b.rows["b"]["new"] != nil || len(rows) != 15 || rows[0].owner != "late" || rows[1].owner != "0" {
+		t.Fatal(rows)
+	}
+	b.score(java.Score{Owner: "late", Reset: true})
+	b.objective(java.Objective{Name: "a", Action: 1})
+	if len(b.scores) != 0 {
+		t.Fatal("stale heap entries", len(b.scores))
+	}
+	for i := range 500 {
+		b.team(java.Team{Name: fmt.Sprintf("team%d", i), Players: []string{fmt.Sprint(i)}, Prefix: "!"})
+	}
+	if !strings.Contains(b.name("499"), "!") {
+		t.Fatal("late team missing")
 	}
 }

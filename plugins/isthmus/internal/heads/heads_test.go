@@ -245,10 +245,112 @@ func TestBedrockFace(t *testing.T) {
 	if len(cache.requests) != 0 || len(sent) != 4 {
 		t.Fatal("unexpected requests or packets", cache.requests, len(sent))
 	}
-	for _, s := range []protocol.Skin{sent[0].(*packet.PlayerSkin).Skin, sent[1].(*packet.PlayerList).Entries[0].Skin} {
+	for i, s := range []protocol.Skin{sent[0].(*packet.PlayerSkin).Skin, sent[1].(*packet.PlayerList).Entries[0].Skin} {
 		trusted, ok := s.Trusted.Value()
-		if !ok || trusted || string(s.SkinData[:4096]) != face.Pixels {
-			t.Fatal("untrusted head lost its pixels or gained trust")
+		if !ok || trusted != (i == 1) || string(s.SkinData[:4096]) != face.Pixels {
+			t.Fatal("incorrect face pixels or trust level")
 		}
+	}
+}
+
+func TestLegacyHat(t *testing.T) {
+	legacy := protocol.Skin{SkinImageWidth: 64, SkinImageHeight: 32, SkinData: bytes.Repeat([]byte{55, 22, 44, 255}, 64*32)}
+	for _, s := range []protocol.Skin{skull(legacy), wear(skin.Default(), legacy)} {
+		if !bytes.Contains(s.SkinGeometry, []byte(`"texture_height":64`)) {
+			t.Fatal("Bedrock expands legacy skins to 64 rows before sampling UVs")
+		}
+		for y := range 16 {
+			row := s.SkinData[y*256:][:256]
+			if !bytes.Equal(row[:128], legacy.SkinData[:128]) || !bytes.Equal(row[128:], make([]byte, 128)) {
+				t.Fatal("legacy hat obscured the face")
+			}
+		}
+	}
+	if legacy.SkinData[255] != 255 {
+		t.Fatal("changed the cached texture")
+	}
+	legacy.SkinData[255] = 0
+	if !bytes.Equal(skull(legacy).SkinData[:4096], legacy.SkinData[:4096]) {
+		t.Fatal("removed a real hat")
+	}
+}
+
+func TestStandEquipment(t *testing.T) {
+	var sent []packet.Packet
+	c := &fakeCache{skin: skin.Default()}
+	m := New(t.Context(), c, func(pk packet.Packet) { sent = append(sent, pk) })
+	pose := Pose{Yaw: 180, Scale: 1.16}
+	equip := func() { m.Stand(3, Texture{Property: "head"}, func() Pose { return pose }) }
+	equip()
+	m.Tick(model.Vec3{}, nil)
+	add := sent[1].(*packet.AddPlayer)
+	if add.Yaw != pose.Yaw || add.EntityMetadata[protocol.EntityDataKeyScale] != pose.Scale {
+		t.Fatal("stand pose")
+	}
+	pose.Position[0] = 1
+	pose.Yaw = 45
+	equip()
+	m.Tick(model.Vec3{}, nil)
+	move := sent[3].(*packet.MovePlayer)
+	if move.EntityRuntimeID != add.EntityRuntimeID || move.Yaw != 45 || move.Position[0] != 1 || len(c.requests) != 1 {
+		t.Fatal("stand did not move with its helmet")
+	}
+	m.Stand(3, Texture{}, nil)
+	m.Tick(model.Vec3{}, nil)
+	if len(sent) != 5 || sent[4].(*packet.RemoveActor).EntityUniqueID != int64(add.EntityRuntimeID) || m.bytes != 0 {
+		t.Fatal("stale helmet")
+	}
+}
+
+func TestTrustedSkullUsesOnlyFace(t *testing.T) {
+	client, err := skin.FromBedrock(skin.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.SkinResourcePatch = []byte("custom")
+	client.SkinGeometry = []byte("custom")
+	client.AnimationData = []byte("custom")
+	client.CapeData = []byte("custom")
+	client.PersonaSkin = true
+	if skull(client).SkinData != nil {
+		t.Fatal("sampled a persona atlas for a skull")
+	}
+	client.PersonaSkin = false
+	client.PersonaPieces = []protocol.PersonaPiece{{PieceID: "custom"}}
+	client.Animations = []protocol.SkinAnimation{{}}
+	got := skull(client)
+	want := skull(skin.Default())
+	if trusted, _ := client.Trusted.Value(); trusted {
+		t.Fatal("upgraded client skin")
+	}
+	if trusted, _ := got.Trusted.Value(); !trusted || got.SkinID != want.SkinID || !bytes.Equal(got.SkinResourcePatch, want.SkinResourcePatch) || !bytes.Equal(got.SkinGeometry, want.SkinGeometry) || len(got.CapeData)+len(got.AnimationData)+len(got.Animations)+len(got.PersonaPieces) != 0 || got.PersonaSkin {
+		t.Fatal("client cosmetics reached a trusted skull")
+	}
+	if skull(protocol.Skin{}).SkinData != nil {
+		t.Fatal("empty texture spawned an actor")
+	}
+}
+
+func TestPersonaWear(t *testing.T) {
+	id := uuid.New()
+	cache := &fakeCache{}
+	var got []protocol.Skin
+	m := New(t.Context(), cache, func(pk packet.Packet) { got = append(got, pk.(*packet.PlayerSkin).Skin) })
+	base := skin.Default()
+	m.Wear(id, base, Texture{Property: "old"})
+	base.PersonaSkin = true
+	for _, width := range []uint32{64, 128, 256} {
+		base.SkinImageWidth, base.SkinImageHeight = width, width
+		base.SkinData = make([]byte, width*width*4)
+		if look := wear(base, skin.Default()); &look.SkinData[0] != &base.SkinData[0] {
+			t.Fatal("overwrote a persona atlas")
+		}
+		m.Wear(id, base, Texture{Property: "new"})
+		m.Wear(id, base, Texture{})
+	}
+	cache.pending[0] <- skin.Default()
+	m.Tick(model.Vec3{}, nil)
+	if len(cache.requests) != 1 || len(got) != 1 || !got[0].PersonaSkin {
+		t.Fatal("late helmet replaced a persona")
 	}
 }

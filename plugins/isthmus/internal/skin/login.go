@@ -69,13 +69,18 @@ func FromLogin(payload []byte) protocol.Skin {
 		return uint32(v)
 	}
 	s := protocol.Skin{
-		SkinID: data.SkinID, SkinData: decode(data.SkinData, maxImage),
+		SkinID:         data.SkinID,
 		SkinImageWidth: dimension(data.SkinImageWidth), SkinImageHeight: dimension(data.SkinImageHeight),
-		CapeID: data.CapeID, CapeData: decode(data.CapeData, maxImage), CapeImageWidth: dimension(data.CapeImageWidth), CapeImageHeight: dimension(data.CapeImageHeight),
+		CapeID: data.CapeID, CapeData: decode(data.CapeData, 128*64*4), CapeImageWidth: dimension(data.CapeImageWidth), CapeImageHeight: dimension(data.CapeImageHeight),
 		SkinResourcePatch: decode(data.SkinResourcePatch, 4096), SkinGeometry: decode(data.SkinGeometry, maxGeometry),
 		GeometryDataEngineVersion: decode(data.SkinGeometryVersion, 32), AnimationData: decode(data.SkinAnimationData, 64<<10),
 		PersonaSkin: data.PersonaSkin, PersonaCapeOnClassicSkin: data.CapeOnClassicSkin, ArmSize: protocol.ArmSizeWide,
 	}
+	imageLimit := maxImage
+	if largePersona(s) {
+		imageLimit = personaImage
+	}
+	s.SkinData = decode(data.SkinData, imageLimit)
 	switch data.ArmSize {
 	case "slim":
 		s.ArmSize = protocol.ArmSizeSlim

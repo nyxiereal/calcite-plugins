@@ -19,20 +19,51 @@ func vector(v model.Vec3) mgl32.Vec3 { return mgl32.Vec3{float32(v.X), float32(v
 // Bedrock uses a fixed network origin even while sneaking and swimming.
 func eyes(v model.Vec3) mgl32.Vec3 { p := vector(v); p[1] += 1.62; return p }
 
+var transitions = [...][2]int{
+	{packet.InputFlagStartSneaking, packet.InputFlagStopSneaking},
+	{packet.InputFlagStartSwimming, packet.InputFlagStopSwimming},
+	{packet.InputFlagStartCrawling, packet.InputFlagStopCrawling},
+	{packet.InputFlagStartFlying, packet.InputFlagStopFlying},
+	{packet.InputFlagStartGliding, packet.InputFlagStopGliding},
+}
+
+// A client sends these edges only once. Keep the latest one when skipping
+// movement during loading or after the catch-up budget runs out.
+func (s *session) mergeFlags(p *packet.PlayerAuthInput, deliver bool) {
+	if deliver && s.pendingFlags == [len(transitions)]int{} {
+		return
+	}
+	for i, pair := range transitions {
+		switch {
+		case p.InputData.Load(pair[1]):
+			s.pendingFlags[i] = pair[1]
+		case p.InputData.Load(pair[0]):
+			s.pendingFlags[i] = pair[0]
+		}
+		if deliver && s.pendingFlags[i] != 0 {
+			if !p.InputData.Present() {
+				p.InputData = protocol.NewInputFlags(packet.InputFlagCount)
+			}
+			p.InputData.Set(s.pendingFlags[i])
+			s.pendingFlags[i] = 0
+		}
+	}
+}
+
 type movement struct {
 	border                 java.Border
 	borderStart            time.Time
 	flying, crawl, gliding bool
 	fall                   float64
 	*session
-	input                  java.PlayerInput
-	teleport, swim, mayFly bool
-	respawnPending         bool
-	inputMode              uint32
-	lastTick               uint64
-	rejected               int
-	lift                   float64
-	insideScaffold         bool
+	input                      java.PlayerInput
+	teleport, swim, mayFly     bool
+	respawnPending, forceInput bool
+	inputMode                  uint32
+	lastTick                   uint64
+	rejected                   int
+	lift                       float64
+	insideScaffold             bool
 }
 
 func init() {
@@ -55,8 +86,9 @@ func init() {
 				s.send(&packet.SetActorMotion{EntityRuntimeID: self, Velocity: vector(v.Velocity)})
 			}
 		})
+		on(s, func(java.Reconfiguring) { m.mayFly, m.flying = false, false })
 		on(s, func(r worldReset) {
-			*m = movement{session: s, respawnPending: r.RespawnInPlace}
+			*m = movement{session: s, respawnPending: r.RespawnInPlace, forceInput: true, mayFly: s.permissions.abilities.MayFly, flying: s.permissions.abilities.Flying}
 			s.playerState.scaffold = 0
 		})
 	})
@@ -84,25 +116,37 @@ func (m *movement) position(p *packet.PlayerAuthInput) (java.Position, bool) {
 	if !(math.Abs(v.X) <= 3.2e7 && math.Abs(v.Y) <= 2e7 && math.Abs(v.Z) <= 3.2e7 && math.Abs(float64(p.Pitch)) <= 90 && math.Abs(float64(p.Yaw)) <= 1e9) {
 		return java.Position{}, false
 	}
-	f := p.InputData.Load
-	if m.teleport && !m.riding {
+	m.lastTick = p.Tick
+	m.inputMode = p.InputMode
+	return java.Position{Sequence: m.pos.Sequence, Pos: v, Rotation: model.Rotation{Pitch: p.Pitch, Yaw: p.Yaw}}, true
+}
+
+func (m *movement) confirmTeleport(p *packet.PlayerAuthInput, target *java.Position) bool {
+	if !m.teleport {
+		return true
+	}
+	if !m.riding {
 		d := p.Position.Sub(eyes(m.destination().Pos))
-		if !f(packet.InputFlagHandledTeleport) && (math.Abs(float64(d[0])) >= .1 || math.Abs(float64(d[1])) >= .1 || math.Abs(float64(d[2])) >= .1) {
+		// HandledTeleport has no sequence number. Allow one sprint step
+		// after the current teleport, never a return to a distant target.
+		tolerance := .1
+		if p.InputData.Load(packet.InputFlagHandledTeleport) {
+			tolerance = .3
+		}
+		if math.Abs(float64(d[0])) >= tolerance || math.Abs(float64(d[1])) >= tolerance || math.Abs(float64(d[2])) >= tolerance {
 			m.rejected++
 			if m.rejected >= 20 {
 				m.sendTeleport()
 			}
-			return java.Position{}, false
+			return false
 		}
 		if m.lift > 0 && math.Abs(float64(d[1])) < .1 {
-			v.Y = m.pos.Pos.Y
+			target.Pos.Y = m.pos.Pos.Y
 			m.grounded = true
 		}
 	}
 	m.teleport = false
-	m.lastTick = p.Tick
-	m.inputMode = p.InputMode
-	return java.Position{Sequence: m.pos.Sequence, Pos: v, Rotation: model.Rotation{Pitch: p.Pitch, Yaw: p.Yaw}}, true
+	return true
 }
 
 func (m *movement) sneak(p *packet.PlayerAuthInput) bool {
@@ -149,9 +193,17 @@ func (m *movement) accept(p *packet.PlayerAuthInput) {
 		Sprint: (m.swim || f(packet.InputFlagSprintDown) || f(packet.InputFlagSprinting) || f(packet.InputFlagStartSprinting)) && !f(packet.InputFlagStopSprinting),
 		Jump:   f(packet.InputFlagJumpDown) || f(packet.InputFlagAutoJumpingInWater) || f(packet.InputFlagJumping) || f(packet.InputFlagStartJumping) || f(packet.InputFlagJumpCurrentRaw) || f(packet.InputFlagAscend),
 	}
-	if input != m.input {
+	if m.forceInput || input != m.input {
+		m.forceInput = false
 		m.forward(m.java.Input(input))
 		m.input = input
+	}
+	if m.gliding && f(packet.InputFlagStartGliding) && !f(packet.InputFlagStopGliding) {
+		m.forward(m.java.StartGliding())
+	}
+	// A stale position can still carry the only release of a held key.
+	if !m.confirmTeleport(p, &target) {
+		return
 	}
 	m.scaffolding(feet)
 	m.dispatch(p)
@@ -175,9 +227,6 @@ func (m *movement) accept(p *packet.PlayerAuthInput) {
 	}
 	m.forward(m.java.MoveAndEndTick(target.Sequence, pos, &target.Rotation, m.grounded, wall))
 	m.pos = target
-	if m.gliding && f(packet.InputFlagStartGliding) && !f(packet.InputFlagStopGliding) {
-		m.forward(m.java.StartGliding())
-	}
 }
 
 func climbable(name string) bool {

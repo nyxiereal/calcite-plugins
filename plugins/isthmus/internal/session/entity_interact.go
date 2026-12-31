@@ -32,7 +32,7 @@ func (a *actors) entityClick(u *p.UseItemOnEntityTransactionData) (int32, mgl32.
 }
 
 func (a *actors) prompt(v *actor) (string, int32) {
-	if a.dead || a.joined.GameMode == 3 || v.health <= 0 {
+	if !a.canInteract() || a.joined.GameMode == 3 || v.health <= 0 {
 		return "", 0
 	}
 	in := entity.Interaction{

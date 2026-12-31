@@ -6,7 +6,9 @@ import (
 	"crypto/rand"
 	"log/slog"
 	"net"
+	"net/netip"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/df-mc/go-nethernet"
@@ -22,14 +24,18 @@ const (
 // The trust prompt appears after SDP but before ICE. Don't allocate an ICE
 // agent, mux connection or goroutine until the client authenticates a check.
 type offerState struct {
-	ip, fingerprint string
-	xuid            uint64
-	key             *ecdsa.PublicKey
-	cert            *webrtc.Certificate
-	local, remote   webrtc.ICEParameters
-	dtls            webrtc.DTLSParameters
-	sctp            webrtc.SCTPCapabilities
-	expires         time.Time
+	ip            netip.Addr
+	fingerprint   string
+	digest        [32]byte
+	answer        func() (string, error)
+	issued        time.Time
+	xuid          uint64
+	key           *ecdsa.PublicKey
+	cert          *webrtc.Certificate
+	local, remote webrtc.ICEParameters
+	dtls          webrtc.DTLSParameters
+	sctp          webrtc.SCTPCapabilities
+	expires       time.Time
 }
 
 func (s *signaling) answer(o *offerState) (string, error) {
@@ -37,11 +43,11 @@ func (s *signaling) answer(o *offerState) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	o.cert, err = webrtc.GenerateCertificate(private)
+	cert, err := webrtc.GenerateCertificate(private)
 	if err != nil {
 		return "", err
 	}
-	fingerprints, err := o.cert.GetFingerprints()
+	fingerprints, err := cert.GetFingerprints()
 	if err != nil {
 		return "", err
 	}
@@ -52,7 +58,6 @@ func (s *signaling) answer(o *offerState) (string, error) {
 	if o.dtls.Role == webrtc.DTLSRoleClient {
 		role = webrtc.DTLSRoleServer
 	}
-	o.local = webrtc.ICEParameters{UsernameFragment: rand.Text()[:16], Password: rand.Text()}
 	answer := &nethernet.Description{ICE: o.local, DTLS: webrtc.DTLSParameters{Fingerprints: fingerprints, Role: role}}
 	identity, err := nethernet.ServerIdentity(s.l.key, "self")
 	if err != nil {
@@ -66,47 +71,112 @@ func (s *signaling) answer(o *offerState) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return s.publicAnswer(string(b))
+	data, err := s.publicAnswer(string(b))
+	if err == nil {
+		s.mu.Lock()
+		o.cert = cert
+		s.mu.Unlock()
+	}
+	return data, err
 }
 
-func (s *signaling) park(o *offerState) bool {
+func (s *signaling) park(o *offerState) *offerState {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.l.ctx.Err() != nil {
-		return false
+		return nil
 	}
-	var oldest, own *offerState
-	count := 0
 	for _, a := range s.pending {
 		if a.xuid == o.xuid && a.fingerprint == o.fingerprint {
-			return false
+			return nil
 		}
 	}
-	for _, other := range s.waiting {
-		if oldest == nil || other.expires.Before(oldest.expires) {
-			oldest = other
+	now := time.Now()
+	group := addressGroup(o.ip)
+	var own, local *offerState
+	var accountCount, localCount int
+	for id, other := range s.waiting {
+		if !now.Before(other.expires) {
+			delete(s.waiting, id)
+			continue
 		}
-		if other.xuid == o.xuid {
-			if other.fingerprint == o.fingerprint {
-				return false
+		sameGroup := addressGroup(other.ip) == group
+		if sameGroup {
+			localCount++
+			if local == nil || other.expires.Before(local.expires) {
+				local = other
 			}
-			if o.xuid != 0 {
-				count++
-				if own == nil || other.expires.Before(own.expires) {
-					own = other
-				}
+		}
+		if other.xuid != o.xuid {
+			continue
+		}
+		if other.fingerprint == o.fingerprint {
+			if other.ip == o.ip && other.digest == o.digest {
+				return other
+			}
+			return nil
+		}
+		if o.xuid != 0 {
+			accountCount++
+			if own == nil || other.replaceBefore(own, group) {
+				own = other
 			}
 		}
 	}
-	if count >= 3 || len(s.waiting) >= maxWaiting {
-		if own != nil {
-			oldest = own
+	cfg := s.l.cfg
+	full := localCount >= cfg.perIP() && !cfg.sharedRelay(o.ip)
+	switch {
+	case accountCount >= 3:
+		if o.issued.Before(own.issued) || full && addressGroup(own.ip) != group {
+			return nil
 		}
-		delete(s.waiting, oldest.local.UsernameFragment)
+		delete(s.waiting, own.local.UsernameFragment)
+	case full:
+		delete(s.waiting, local.local.UsernameFragment)
+	case len(s.waiting) >= maxWaiting:
+		delete(s.waiting, s.largestGroupVictim())
 	}
-	o.expires = time.Now().Add(trustTimeout)
+	o.expires = now.Add(trustTimeout)
+	o.answer = sync.OnceValues(func() (string, error) {
+		answer, err := s.answer(o)
+		if err != nil {
+			s.mu.Lock()
+			delete(s.waiting, o.local.UsernameFragment)
+			s.mu.Unlock()
+		}
+		return answer, err
+	})
 	s.waiting[o.local.UsernameFragment] = o
-	return true
+	return o
+}
+
+// Replays arrive later with older signed timestamps. For a shared token,
+// replace the sender's own offer before taking another group's slot.
+func (o *offerState) replaceBefore(other *offerState, group netip.Addr) bool {
+	if !o.issued.Equal(other.issued) {
+		return o.issued.Before(other.issued)
+	}
+	local := addressGroup(o.ip) == group
+	if local != (addressGroup(other.ip) == group) {
+		return local
+	}
+	return o.expires.Before(other.expires)
+}
+
+func (s *signaling) largestGroupVictim() string {
+	counts := make(map[netip.Addr]int)
+	for _, o := range s.waiting {
+		counts[addressGroup(o.ip)]++
+	}
+	var oldest *offerState
+	var largest int
+	for _, o := range s.waiting {
+		n := counts[addressGroup(o.ip)]
+		if oldest == nil || n > largest || n == largest && o.expires.Before(oldest.expires) {
+			largest, oldest = n, o
+		}
+	}
+	return oldest.local.UsernameFragment
 }
 
 func (s *signaling) expire() {
@@ -175,14 +245,14 @@ func (s *signaling) activate(b []byte, local net.Addr) {
 
 func (s *signaling) takeLocked(fragment, remote string, msg *stun.Message) (uint64, *attempt, *offerState) {
 	o := s.waiting[fragment]
-	if o == nil || remote != o.remote.UsernameFragment || !time.Now().Before(o.expires) {
+	if o == nil || o.cert == nil || remote != o.remote.UsernameFragment || !time.Now().Before(o.expires) {
 		return 0, nil, nil
 	}
 	mac, err := msg.Get(stun.AttrMessageIntegrity)
 	if err != nil || len(mac) != 20 || stun.NewShortTermIntegrity(o.local.Password).Check(msg) != nil {
 		return 0, nil, nil
 	}
-	id, a := s.reserveLocked(o.ip, o.xuid, o.fingerprint)
+	id, a := s.reserveLocked(o.ip.String(), o.xuid, o.fingerprint)
 	if a == nil {
 		return 0, nil, nil
 	}

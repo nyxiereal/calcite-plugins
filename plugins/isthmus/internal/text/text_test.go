@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/sandertv/gophertunnel/minecraft/protocol/packet"
 )
 
 func TestComponent(t *testing.T) {
@@ -45,4 +47,18 @@ func FuzzComponent(f *testing.F) {
 			t.Fatal("invalid message")
 		}
 	})
+}
+
+func TestLiteralPlayerText(t *testing.T) {
+	for _, key := range []string{"commands.message.display.incoming", "commands.message.display.outgoing", "chat.type.team.text", "chat.type.text", "death.attack.player"} {
+		v := map[string]any{"translate": key, "with": []any{"Sam", map[string]any{"text": "%commands.op.success"}, "Hi"}}
+		p := (Language{}).Message(v)
+		if p.NeedsTranslation || p.TextType != packet.TextTypeRaw || len(p.Parameters) != 0 || !strings.Contains(p.Message, "%commands.op.success") {
+			t.Fatal(key, p)
+		}
+	}
+	p := (Language{}).Message(map[string]any{"translate": "commands.message.display.incoming", "with": []any{"Sam", "hello"}})
+	if p.TextType != packet.TextTypeRaw || p.Message != "Sam whispers to you: hello" {
+		t.Fatal(p)
+	}
 }

@@ -217,7 +217,7 @@ func (u *ui) readInput(m map[string]any) (dialogInput, bool) {
 	switch dialogKind(m) {
 	case "boolean":
 		f["type"] = "toggle"
-		f["default"] = m["initial"] == int32(1) || m["initial"] == true
+		f["default"] = m["initial"] == int8(1) || m["initial"] == int32(1) || m["initial"] == true
 		i.options = []string{cmp.Or(fieldString(m, "on_false"), "false"), cmp.Or(fieldString(m, "on_true"), "true")}
 	case "single_option":
 		entries, _ := m["options"].([]any)
@@ -229,7 +229,7 @@ func (u *ui) readInput(m map[string]any) (dialogInput, bool) {
 			opt := compound(entry)
 			id, _ := entry.(string)
 			id = cmp.Or(id, fieldString(opt, "id"))
-			if opt["initial"] == int32(1) {
+			if opt["initial"] == int8(1) || opt["initial"] == int32(1) || opt["initial"] == true {
 				f["default"] = j
 			}
 			i.options = append(i.options, id)
@@ -256,22 +256,39 @@ func (u *ui) readInput(m map[string]any) (dialogInput, bool) {
 	return i, true
 }
 
-func (i dialogInput) value(v any) (string, bool) {
+type dialogAnswer struct {
+	tag          any
+	substitution string
+}
+
+var escapeDialogText = strings.NewReplacer(`\`, `\\`, `"`, `\"`)
+
+func (i dialogInput) value(v any) (dialogAnswer, bool) {
 	switch i.field["type"] {
 	case "toggle":
 		if v.(bool) {
-			return i.options[1], true
+			return dialogAnswer{int8(1), i.options[1]}, true
 		}
-		return i.options[0], true
+		return dialogAnswer{int8(0), i.options[0]}, true
 	case "dropdown":
-		return i.options[int(v.(float64))], true
+		id := i.options[int(v.(float64))]
+		return dialogAnswer{id, id}, true
 	case "slider":
 		n := v.(float64)
 		steps := (n - i.field["min"].(float64)) / i.field["step"].(float64)
-		return strconv.FormatFloat(n, 'f', -1, 32), math.Abs(steps-math.Round(steps)) < 0.001
+		return dialogAnswer{float32(n), strconv.FormatFloat(n, 'f', -1, 32)}, math.Abs(steps-math.Round(steps)) < 0.001
 	}
 	s := v.(string)
-	return s, utf8.RuneCountInString(s) <= i.limit
+	return dialogAnswer{s, escapeDialogText.Replace(s)}, utf8.RuneCountInString(s) <= i.limit
+}
+
+func dialogPayload(additions map[string]any, values map[string]dialogAnswer) map[string]any {
+	payload := make(map[string]any, len(values)+len(additions))
+	maps.Copy(payload, additions)
+	for key, value := range values {
+		payload[key] = value.tag
+	}
+	return payload
 }
 
 func (u *ui) dialog(d *dialogView) {
@@ -279,7 +296,7 @@ func (u *ui) dialog(d *dialogView) {
 		u.command("links")
 		return
 	}
-	values := map[string]any{}
+	values := map[string]dialogAnswer{}
 	choose := func() {
 		labels := make([]string, len(d.buttons))
 		for i, b := range d.buttons {
@@ -316,7 +333,7 @@ func (u *ui) dialog(d *dialogView) {
 	u.custom(d.title, fields, false, func(response []any) {
 		for n, input := range d.inputs {
 			v, ok := input.value(response[n+1])
-			if !ok || len(v) > 1024 {
+			if !ok || len(v.substitution) > 2048 {
 				u.notice("Invalid dialog input.")
 				return
 			}
@@ -326,7 +343,7 @@ func (u *ui) dialog(d *dialogView) {
 	}, nil)
 }
 
-func (u *ui) action(b dialogButton, values map[string]any) {
+func (u *ui) action(b dialogButton, values map[string]dialogAnswer) {
 	if b.nested != nil {
 		u.dialog(b.nested)
 		return
@@ -338,8 +355,7 @@ func (u *ui) action(b dialogButton, values map[string]any) {
 		}
 		data := b.data
 		if b.kind == "dynamic/custom" {
-			maps.Copy(values, b.data)
-			data = values
+			data = dialogPayload(b.data, values)
 		}
 		u.forward(u.java.CustomClick(b.value, data))
 	case "open_url":
@@ -366,7 +382,7 @@ func (u *ui) action(b dialogButton, values map[string]any) {
 }
 
 // Substitute the server template once. Input containing another placeholder is literal text.
-func dialogCommand(template string, values map[string]any) string {
+func dialogCommand(template string, values map[string]dialogAnswer) string {
 	var out strings.Builder
 	for {
 		before, rest, found := strings.Cut(template, "$(")
@@ -375,7 +391,8 @@ func dialogCommand(template string, values map[string]any) string {
 			break
 		}
 		key, tail, ok := strings.Cut(rest, ")")
-		value, exists := values[key].(string)
+		answer, exists := values[key]
+		value := answer.substitution
 		if !ok || !exists || out.Len()+len(value) > 4096 {
 			return ""
 		}

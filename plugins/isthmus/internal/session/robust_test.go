@@ -288,23 +288,23 @@ func TestSessionCacheBounds(t *testing.T) {
 	d := driveSession(t, new(java.Client))
 	leave := d.joinSkins()
 	m := mapCache{session: d.session, images: make(map[int32]*mapImage)}
-	for id := range int32(64) {
+	for id := range int32(mapCacheSize + 10) {
 		m.get(id)
 	}
-	if len(m.images) != 32 {
+	if len(m.images) != mapCacheSize {
 		t.Fatalf("map images %d", len(m.images))
 	}
 	b := newScoreboard(d.language)
-	for i := range 512 {
+	for i := range maxTeams + 1 {
 		name := strconv.Itoa(i)
 		b.objective(java.Objective{Name: name})
 		b.team(java.Team{Name: name})
 	}
-	for i := range 5000 {
+	for i := range maxScores + 1 {
 		b.score(java.Score{Owner: strconv.Itoa(i), Objective: "0"})
 	}
-	if len(b.objectives) != 128 || len(b.teams) != 256 || b.count != 4096 {
-		t.Fatalf("scoreboard retained %d objectives, %d teams, %d rows", len(b.objectives), len(b.teams), b.count)
+	if len(b.objectives) != 128 || len(b.teams) != maxTeams || len(b.scores) != maxScores {
+		t.Fatalf("scoreboard retained %d objectives, %d teams, %d rows", len(b.objectives), len(b.teams), len(b.scores))
 	}
 	leave()
 	localSkins.Lock()

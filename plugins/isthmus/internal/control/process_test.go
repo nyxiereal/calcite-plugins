@@ -54,3 +54,38 @@ func TestLegacyMemoryDefaults(t *testing.T) {
 		t.Fatal("overrode explicit memory limits")
 	}
 }
+
+func TestLowerMemoryCap(t *testing.T) {
+	b := &Bridge{lines: make(chan string, 8)}
+	s := Settings{PlayerLimit: 50, ViewDistance: 10}
+	s.defaultMemory()
+	b.update(s, false)
+	lower := Settings{PlayerLimit: 20, ViewDistance: 8}
+	lower.defaultMemory()
+	b.update(lower, false)
+	if now := b.Settings(); now.MemoryLimitMiB != 512 || now.MemoryCapMiB != 1992 {
+		t.Fatal("reload did not lower just the target")
+	}
+	for i, rss := range []int64{1000, 750, 700} {
+		if err := b.checkMemory(rss<<20, 768, i == 0); err != nil || b.Settings().MemoryCapMiB != 1992 {
+			t.Fatalf("lower cap applied at %d MiB: %v", rss, err)
+		}
+	}
+	if logs := b.status().Logs; len(logs) != 1 || !strings.Contains(logs[0], "memory_cap_mib=768") {
+		t.Fatal("missing or repeated cap warning", logs)
+	}
+	if err := b.checkMemory(1992<<20, 768, false); err == nil {
+		t.Fatal("old cap stopped protecting the server")
+	}
+	b.update(s, false)
+	if err := b.checkMemory(600<<20, 768, false); err != nil || b.Settings().MemoryCapMiB != 1992 {
+		t.Fatal("superseded cap took effect")
+	}
+	b.update(lower, false)
+	if err := b.checkMemory(600<<20, 768, true); err != nil || b.Settings().MemoryCapMiB != 768 {
+		t.Fatal("lower cap did not take effect")
+	}
+	if err := b.checkMemory(768<<20, 0, false); err == nil {
+		t.Fatal("lower cap not enforced")
+	}
+}

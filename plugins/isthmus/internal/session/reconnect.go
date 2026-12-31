@@ -2,6 +2,8 @@ package session
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net"
 	"strconv"
 	"time"
@@ -64,8 +66,45 @@ func (s *session) connectTick(now time.Time) bool {
 	}
 	if b.events == nil && !now.Before(b.retryAt) {
 		if err := s.dial(); err != nil {
-			s.retry("")
+			s.connectionFailed(err)
 		}
 	}
 	return true
+}
+
+// Calcite localizes restart_rejoin and update_rejoin before sending them.
+// Custom refusal messages go straight to the player.
+func restarting(reason string) bool {
+	switch reason {
+	case "The server is restarting. Join again in a moment.",
+		"服务端正在重启，请稍后重新加入。",
+		"サーバーを再起動しています。しばらくしてから再接続してください。",
+		"El servidor se está reiniciando. Vuelve a entrar en un momento.",
+		"O servidor está reiniciando. Entre de novo daqui a pouco.",
+		"Serveren starter på nytt. Koble til igjen om et øyeblikk.",
+		"Servern startar om. Anslut igen om en stund.",
+		"Der Server startet neu. Tritt gleich wieder bei.",
+		"Serwer uruchamia się ponownie. Dołącz za chwilę.",
+		"The server updated. Join again in a moment.",
+		"服务端已更新，请稍后重新加入。",
+		"サーバーを更新しました。しばらくしてから再接続してください。",
+		"El servidor se ha actualizado. Vuelve a entrar en un momento.",
+		"O servidor foi atualizado. Entre de novo daqui a pouco.",
+		"Serveren er oppdatert. Koble til igjen om et øyeblikk.",
+		"Servern är uppdaterad. Anslut igen om en stund.",
+		"Der Server wurde aktualisiert. Tritt gleich wieder bei.",
+		"Serwer został zaktualizowany. Dołącz za chwilę.":
+		return true
+	}
+	return false
+}
+
+func (s *session) connectionFailed(err error) {
+	var op *net.OpError
+	if err == nil || errors.As(err, &op) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, context.DeadlineExceeded) {
+		s.retry("")
+		return
+	}
+	s.reason = "Cannot connect to Calcite"
+	s.err = err
 }

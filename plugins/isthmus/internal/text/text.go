@@ -65,9 +65,7 @@ var bedrock = map[string]string{
 	"block.minecraft.bed.too_far_away": "tile.bed.tooFar", "block.minecraft.bed.obstructed": "tile.bed.obstructed",
 	"block.minecraft.bed.occupied": "tile.bed.occupied", "block.minecraft.bed.no_sleep": "tile.bed.noSleep",
 	"block.minecraft.set_spawn": "tile.bed.respawnSet", "block.minecraft.spawn.not_valid": "tile.bed.notValid",
-	"sleep.skipping_night":              "multiplayer.playersSkippingNight",
-	"commands.message.display.incoming": "commands.message.display.incoming",
-	"commands.message.display.outgoing": "commands.message.display.outgoing",
+	"sleep.skipping_night": "multiplayer.playersSkippingNight",
 }
 
 func (l Language) Message(v any) *packet.Text {
@@ -83,7 +81,12 @@ func (l Language) Message(v any) *packet.Text {
 		style := map[string]any{"text": "%" + k, "color": m["color"], "bold": m["bold"], "italic": m["italic"]}
 		p := &packet.Text{TextType: packet.TextTypeTranslation, NeedsTranslation: true, Message: l.Plain(style)}
 		for _, arg := range args {
-			p.Parameters = append(p.Parameters, Clip(l.Plain(arg), 2048))
+			// Bedrock expands translation keys inside parameters, including custom names.
+			value := l.Plain(arg)
+			if strings.Contains(value, "%") {
+				return &packet.Text{TextType: packet.TextTypeRaw, Message: l.Plain(v)}
+			}
+			p.Parameters = append(p.Parameters, Clip(value, 2048))
 		}
 		return p
 	}

@@ -12,6 +12,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -72,6 +73,27 @@ func post(t *testing.T, l *Listener, body string, want int) string {
 	return string(b)
 }
 
+type failedWrite struct{ http.ResponseWriter }
+
+func (w failedWrite) Write(data []byte) (int, error) {
+	_, _ = w.ResponseWriter.Write(data)
+	return 0, io.ErrClosedPipe
+}
+
+func TestLostAnswer(t *testing.T) {
+	l := testListener(t, 27219, nil)
+	body := offer(t)
+	conn := &httpConn{ip: netip.MustParseAddr("127.0.0.1")}
+	ctx := context.WithValue(t.Context(), httpConnKey{}, conn)
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/join/42", strings.NewReader(body))
+	w := httptest.NewRecorder()
+	l.signal.ServeHTTP(failedWrite{w}, req)
+	if retry := post(t, l, body, 200); retry == "" || retry != w.Body.String() {
+		t.Fatal("retry after a lost answer changed ICE credentials or certificate")
+	}
+	post(t, l, strings.Replace(body, "testpeer", "changedpeer", 1), http.StatusTooManyRequests)
+}
+
 func TestOnlyPublicAddress(t *testing.T) {
 	const public = "192.0.2.77"
 	l := testListener(t, 27202, func(c *Config) { c.Advertised = []string{public}; c.MaxPendingPerIP = 1 })
@@ -101,7 +123,6 @@ func TestOnlyPublicAddress(t *testing.T) {
 	if _, ok := d.Attribute("ice-lite"); !ok {
 		t.Fatal("missing ice-lite")
 	}
-	post(t, l, body, http.StatusTooManyRequests)
 	var buf [2048]byte
 	_ = udp.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
 	if _, _, err := udp.ReadFromUDP(buf[:]); !errors.Is(err, os.ErrDeadlineExceeded) {
@@ -400,7 +421,8 @@ func TestTrustPrompt(t *testing.T) {
 			}
 		}
 		add := func(id uint64, fp string) bool {
-			return s.park(&offerState{ip: "127.0.0.1", xuid: id, fingerprint: fp, local: webrtc.ICEParameters{UsernameFragment: fp, Password: "secret"}, remote: webrtc.ICEParameters{UsernameFragment: "remote"}})
+			o := &offerState{ip: netip.MustParseAddr("127.0.0.1"), xuid: id, fingerprint: fp, cert: &webrtc.Certificate{}, local: webrtc.ICEParameters{UsernameFragment: fp, Password: "secret"}, remote: webrtc.ICEParameters{UsernameFragment: "remote"}}
+			return s.park(o) == o
 		}
 		if !add(1, "trust") || add(1, "trust") || !add(2, "silent") {
 			t.Fatal("waiting offer admission")
@@ -434,29 +456,98 @@ func TestTrustPrompt(t *testing.T) {
 	})
 }
 
+func waitingOffer(ip string, id uint64, fp string) *offerState {
+	return &offerState{ip: netip.MustParseAddr(ip), xuid: id, fingerprint: fp,
+		local: webrtc.ICEParameters{UsernameFragment: fp}}
+}
+
 func TestWaitingOfferEviction(t *testing.T) {
+	const victim = "192.0.2.1"
+	const source = "192.0.2.2"
 	s := &signaling{l: &Listener{ctx: t.Context()}, waiting: make(map[string]*offerState)}
-	add := func(xuid uint64, fp string) {
-		if !s.park(&offerState{xuid: xuid, fingerprint: fp, local: webrtc.ICEParameters{UsernameFragment: fp}}) {
-			t.Fatal("rejected", fp)
+	add := func(o *offerState) {
+		t.Helper()
+		if s.park(o) != o {
+			t.Fatal("rejected", o.fingerprint)
 		}
 	}
-	add(1, "oldest")
-	for _, fp := range []string{"a", "b", "c", "d"} {
-		add(2, fp)
+	add(waitingOffer(victim, 1, "oldest"))
+	for i := range 172 {
+		add(waitingOffer(source, uint64(i+2), strconv.Itoa(i)))
 	}
-	if len(s.waiting) != 4 || s.waiting["a"] != nil {
-		t.Fatal("did not evict own oldest offer")
+	if len(s.waiting) != 1+s.l.cfg.perIP() || s.waiting["oldest"] == nil {
+		t.Fatal("one source displaced another player's trust prompt")
 	}
-	for i := range maxWaiting - 4 {
-		add(uint64(3+i), strconv.Itoa(i))
+	for i := len(s.waiting); i < maxWaiting; i++ {
+		add(waitingOffer("2001:db8:"+strconv.Itoa(i)+"::1", uint64(200+i), "other"+strconv.Itoa(i)))
 	}
-	add(2, "e")
-	if s.waiting["oldest"] == nil || s.waiting["b"] != nil {
-		t.Fatal("evicted another account")
+	add(waitingOffer("192.0.2.3", 800, "fresh"))
+	if len(s.waiting) != maxWaiting || s.waiting["oldest"] == nil || s.waiting[strconv.Itoa(172-s.l.cfg.perIP())] != nil {
+		t.Fatal("did not evict the oldest offer in the largest group")
 	}
-	add(maxWaiting+1, "fresh")
-	if len(s.waiting) != maxWaiting || s.waiting["oldest"] != nil || s.waiting["fresh"] == nil {
-		t.Fatal("did not replace oldest waiting offer")
+}
+
+func TestWaitingOfferGroups(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		relay, proxy bool
+		want         int
+	}{{"direct", false, false, 16}, {"relay", true, false, 24}, {"proxy", true, true, 16}} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Config{ProxyProtocol: tc.proxy, MaxPending: 32, MaxPendingPerIP: 1, LoginTimeout: time.Minute}
+			if tc.relay {
+				cfg.Relays = []netip.Prefix{netip.MustParsePrefix("2001:db8::/64")}
+			}
+			s := &signaling{l: &Listener{ctx: t.Context(), cfg: cfg}, waiting: make(map[string]*offerState)}
+			s.pending = make(map[uint64]*attempt)
+			if _, a := s.reserve("2001:db8::1", 1, "first"); a == nil {
+				t.Fatal("first handshake refused")
+			}
+			if _, a := s.reserve("2001:db8::1", 2, "second"); (a != nil) != (tc.relay && !tc.proxy) {
+				t.Fatal("handshake exemption differs from waiting offer exemption")
+			}
+			for i := range 24 {
+				ip := "2001:db8::" + strconv.Itoa(i+1)
+				if tc.relay && !tc.proxy {
+					ip = "2001:db8::1"
+				}
+				if s.park(waitingOffer(ip, uint64(i+1), strconv.Itoa(i))) == nil {
+					t.Fatal("rejected", i)
+				}
+			}
+			if len(s.waiting) != tc.want {
+				t.Fatalf("got %d offers, want %d", len(s.waiting), tc.want)
+			}
+		})
+	}
+}
+
+func TestWaitingOfferReplays(t *testing.T) {
+	for _, tc := range []struct {
+		name, source string
+		age          time.Duration
+	}{{"same address with older tokens", "192.0.2.1", time.Minute}, {"different address with same token", "192.0.2.2", 0}} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &signaling{l: &Listener{ctx: t.Context()}, waiting: make(map[string]*offerState)}
+			now := time.Now()
+			o := waitingOffer("192.0.2.1", 1, "genuine")
+			o.issued = now
+			s.park(o)
+			expires := o.expires
+			if s.park(waitingOffer("192.0.2.2", 1, "genuine")) != nil {
+				t.Fatal("returned answer to another source")
+			}
+			if s.park(waitingOffer("192.0.2.1", 1, "genuine")) != o || !expires.Equal(o.expires) {
+				t.Fatal("retry replaced or extended original offer")
+			}
+			for i := range 3 {
+				replay := waitingOffer(tc.source, 1, strconv.Itoa(i))
+				replay.issued = now.Add(-tc.age)
+				s.park(replay)
+			}
+			if len(s.waiting) != 3 || s.waiting["genuine"] != o {
+				t.Fatal("replays displaced genuine offer")
+			}
+		})
 	}
 }

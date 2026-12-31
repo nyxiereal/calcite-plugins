@@ -426,11 +426,21 @@ func TestPickBlock(t *testing.T) {
 	b := start(t)
 	b.command("tp @a 12.5 -60 0.5 0 0")
 	b.until("teleport", func(pk packet.Packet) bool { v, ok := pk.(*packet.MovePlayer); return ok && v.Position[0] == 12.5 })
-	b.command("setblock 12 -60 2 diamond_block")
+	// Two changes in one section exercise the batched update path.
+	b.command("fill 12 -60 2 13 -60 2 diamond_block")
 	pos := p.BlockPos{12, -60, 2}
 	b.until("diamond block", func(pk packet.Packet) bool {
-		v, ok := pk.(*packet.UpdateBlock)
-		return ok && v.Layer == 0 && v.Position == pos
+		switch v := pk.(type) {
+		case *packet.UpdateBlock:
+			return v.Layer == 0 && v.Position == pos
+		case *packet.UpdateSubChunkBlocks:
+			for _, change := range v.Blocks {
+				if change.BlockPos == pos {
+					return true
+				}
+			}
+		}
+		return false
 	})
 	b.command("gamemode creative @a")
 	b.until("creative mode", func(pk packet.Packet) bool {

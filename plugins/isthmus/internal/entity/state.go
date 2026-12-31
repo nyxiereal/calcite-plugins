@@ -244,7 +244,7 @@ func (s *State) Snapshot(c Context) Snapshot {
 		if !ok {
 			offset = 6
 		}
-		if state == 0 && c.DefaultState != nil && (name == "furnace_minecart" || name == "spawner_minecart") {
+		if state == 0 && c.DefaultState != nil && (name == "furnace_minecart" || name == "spawner_minecart" || name == "command_block_minecart") {
 			if id, ok := c.DefaultState("minecraft:" + strings.TrimSuffix(name, "_minecart")); ok {
 				state = int32(id)
 			}
@@ -255,6 +255,9 @@ func (s *State) Snapshot(c Context) Snapshot {
 			m[p.EntityDataKeyDisplayBlockState] = int32(c.Block(uint32(state)))
 		}
 		if name == "command_block_minecart" {
+			m[p.EntityDataKeyContainerType] = byte(16)
+			m[p.EntityDataKeyContainerSize] = int32(1)
+			m[p.EntityDataKeyHasCommandBlock] = byte(1)
 			m[p.EntityDataKeyCommandName] = s.text("COMMAND_NAME")
 			m[p.EntityDataKeyLastCommandOutput] = s.text("LAST_OUTPUT")
 		}

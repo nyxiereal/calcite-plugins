@@ -23,7 +23,7 @@ export BUNDLE="$PWD/build/isthmus-0.1.0.calcite"
 go test -race -v -count=1 -timeout=4m ./tests/e2e_plugins
 ```
 
-To repeat the delayed input regression alone, add `-run '^TestTouchstoneLag$'`. It delivers eight groups of four movement inputs, then checks the position on Calcite, the corrections received by the bot and Touchstone's history.
+To repeat both delayed input tests, add `-run '^TestTouchstone(Lag|Stall)$'`. The first sends eight groups of four movement inputs. The second holds back two seconds of movement and keeps walking after sending the backlog. Both check the position on Calcite, the corrections the bot received and Touchstone's history.
 
 The recovery test checks that the supervisor holds the same Java connection through the crash. Calcite marks connections with a packet translator as translated and excludes them from crash recovery. A successful hold with Refract loaded shows that Isthmus joined as a native client.
 

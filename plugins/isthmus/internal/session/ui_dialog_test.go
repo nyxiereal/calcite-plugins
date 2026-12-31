@@ -23,8 +23,8 @@ func TestDialogInputs(t *testing.T) {
 	}
 	for n, v := range []any{true, 1., 3., "abc"} {
 		got, ok := d.inputs[n].value(v)
-		if !ok || got != []string{"accepted", "second", "3", "abc"}[n] {
-			t.Fatalf("field %d got %q", n, got)
+		if !ok || got.substitution != []string{"accepted", "second", "3", "abc"}[n] {
+			t.Fatalf("field %d got %v", n, got)
 		}
 	}
 	if _, ok := d.inputs[2].value(2.); ok {
@@ -35,7 +35,7 @@ func TestDialogInputs(t *testing.T) {
 	}
 }
 func TestDialogCommand(t *testing.T) {
-	args := map[string]any{"name": "$(other)", "other": "hello"}
+	args := map[string]dialogAnswer{"name": {substitution: "$(other)"}, "other": {substitution: "hello"}}
 	if s := dialogCommand("say $(name) $(other)", args); s != "say $(other) hello" {
 		t.Fatal(s)
 	}
@@ -43,5 +43,34 @@ func TestDialogCommand(t *testing.T) {
 		if dialogCommand(s, args) != "" {
 			t.Fatal("bad template")
 		}
+	}
+}
+
+func TestDialogPayload(t *testing.T) {
+	u := ui{forms: forms{session: &session{}}}
+	inputs := []map[string]any{
+		{"type": "boolean", "key": "accept", "on_true": "accepted", "initial": int8(1)},
+		{"type": "number_range", "key": "amount", "start": int32(1), "end": int32(2), "step": float32(.25)},
+		{"type": "text", "key": "name"},
+	}
+	values := map[string]dialogAnswer{}
+	for n, v := range []any{true, 1.25, `Sam "Q"\$(amount)`} {
+		i, ok := u.readInput(inputs[n])
+		if !ok || n == 0 && i.field["default"] != true {
+			t.Fatal(i)
+		}
+		answer, ok := i.value(v)
+		if !ok {
+			t.Fatal(v)
+		}
+		values[i.key] = answer
+	}
+	additions := map[string]any{"accept": "ignore", "extra": int32(7)}
+	payload := dialogPayload(additions, values)
+	if payload["accept"] != int8(1) || payload["amount"] != float32(1.25) || payload["name"] != `Sam "Q"\$(amount)` || payload["extra"] != int32(7) || additions["accept"] != "ignore" {
+		t.Fatal(payload)
+	}
+	if command := dialogCommand(`say "$(name)" $(accept) $(amount)`, values); command != `say "Sam \"Q\"\\$(amount)" accepted 1.25` {
+		t.Fatal(command)
 	}
 }

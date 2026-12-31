@@ -28,6 +28,10 @@ func (cfg Config) relay(ip netip.Addr) bool {
 	return false
 }
 
+func (cfg Config) sharedRelay(ip netip.Addr) bool {
+	return !cfg.ProxyProtocol && cfg.relay(ip)
+}
+
 type httpListener struct {
 	net.Listener
 	cfg  Config
@@ -82,7 +86,7 @@ func (l *httpListener) admit(c *httpConn) *httpConn {
 		}
 	}
 	var victim *httpConn
-	if len(l.open) >= 128 || c.relay && relayed >= 96 || !c.relay && count >= l.perIP() {
+	if len(l.open) >= 128 || c.relay && relayed >= 96 || !c.relay && count >= l.cfg.perIP() {
 		if oldest == nil || c.relay && time.Since(oldest.opened) < 250*time.Millisecond {
 			return c
 		}
@@ -93,7 +97,7 @@ func (l *httpListener) admit(c *httpConn) *httpConn {
 	return victim
 }
 
-func (l *httpListener) perIP() int { return max(16, min(l.cfg.MaxPending, l.cfg.MaxPendingPerIP)) }
+func (cfg Config) perIP() int { return max(16, min(cfg.MaxPending, cfg.MaxPendingPerIP)) }
 
 func (c *httpConn) claim(ip netip.Addr) bool {
 	l := c.parent
@@ -118,7 +122,7 @@ func (c *httpConn) claim(ip netip.Addr) bool {
 			count++
 		}
 	}
-	if count >= l.perIP() {
+	if count >= l.cfg.perIP() {
 		return false
 	}
 	c.source = ip

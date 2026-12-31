@@ -125,6 +125,15 @@ func (a *advancement) update(criteria map[string]*int64) bool {
 	return !before && a.done()
 }
 
+type advancementToast struct {
+	key   string
+	title advancementLabel
+}
+
+func (u *ui) showToast(e advancementToast) {
+	u.send(&packet.ToastRequest{Title: u.language.Plain(map[string]any{"translate": e.key}), Message: e.title.render(u.language, 128)})
+}
+
 func (u *ui) advancementUpdate(e java.Advancements) {
 	if e.Reset {
 		u.advancementTab = ""
@@ -165,7 +174,7 @@ func (u *ui) advancementUpdate(e java.Advancements) {
 			case 2:
 				key = "advancements.toast.goal"
 			}
-			u.send(&packet.ToastRequest{Title: u.language.Plain(map[string]any{"translate": key}), Message: a.title.render(u.language, 128)})
+			u.handle(advancementToast{key, a.title})
 		}
 	}
 }

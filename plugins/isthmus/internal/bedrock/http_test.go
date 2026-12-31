@@ -92,7 +92,7 @@ func TestProxyV2(t *testing.T) {
 		}
 		l.signal.mu.Unlock()
 		if i == 0 {
-			if err != nil || response.StatusCode != 200 || a == nil || a.ip != "192.0.2.77" {
+			if err != nil || response.StatusCode != 200 || a == nil || a.ip.String() != "192.0.2.77" {
 				t.Fatal("trusted relay lost address", err)
 			}
 		} else if a != nil || (err == nil && response.StatusCode == 200) {

@@ -46,3 +46,23 @@ func TestHeadCache(t *testing.T) {
 		t.Fatal("eviction did not survive restart")
 	}
 }
+
+func TestPersonaClearsCachedHead(t *testing.T) {
+	dir := t.TempDir()
+	c := newCache(t, dir, nil)
+	id := uuid.New()
+	s := Default()
+	c.RememberHead(id, s)
+	if c.Head(id) == "" {
+		t.Fatal("missing classic face")
+	}
+	s.PersonaSkin = true
+	c.RememberHead(id, s)
+	if c.Head(id) != "" {
+		t.Fatal("reused classic face on persona")
+	}
+	c.Close()
+	if newCache(t, dir, nil).Head(id) != "" {
+		t.Fatal("stale face survived restart")
+	}
+}

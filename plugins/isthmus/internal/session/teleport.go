@@ -47,7 +47,7 @@ func (m *movement) correctPosition(p java.Position) {
 		return
 	}
 	// Java has already acknowledged the teleport. Forwarding it wakes or dismounts Bedrock.
-	if m.riding || bed != nil && p.Pos == *bed && p.Velocity == (model.Vec3{}) {
+	if m.terrain.holdDeath || m.riding || bed != nil && p.Pos == *bed && p.Velocity == (model.Vec3{}) {
 		return
 	}
 	m.grounded = false

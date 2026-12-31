@@ -12,6 +12,8 @@ import (
 	"github.com/sandertv/gophertunnel/minecraft/protocol/packet"
 )
 
+var loadMode string
+
 // This test-only overlay samples the actual session clock. Count time over
 // the 50 ms interval, including delays when a ticker coalesces missed ticks.
 var delays [1001]atomic.Uint64
@@ -63,7 +65,8 @@ func recordLoad() {
 	clock := time.NewTicker(10 * time.Second)
 	defer clock.Stop()
 	for sample := 0; ; sample++ {
-		if sample == 0 || sample == 62 {
+		persona := sample == 3 && loadMode == "--persona"
+		if sample == 0 || sample == 62 || persona {
 			runtime.GC()
 		}
 		var m runtime.MemStats
@@ -103,7 +106,7 @@ func recordLoad() {
 				}
 			}(sample)
 		}
-		if sample == 10 || sample == 58 {
+		if sample == 10 || sample == 58 || persona {
 			if out, err := os.Create(fmt.Sprintf("heap-%d.pprof", sample)); err == nil {
 				_ = pprof.WriteHeapProfile(out)
 				out.Close()

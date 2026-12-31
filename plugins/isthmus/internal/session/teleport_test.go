@@ -72,7 +72,7 @@ func TestTeleportResend(t *testing.T) {
 		m.correctPosition(m.pos)
 		pk := &packet.PlayerAuthInput{InputData: protocol.NewInputFlags(packet.InputFlagCount)}
 		for i := range 20 {
-			if _, ok := m.position(pk); ok {
+			if _, ok := checkedPosition(&m, pk); ok {
 				t.Fatal("accepted stale position")
 			}
 			if i < 19 && len(got) != 2 {
@@ -89,7 +89,7 @@ func TestTeleportResend(t *testing.T) {
 		pk.Position = target
 		pk.Position[0] += .09
 		pk.Position[2] += .09
-		if v, ok := m.position(pk); !ok || v.Pos.Y != tc.java {
+		if v, ok := checkedPosition(&m, pk); !ok || v.Pos.Y != tc.java {
 			t.Fatal(v, ok)
 		}
 	}

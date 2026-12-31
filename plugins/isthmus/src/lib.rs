@@ -25,8 +25,14 @@ const INFO: u32 = 2;
 const WARN: u32 = 3;
 const HEARTBEAT: Duration = Duration::from_millis(500);
 
+enum Command {
+    Resume,
+    Idle,
+    Stop,
+}
+
 struct Worker {
-    stop: mpsc::Sender<bool>,
+    commands: mpsc::Sender<Command>,
     logs: Receiver<(u32, String)>,
 }
 static WORKER: Mutex<Option<Worker>> = Mutex::new(None);
@@ -34,7 +40,11 @@ static WORKER: Mutex<Option<Worker>> = Mutex::new(None);
 fn detach(stopping: bool) {
     let mut slot = WORKER.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(worker) = slot.as_ref() {
-        let _ = worker.stop.send(stopping);
+        let _ = worker.commands.send(if stopping {
+            Command::Stop
+        } else {
+            Command::Idle
+        });
     }
     if stopping {
         slot.take();
@@ -43,22 +53,24 @@ fn detach(stopping: bool) {
 
 fn start(ctx: Ctx) {
     let mut slot = WORKER.lock().unwrap_or_else(|e| e.into_inner());
-    if slot.is_some() {
+    if let Some(worker) = slot.as_ref()
+        && worker.commands.send(Command::Resume).is_ok()
+    {
         return;
     }
     let text = ctx.config();
-    let (send, stop) = mpsc::channel();
+    let (send, commands) = mpsc::channel();
     let (logs, receive) = mpsc::sync_channel(64);
     if thread::Builder::new()
         .name("isthmus-control".into())
-        .spawn(move || Supervisor { stop, logs }.run(text))
+        .spawn(move || Supervisor { commands, logs }.run(text))
         .is_err()
     {
         ctx.log(WARN, "Cannot start the Bedrock control thread");
         return;
     }
     *slot = Some(Worker {
-        stop: send,
+        commands: send,
         logs: receive,
     });
 }
@@ -77,7 +89,7 @@ enum Upgrade {
 }
 
 struct Supervisor {
-    stop: Receiver<bool>,
+    commands: Receiver<Command>,
     logs: SyncSender<(u32, String)>,
 }
 
@@ -107,6 +119,15 @@ impl Supervisor {
             INFO
         };
         self.log(level, line);
+    }
+
+    fn exchange(&self, sock: &UnixStream, data: &[u8]) -> io::Result<wire::Status> {
+        // Every reply drains the bridge log, including keepalives during a handoff.
+        let mut status = wire::exchange(sock, data)?;
+        for line in status.logs.take().into_iter().flatten() {
+            self.bridge_log(line);
+        }
+        Ok(status)
     }
 
     fn run(&self, mut text: Option<String>) {
@@ -154,16 +175,20 @@ impl Supervisor {
                     );
                 }
             }
-            match self.stop.recv_timeout(delay) {
-                Ok(true) => {
+            match self.commands.recv_timeout(delay) {
+                Ok(Command::Resume) => {
+                    idle = false;
+                    delay = HEARTBEAT;
+                }
+                Ok(Command::Stop) => {
                     if let Ok(sock) = connect()
-                        && wire::exchange(&sock, wire::HELLO).is_ok()
+                        && self.exchange(&sock, wire::HELLO).is_ok()
                     {
                         wire::stop(&sock)
                     }
                     return;
                 }
-                Ok(false) => {
+                Ok(Command::Idle) => {
                     idle = true;
                     let _ = owner.unlock();
                     delay = HEARTBEAT;
@@ -188,10 +213,10 @@ impl Supervisor {
         // A live listener needs neither a writable install directory nor a new image.
         let (sock, peer, mut settings) = match connect() {
             Ok(sock) => {
-                let peer = wire::exchange(&sock, wire::HELLO)?;
+                let peer = self.exchange(&sock, wire::HELLO)?;
                 if idle && peer.keep_settings == Some(true) {
                     // Yield the socket after every beat so a new child can take over.
-                    wire::exchange(&sock, wire::BEAT)?;
+                    self.exchange(&sock, wire::BEAT)?;
                     return Ok(Next::Idle);
                 }
                 (sock, peer, self.settings(text))
@@ -204,7 +229,7 @@ impl Supervisor {
             {
                 let settings = self.settings(text)?;
                 let sock = self.launch(failed, &settings.1)?;
-                let peer = wire::exchange(&sock, wire::HELLO)?;
+                let peer = self.exchange(&sock, wire::HELLO)?;
                 (sock, peer, Ok(settings))
             }
             Err(e) => return Err(e),
@@ -226,7 +251,7 @@ impl Supervisor {
                         if let Some(stop) = self.wait(&sock) {
                             return Ok(stop);
                         }
-                        wire::exchange(&sock, wire::BEAT)?;
+                        self.exchange(&sock, wire::BEAT)?;
                     }
                     delay = retry(delay);
                     settings = self.settings(None);
@@ -234,7 +259,7 @@ impl Supervisor {
                 Err(e) => return Err(e),
             }
         };
-        let mut status = wire::exchange(&sock, &data)?;
+        let mut status = self.exchange(&sock, &data)?;
         self.log(
             INFO,
             format!(
@@ -259,28 +284,24 @@ impl Supervisor {
                     waiting = Some(Instant::now());
                 }
             }
-            for line in status.logs.into_iter().flatten() {
-                self.bridge_log(line)
-            }
             if idle {
                 return Ok(Next::Idle);
             }
             if let Some(stop) = self.wait(&sock) {
                 return Ok(stop);
             }
-            status = wire::exchange(&sock, wire::BEAT)?;
+            status = self.exchange(&sock, wire::BEAT)?;
         }
     }
 
     fn wait(&self, sock: &UnixStream) -> Option<Next> {
-        match self.stop.recv_timeout(HEARTBEAT) {
-            Ok(stopping) => {
-                if stopping {
-                    wire::stop(sock)
-                }
-                Some(if stopping { Next::Stop } else { Next::Idle })
+        match self.commands.recv_timeout(HEARTBEAT) {
+            Ok(Command::Stop) => {
+                wire::stop(sock);
+                Some(Next::Stop)
             }
-            Err(RecvTimeoutError::Timeout) => None,
+            Ok(Command::Idle) => Some(Next::Idle),
+            Ok(Command::Resume) | Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => Some(Next::Stop),
         }
     }
@@ -434,10 +455,23 @@ pub extern "C" fn calcite_v1_on_call(ctx: u64, kind: u32, target: u64, _len: u32
 mod tests {
     use super::*;
     #[test]
+    fn live_start_resumes_the_existing_worker() {
+        let (commands, receive) = mpsc::channel();
+        let (_, logs) = mpsc::sync_channel(1);
+        *WORKER.lock().unwrap() = Some(Worker { commands, logs });
+        detach(false);
+        start(Ctx(0));
+        detach(true);
+        assert!(matches!(receive.try_recv(), Ok(Command::Idle)));
+        assert!(matches!(receive.try_recv(), Ok(Command::Resume)));
+        assert!(matches!(receive.try_recv(), Ok(Command::Stop)));
+    }
+
+    #[test]
     fn only_a_bridge_warning_prefix_changes_the_log_level() {
-        let (_, stop) = mpsc::channel();
+        let (_, commands) = mpsc::channel();
         let (logs, receive) = mpsc::sync_channel(1);
-        let supervisor = Supervisor { stop, logs };
+        let supervisor = Supervisor { commands, logs };
         for (line, level) in [
             ("Warning: Garbage collection is busy", WARN),
             ("Warning:missing space", INFO),
@@ -451,9 +485,9 @@ mod tests {
 
     #[test]
     fn legacy_upgrades_wait_without_refusing_new_logins() {
-        let (_, stop) = mpsc::channel();
+        let (_, commands) = mpsc::channel();
         let (logs, _) = mpsc::sync_channel(1);
-        let supervisor = Supervisor { stop, logs };
+        let supervisor = Supervisor { commands, logs };
         let mut peer: wire::Status = serde_json::from_value(json!({
             "Protocol":1,"Version":"older","Players":1,"Draining":false
         }))

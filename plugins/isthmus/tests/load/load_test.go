@@ -14,7 +14,7 @@ import (
 func TestEndurance(t *testing.T) {
 	mode := os.Getenv("ISTHMUS_LOAD")
 	normal := mode == "terrain"
-	if mode != "1" && mode != "smoke" && mode != "recovery" && !normal {
+	if mode != "1" && mode != "smoke" && mode != "recovery" && mode != "persona" && !normal {
 		t.Skip("run tests/load/run.sh on an idle host")
 	}
 	bin, bundle := os.Getenv("SERVER"), os.Getenv("BUNDLE")
@@ -53,6 +53,12 @@ func TestEndurance(t *testing.T) {
 				}
 			})
 		}
+	}
+	if mode == "persona" {
+		pop.persona = new(personaTraffic)
+		launch(0, 50)
+		personaLoad(t, s, pop)
+		return
 	}
 	if mode == "smoke" || mode == "recovery" {
 		if mode == "recovery" {

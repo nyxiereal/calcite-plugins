@@ -61,7 +61,11 @@ func (c *Cache) openHeads() {
 			slot := h.slots[i]
 			h.slots[i].dirty = false
 			c.mu.Unlock()
-			save(c.headPath(i), slot.owner.String(), []byte(slot.pixels))
+			if slot.owner == uuid.Nil {
+				_ = os.Remove(c.headPath(i))
+			} else {
+				save(c.headPath(i), slot.owner.String(), []byte(slot.pixels))
+			}
 		}
 	})
 }
@@ -71,11 +75,16 @@ func (c *Cache) RememberHead(id uuid.UUID, s protocol.Skin) {
 	if id == uuid.Nil || !valid(s) {
 		return
 	}
-	var pixels [faceBytes]byte
-	scale := int(s.SkinImageWidth) / 64
-	for i := range 64 * 16 {
-		src := ((i/64)*scale*64 + i%64) * scale * 4
-		copy(pixels[i*4:i*4+4], s.SkinData[src:src+4])
+	// Persona atlases do not guarantee the classic face and hat coordinates.
+	var face string
+	if !s.PersonaSkin {
+		var pixels [faceBytes]byte
+		scale := int(s.SkinImageWidth) / 64
+		for i := range 64 * 16 {
+			src := ((i/64)*scale*64 + i%64) * scale * 4
+			copy(pixels[i*4:i*4+4], s.SkinData[src:src+4])
+		}
+		face = string(pixels[:])
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -84,17 +93,23 @@ func (c *Cache) RememberHead(id uuid.UUID, s protocol.Skin) {
 	}
 	h := &c.heads
 	i, ok := h.byID[id]
-	if !ok {
+	if s.PersonaSkin {
+		if !ok {
+			return
+		}
+		delete(h.byID, id)
+		id = uuid.Nil
+	} else if !ok {
 		i = h.next
 		h.next++
 		delete(h.byID, h.slots[i].owner)
 		h.byID[id] = i
 	}
 	slot := &h.slots[i]
-	if ok && slot.pixels == string(pixels[:]) {
+	if ok && slot.pixels == face {
 		return
 	}
-	slot.owner, slot.pixels = id, string(pixels[:])
+	slot.owner, slot.pixels = id, face
 	if !slot.dirty && h.queue != nil {
 		slot.dirty = true
 		h.queue <- i

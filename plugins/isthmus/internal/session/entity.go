@@ -21,6 +21,9 @@ import (
 type actor struct {
 	entity.IDs
 	hologram, boosting                bool
+	pendingLink                       *p.EntityLink
+	pendingEffects                    map[int32]*packet.MobEffect
+	pendingEvents                     []java.Event
 	pendingAttributes                 []p.Attribute
 	pendingEquipment                  [3]packet.Packet
 	velocity                          bool
@@ -425,6 +428,7 @@ func (a *actors) flushPending(backlogged func() bool) {
 		} else {
 			budget--
 		}
+		budget -= len(v.pendingEffects) + len(v.pendingEvents)
 		if len(v.pendingAttributes) > 0 {
 			budget--
 		}
@@ -560,6 +564,19 @@ func (a *actors) publishActor(v *actor) {
 	}
 	v.moved = false
 	v.teleport = false
+	a.linkIfReady(v)
+	for _, rider := range v.riders {
+		a.linkIfReady(rider)
+	}
+	for id, pk := range v.pendingEffects {
+		a.send(pk)
+		v.effects |= 1 << id
+	}
+	v.pendingEffects = nil
+	for _, e := range v.pendingEvents {
+		a.sendActorEvent(v, e)
+	}
+	v.pendingEvents = nil
 }
 
 func (a *actors) dragonTick(v *actor) {
