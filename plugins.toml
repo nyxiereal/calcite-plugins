@@ -25,6 +25,9 @@ banner = "Timberline: a felled tree beside its stump, in front of a wood and two
 [touchstone]
 banner = "Touchstone: a player's impossible path through the air, beside a black stone with two streaks"
 
+[turn]
+banner = "Turn: a bitten apple and a potion on a shelf"
+
 [vivecraft]
 banner = "Doublespar: a VR headset and two hands, and their double"
 gallery = [["docs/hands.png", "A VR player seen by another player who has Vivecraft: hands down, then raised"]]

@@ -395,6 +395,39 @@ def icon_hitch():
     return i
 
 
+def icon_turn():
+    i = Icon()
+    i.rect(29, 11, 33, 25, NAVY)
+    i.rect(23, 7, 30, 13, NAVY)
+    for k in range(4):
+        i.rect(33 + 3*k, 13 - 2*k, 39 + 3*k, 19 - 2*k, SHADE)
+    for colour, offset in ((NAVY, 3), (PAPER, 0)):
+        for y, left, right in ((19, 16, 48), (23, 11, 53), (28, 8, 56), (32, 8, 48),
+                               (36, 8, 43), (40, 10, 46), (45, 13, 51), (49, 16, 48), (53, 21, 43)):
+            i.rect(left, y + offset, right, y + 5 + offset, colour)
+    i.rect(26, 19, 36, 23, INK)
+    i.rect(29, 53, 35, 58, INK)
+    i.rect(15, 29, 19, 36, SHADE)
+    i.rect(19, 25, 25, 29, SHADE)
+    return i
+
+
+def turn():
+    image = Image.new("RGB", (WIDE, HIGH), PAPER)
+    pen = ImageDraw.Draw(image)
+    pen.rectangle((0, 94, WIDE, HIGH), INK)
+    pen.rectangle((0, 161, WIDE, 167), SHADE)
+    pen.rectangle((0, 168, WIDE, HIGH), NAVY)
+    image.paste(Image.fromarray(icon_turn().px[:61]), (92, 100))
+    for left, top, width, height, colour in (
+        (187, 101, 16, 10, NAVY), (181, 110, 28, 5, PAPER), (185, 115, 20, 17, SHADE),
+        (177, 129, 36, 26, SHADE), (172, 134, 46, 16, SHADE), (182, 155, 26, 6, NAVY),
+        (177, 137, 36, 12, NAVY), (182, 149, 26, 5, NAVY), (189, 115, 4, 14, PAPER),
+        (181, 133, 6, 8, PAPER), (187, 143, 4, 4, PAPER), (200, 125, 3, 3, INK)):
+        pen.rectangle((left, top, left + width - 1, top + height - 1), colour)
+    return np.asarray(image)
+
+
 ART = {
     "aragonite": (icon_aragonite, aragonite, "Aragonite", "Worlds in a sixth of the space"),
     "discord_bridge": (icon_discord_bridge, discord_bridge, "Causeway", "Chat between Minecraft and Discord"),
@@ -402,6 +435,7 @@ ART = {
     "ridgeline": (icon_ridgeline, ridgeline, "Ridgeline", "Distant Horizons and Voxy terrain"),
     "timber": (icon_timber, timber, "Timberline", "One chop fells the whole tree"),
     "touchstone": (icon_touchstone, touchstone, "Touchstone", "Anti-cheat for survival servers"),
+    "turn": (icon_turn, turn, "Turn", "Zombie kills always turn villagers"),
     "vivecraft": (icon_vivecraft, vivecraft, "Doublespar", "Play in VR with Vivecraft"),
     "voicechat": (icon_voicechat, voicechat, "Phonolite", "Proximity voice chat"),
 }

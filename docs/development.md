@@ -18,6 +18,7 @@ Install Git, curl, Make and Python 3.11 or newer. For Rust plugins, install [rus
 | --- | --- | --- |
 | [Timberline](../plugins/timber/README.md#build-and-test) | Calx to WebAssembly, with lld | A Calcite server with two clients, including one who should never see the other's tree preview |
 | [Hitch](../plugins/hitch/README.md#build-and-test) | Calx to WebAssembly, with lld | Three clients check the lead, the pull and when the rope disappears |
+| [Turn](../plugins/turn/README.md#build-and-test) | Calx to WebAssembly, with lld | Zombie attacks, other deaths and curing on a local Calcite server |
 | [Touchstone](../plugins/touchstone/README.md#build) | Calx to WebAssembly, with lld | Movement and timing checks against both native and WebAssembly builds |
 | [Doublespar](../plugins/vivecraft/README.md#build-and-test) | Native Calx | A server with a VR player, a desktop Vivecraft player and a vanilla player |
 | [Causeway](../plugins/discord_bridge/README.md#build-and-test) | Rust to WebAssembly, with Clang for one assembly file | Calcite and a local Discord stand-in. Install Python's `websockets` package |
@@ -25,7 +26,7 @@ Install Git, curl, Make and Python 3.11 or newer. For Rust plugins, install [rus
 | [Ridgeline](../plugins/ridgeline/README.md#verify) | C with Clang and wasm-ld | Node.js simulates the host. The terrain baker also needs zlib, libzstd and Node.js with Zstandard support |
 | [Aragonite](../plugins/aragonite/README.md#build) | Native C with Clang | Storage and codec tests with simulated disk failures. Install zstd |
 
-Hitch and the Rust plugins run their server tests through [testing/mc.py](../testing/mc.py). The Rust plugins use [rust-toolchain.toml](../rust-toolchain.toml) and share [NBT code](../crates/nbt). Keep their host bindings separate. Phonolite calls a native function table. Causeway imports WebAssembly functions.
+Hitch, Turn and the Rust plugins run their server tests through [testing/mc.py](../testing/mc.py). The Rust plugins use [rust-toolchain.toml](../rust-toolchain.toml) and share [NBT code](../crates/nbt). Keep their host bindings separate. Phonolite calls a native function table. Causeway imports WebAssembly functions.
 
 ## Run a focused check
 

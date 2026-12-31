@@ -101,7 +101,7 @@ def affected(files):
         if file.startswith(SHARED):
             return sorted(every)
         if file == "testing/mc.py":
-            hit.update(("discord_bridge", "hitch", "voicechat"))
+            hit.update(("discord_bridge", "hitch", "turn", "voicechat"))
         if file.startswith(RUST):
             hit |= {id_ for id_ in every if (ROOT / "plugins" / id_ / "Cargo.toml").exists()}
         parts = file.split("/")

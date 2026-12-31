@@ -1,0 +1,63 @@
+import calcite.{AbiError, Entity, REGISTRY_ENTITY_TYPE, RegionCtx, RegistryEntry, Vec3}
+import calcite.attrs.{Owner, on, plugin, session}
+import calcite.kit.{Event, from_bytes, to_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "turn", name: "Turn", version: "0.1.0", api: "1.20")
+pub struct Turn {
+    bite: Bite
+    hit: Hit
+    died: Died
+}
+
+@session(per: Owner.Entity)
+pub struct Bite {
+    pub tick: i64 = -1
+    pub source: u64 = 0
+}
+
+// Only the damage event identifies a mob attacker. Death reports players only.
+@on("entity_damage")
+pub fn hit(ctx: RegionCtx, e: Event) ! AbiError {
+    let raw = e.get<u64>("entity") else return
+    let victim = Entity { raw: raw }
+    let ok(s) = ctx.entity_snapshot(victim) else return
+    if s.kind != (try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:villager")).raw { return }
+    try Bite.clear(ctx, victim)
+    let attacker = e.get<u64>("attacker") else return
+    let ok(mob) = ctx.entity_snapshot(Entity { raw: attacker }) else return
+    let name = try ctx.id_name(RegistryEntry { raw: mob.kind })
+    let zombie = match name {
+        "minecraft:zombie" | "minecraft:husk" | "minecraft:drowned" | "minecraft:frostbite" => true,
+        "minecraft:zombie_villager" | "minecraft:zombified_piglin" => true,
+        _ => false,
+    }
+    if not zombie { return }
+    let source = e.get<u64>("source") else return
+    let bite = Bite { tick: try ctx.server_tick(), source: source }
+    try bite.put(ctx, victim)
+}
+
+// Calcite skips this event when its own conversion succeeds.
+@on("entity_death")
+pub fn died(ctx: RegionCtx, e: Event) ! AbiError {
+    let raw = e.get<u64>("entity") else return
+    let victim = Entity { raw: raw }
+    let s = try ctx.entity_snapshot(victim)
+    if s.kind != (try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:villager")).raw { return }
+    let bite = try Bite.of(ctx, victim)
+    if bite.tick != (try ctx.server_tick()) or e.get<u64>("source") != some(bite.source) { return }
+
+    let Tag.Compound(old) = try from_bytes(try ctx.entity_nbt_read(victim)) else return
+    var data = LinkedMap<String, Tag>()
+    for key in ["VillagerData", "Xp", "Gossips", "Offers", "CustomName", "CustomNameVisible",
+                "Tags", "data", "NoAI", "Silent", "NoGravity", "Rotation", "Motion", "LeftHanded",
+                "AbsorptionAmount", "PersistenceRequired", "Invulnerable", "CanPickUpLoot", "active_effects", "PortalCooldown"] {
+        if let value = old.find(key) { data.insert(String(key), value.copy()) }
+    }
+    if let Tag.Int(age) = old.find("Age") { data.insert("IsBaby", Tag.Byte(if age < 0 { 1i8 } else { 0i8 })) }
+    let kind = try ctx.id_resolve(REGISTRY_ENTITY_TYPE, "minecraft:zombie_villager")
+    let at = Vec3 { x: s.x, y: s.y, z: s.z }
+    _ = try ctx.entity_spawn(try ctx.entity_world(victim), kind, at, to_bytes(Tag.Compound(data)))
+    try ctx.entity_remove(victim)
+}

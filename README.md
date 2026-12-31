@@ -6,6 +6,7 @@ Plugins for [Calcite](https://calcitemc.com), a Minecraft server written from sc
 | --- | --- | --- | --- |
 | <img src="plugins/timber/art/icon.png" alt="" width="48"> | [Timberline](plugins/timber) | Crouch and chop one log to fell the whole tree | `timber` |
 | <img src="plugins/hitch/art/icon.png" alt="" width="48"> | [Hitch](plugins/hitch) | Offer another player a lead and pull them along | `hitch` |
+| <img src="plugins/turn/art/icon.png" alt="" width="48"> | [Turn](plugins/turn) | Villagers killed by zombies always become zombie villagers | `turn` |
 | <img src="plugins/ridgeline/art/icon.png" alt="" width="48"> | [Ridgeline](plugins/ridgeline) | Distant terrain for Distant Horizons and Voxy | `ridgeline` |
 | <img src="plugins/voicechat/art/icon.png" alt="" width="48"> | [Phonolite Voice Chat](plugins/voicechat) | Shared proximity chat and groups for Simple Voice Chat and Plasmo Voice | `voicechat` |
 | <img src="plugins/discord_bridge/art/icon.png" alt="" width="48"> | [Causeway Discord Bridge](plugins/discord_bridge) | Chat between Minecraft and Discord | `discord_bridge` |
