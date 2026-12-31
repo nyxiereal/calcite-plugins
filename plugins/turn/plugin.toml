@@ -12,7 +12,7 @@ homepage = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/turn"
 source = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/turn"
 issues = "https://github.com/nyxiereal/calcite-plugins/issues"
 license = "GPL-3.0-only"
-notes = "Keep the villager's profession, trades, gossip and experience through zombification."
+notes = "Fixed a bug that let villagers die when Calcite reported their death one tick after the zombie's final hit."
 description_file = "assets/description.md"
 
 [[directory.compatibility]]
