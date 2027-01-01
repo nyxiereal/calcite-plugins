@@ -59,7 +59,7 @@ struct Trips {
     protected: LinkedMap<u64, i64> = LinkedMap<u64, i64>()
     next_expiry: i64 = 0
     crossing: List<Crossing> = []
-    remounts: List<(Player, Uuid)> = []
+    remounts: List<(Player, Uuid, i64)> = []
 }
 
 fn uuid(data: LinkedMap<String, Tag>, key: String) -> Uuid? {
@@ -142,12 +142,6 @@ impl Trips {
             }
             for entity in expired { _ = self.protected.remove(entity) }
         }
-        // The command selector can miss a newly transferred mount until the next tick.
-        while let (player, id) = self.remounts.pop() {
-            let ok(mob) = ctx.live_entity_by_uuid(id) else continue
-            let ok(now) = ctx.live_entity(mob) else continue
-            try remount(ctx, player, id, now)
-        }
         while let trip = self.crossing.pop() {
             let ok(mob) = ctx.live_entity_by_uuid(trip.id) else continue
             let ok(now) = ctx.live_entity(mob) else continue
@@ -157,8 +151,24 @@ impl Trips {
             }
             try self.arrived(ctx, mob, trip.seconds, tick)
             try ctx.live_entity_set(mob, LIVE_FIELD_PORTAL_COOLDOWN, 300.0)
-            if let player = trip.rider { self.remounts.push((player, trip.id)) }
+            if let player = trip.rider { self.remounts.push((player, trip.id, tick + 40)) }
         }
+        // UUID lookup includes hidden chunks. Commands and area queries skip them.
+        var loading = List<(Player, Uuid, i64)>()
+        while let (player, id, deadline) = self.remounts.pop() {
+            let ok(at) = ctx.player_location(player) else continue
+            let box = Aabb { min_x: at.x - 4.0, min_y: at.y - 4.0, min_z: at.z - 4.0,
+                             max_x: at.x + 4.0, max_y: at.y + 4.0, max_z: at.z + 4.0 }
+            var found = false
+            for mob in try ctx.live_entities(World { raw: at.world }, box, LIVE_ENTITIES_LIVING) {
+                if mob.uuid_most != id.most or mob.uuid_least != id.least { continue }
+                try remount(ctx, player, id, mob)
+                found = true
+                break
+            }
+            if not found and tick < deadline { loading.push((player, id, deadline)) }
+        }
+        self.remounts = loading
         if self.pending.is_empty() { return }
         let ok(cfg) = Config.config_from_text(try ctx.config_read()) else {
             self.pending.clear()

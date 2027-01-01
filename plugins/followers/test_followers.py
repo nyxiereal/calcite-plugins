@@ -57,9 +57,11 @@ def check(server, alice, birch, cedar):
         near(tag, 32, "the_nether", 110)
     assert before == wait(ridden)
     run("damage @e[tag=dog,limit=1] 3 generic", "invulnerable")
-    run("execute in overworld run tp Alice 220 -60 0", "Teleported Alice")
-    near("ride", 220)
-    assert before == wait(ridden)
+    # Each new chunk can hide the transferred horse from commands for several ticks.
+    for world, x in [("overworld", 1800), ("the_nether", 3200), ("overworld", 220)]:
+        run(f"execute in {world} run tp Alice {x} 150 0", "Teleported Alice")
+        near("ride", x, world, 150)
+        assert before == wait(ridden, why=f"Missing remount in {world} at {x}")
     print("Cross-dimension round trip and remount passed")
     run("plugin reload followers", "Reloaded plugin followers")
     run("tp Birch 5080 -60 0", "Teleported")
