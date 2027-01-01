@@ -1,7 +1,10 @@
 """Chat both ways, what's kept out of it, and what happens in the game."""
 
 import json
+import runpy
 import shutil
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import Mock, patch
 
 from fake_discord import ADMINS, ANN, CHANNEL, EVENTS, MODS, TOKEN, Id, shown
 from lab import BUNDLE, ROOT, Lab, run, step
@@ -165,7 +168,7 @@ commands = ["list", "/time set"]
 def whitelist():
     """Moderators put players on the whitelist from Discord."""
     kick, ban, timeout, administrator, messages = 1 << 1, 1 << 2, 1 << 40, 1 << 3, 1 << 13
-    with Lab("whitelist", PORT + 190, "[whitelist]\nenabled = true") as lab:
+    with Lab("whitelist", PORT + 190, "[whitelist]\nenabled = true\nbedrock = true") as lab:
         discord, server = lab.discord, lab.server
         wait(lambda: len(discord.commands) == 2, 10, "the slash commands weren't registered")
         assert discord.commands["whitelist"]["default_member_permissions"] == str(kick)
@@ -174,8 +177,8 @@ def whitelist():
         maple = Bot(PORT + 190, "Maple_x_")
         assert maple.ready.wait(20)
         discord.accounts["maple_x_"] = "Maple_x_"
-        def add(name, permissions=ban):
-            text, hidden = discord.interact("whitelist", {"player": name}, permissions=permissions)
+        def add(name, permissions=ban, **options):
+            text, hidden = discord.interact("whitelist", {"player": name, **options}, permissions=permissions)
             assert hidden
             return text
 
@@ -205,6 +208,38 @@ def whitelist():
             assert "Sent the server" in add("Maple_x_", permissions)
         assert listed() == ["Maple_x_"] and "Made Maple_x_" not in server.log()
         assert looked_up() == 9, looked_up()
+
+        step("Bedrock uses the helper and reloads the UUID it saved")
+        option = discord.commands["whitelist"]["options"][1]
+        assert option["name"] == "edition" and [c["value"] for c in option["choices"]] == ["java", "bedrock"]
+        folder = lab.config_file.parent
+        assert "Only those who may kick" in add("Oak Tree", messages, edition="bedrock")
+        assert "Xbox gamertag" in add("Oak\nTree", edition="bedrock")
+        assert not list(folder.glob("bedrock-*.request"))
+        helper = runpy.run_path(str(ROOT / "tools/smp-whitelist"))
+        uid = helper["floodgate_id"](12345)
+        crafty = {"success": True, "data": {"gamertag": "Oak Tree", "xuid": "12345", "floodgate_uuid": uid}}
+        get = Mock(side_effect=[OSError(), crafty, {}, {}, {}])
+        path = server.folder / "whitelist.json"
+        with patch.dict(helper["discord"].__globals__, LIST=path, get=get), ThreadPoolExecutor(1) as pool:
+            for expected in ("Saved", "Couldn't whitelist"):
+                reply = pool.submit(add, "oak tree", edition="bedrock")
+                request = wait(lambda: next(folder.glob("bedrock-*.request"), None), 3)
+                assert request.read_text() == "oak tree"
+                helper["discord"](folder)
+                assert expected in reply.result()
+        assert get.call_args_list[1].args == (helper["CRAFTY"] + "oak%20tree",)
+        assert get.call_args_list[2].args == (helper["API"] + "link/bedrock/12345",)
+        server.wait_log("Reloaded the whitelist")
+        assert listed() == ["Maple_x_", ".Oak_Tree"] and json.loads(path.read_text())[1]["uuid"] == uid
+        assert not list(folder.glob("bedrock-*")) and looked_up() == 9
+
+        step("Java-only servers reject a stale Bedrock command")
+        lab.configure("[whitelist]\nenabled = true")
+        lab.reload_config()
+        wait(lambda: len(discord.commands["whitelist"]["options"]) == 1, 10)
+        assert "isn't available" in add("Oak", edition="bedrock")
+        assert not list(folder.glob("bedrock-*.request"))
 
         step("turned off, it does nothing")
         lab.configure("")

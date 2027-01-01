@@ -1,0 +1,159 @@
+#!/usr/bin/python3 -I
+"""Lets a player join the SMP, or takes them off the list again.
+
+smp-whitelist java <name>              a Java player, by their Minecraft name
+smp-whitelist bedrock <gamertag>       a Bedrock player, by their Xbox gamertag
+smp-whitelist remove <name>            anybody, by the name in the list
+smp-whitelist list"""
+import fcntl, http.client, json, os, re, sys, tempfile, time, urllib.error, urllib.parse, urllib.request, uuid
+from pathlib import Path
+
+LIST = Path(os.environ.get('SMP_WHITELIST', '/srv/metrosmp/whitelist.json'))
+CONSOLE = os.environ.get('SMP_CONSOLE', '/run/metrosmp.console')
+API = 'https://api.geysermc.org/v2/'
+CRAFTY = 'https://api.crafty.gg/api/v2/bedrock/players/'
+LOOKUP_ERRORS = (OSError, ValueError, http.client.HTTPException)
+
+
+def get(url):
+    request = urllib.request.Request(url, headers={'User-Agent': 'smp-whitelist', 'Accept': 'application/json'})
+    with urllib.request.urlopen(request, timeout=12) as response:
+        if response.status != 200:
+            raise ValueError(f'Unexpected HTTP status {response.status}')
+        body = json.load(response)
+        if not isinstance(body, dict):
+            raise ValueError('Invalid profile response')
+        return body
+
+
+def java(name):
+    if not re.fullmatch(r'\w{1,16}', name, re.A): raise ValueError(f'{name!r} is no Minecraft name')
+    try:
+        who = get('https://api.mojang.com/users/profiles/minecraft/' + name)
+    except urllib.error.HTTPError as error:
+        if error.code not in (400, 404): raise
+        who = {}
+    if 'id' not in who: raise ValueError(f'There is no Java player named {name}')
+    return str(uuid.UUID(who['id'])), who['name']
+
+
+def xuid(value):
+    if not re.fullmatch('[1-9][0-9]{0,18}', str(value)) or int(value) >= 1 << 63:
+        raise ValueError('Invalid Xbox account ID')
+    return int(value)
+
+
+def bedrock(tag):
+    if not tag or len(tag) > 16 or not tag.isprintable() or tag != tag.strip() or '/' in tag or tag in ('.', '..'):
+        raise ValueError('Invalid Xbox gamertag')
+    query = urllib.parse.quote(tag, safe='')
+    try:
+        account = xuid(get(API + 'xbox/xuid/' + query).get('xuid'))
+    except LOOKUP_ERRORS:
+        response = get(CRAFTY + query)
+        data = response.get('data')
+        if response.get('success') is not True or not isinstance(data, dict):
+            raise ValueError('Crafty could not confirm the gamertag')
+        canonical = data.get('gamertag')
+        if not isinstance(canonical, str) or canonical.lower() != tag.lower():
+            raise ValueError('Crafty returned a different gamertag')
+        tag = canonical
+        account = xuid(data.get('xuid'))
+        if data.get('floodgate_uuid') != floodgate_id(account):
+            raise ValueError('Crafty returned inconsistent IDs')
+
+    # Isthmus treats only an empty object as an unlinked account.
+    link = get(f'{API}link/bedrock/{account}')
+    if link:
+        name = link.get('java_name')
+        player = uuid.UUID(str(link.get('java_id')))
+        if link.get('bedrock_id') != account or player.version != 4 or not isinstance(name, str) or not re.fullmatch(r'\w{1,16}', name, re.A):
+            raise ValueError('Invalid Xbox account link')
+        return str(player), name
+    units = ('.' + tag.replace(' ', '_')).encode('utf-16-le')[:32]
+    return floodgate_id(account), units.decode('utf-16-le', 'replace').replace('\ufffd', '?')
+
+
+def floodgate_id(xuid):
+    return str(uuid.UUID(int=xuid))
+
+
+def save(players):
+    was = LIST.stat()
+    fd, new = tempfile.mkstemp(dir=LIST.parent)
+    try:
+        with os.fdopen(fd, 'w') as f: json.dump(players, f, indent=2)
+        os.chmod(new, was.st_mode & 0o777)
+        if os.geteuid() == 0: os.chown(new, was.st_uid, was.st_gid)
+        os.replace(new, LIST)
+    finally:
+        Path(new).unlink(missing_ok=True)
+
+
+def update(known, name):
+    # Resolve first, then serialize the CLI and Discord writes on the directory across renames.
+    directory = os.open(LIST.parent, os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        players = json.loads(LIST.read_text())
+        if known:
+            left = [p for p in players if p['uuid'] != known]
+            if any(p['name'].lower() == name.lower() for p in left):
+                raise ValueError('Another account already has this name on the whitelist')
+            if {'uuid': known, 'name': name} in players: return
+            left.append({'uuid': known, 'name': name})
+        else:
+            left = [p for p in players if p['name'].lower() != name.lower()]
+            if len(left) == len(players): raise ValueError(f'{name} is not on the list')
+        save(left)
+    finally:
+        os.close(directory)
+
+
+def discord(folder):
+    # The plugin can only write its own folder. It sends a gamertag, never a command or UUID.
+    for request in folder.glob('bedrock-*.request'):
+        try:
+            if not re.fullmatch(r'bedrock-[0-9]{1,20}', request.stem) or time.time() - request.stat().st_mtime > 60:
+                continue
+            try:
+                known, name = bedrock(request.read_text())
+                if not request.exists() or time.time() - request.stat().st_mtime > 60:
+                    continue
+                update(known, name)
+                result = name
+            except LOOKUP_ERRORS as error:
+                print(f'Bedrock whitelist request failed: {error}', file=sys.stderr)
+                result = ''
+            with tempfile.NamedTemporaryFile(mode='w', dir=folder, delete=False) as temp:
+                temp.write(result)
+            os.replace(temp.name, request.with_suffix('.result'))
+        finally:
+            request.unlink(missing_ok=True)
+
+
+def main(args):
+    if args == ['discord']:
+        if os.geteuid() == 0: raise ValueError('Run the Discord worker as the server user')
+        return discord(Path.cwd())
+    if args == ['list']:
+        for p in json.loads(LIST.read_text()): print(p['name'], p['uuid'])
+        return
+    if len(args) >= 2 and args[0] in ('java', 'bedrock'):
+        known, name = (java if args[0] == 'java' else bedrock)(' '.join(args[1:]))
+        update(known, name)
+        message = f'{name} can join'
+    elif len(args) == 2 and args[0] == 'remove':
+        update(None, args[1])
+        message = f'{args[1]} is off the list'
+    else:
+        raise SystemExit(__doc__)
+    try: fd = os.open(CONSOLE, os.O_WRONLY | os.O_NONBLOCK)
+    except OSError: raise SystemExit('Saved. Reload the whitelist to apply the change.')
+    with os.fdopen(fd, 'w') as f: f.write('whitelist reload\n')
+    print(message)
+
+
+if __name__ == '__main__':
+    try: main(sys.argv[1:])
+    except LOOKUP_ERRORS as error: sys.exit(str(error))

@@ -86,6 +86,7 @@ pub struct Bot {
 #[serde(default)]
 pub struct Whitelist {
     pub enabled: bool,
+    pub bedrock: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]

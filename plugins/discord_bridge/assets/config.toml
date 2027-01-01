@@ -87,11 +87,13 @@ players_command = "players"
 # Show the command's answer to everyone, or only to who asked.
 players_public = false
 
-# A slash command, /whitelist, that puts a Java Edition player on the server's whitelist. Everyone in
+# A slash command, /whitelist, that adds players to the server's whitelist. Everyone in
 # the Discord server who may kick, ban or time out members can use it. The plugin needs the console
 # capability for it.
 [whitelist]
 enabled = false
+# Install the local helper first. This adds an edition selector and keeps Java as the default.
+bedrock = false
 
 # A slash command, /console, that runs commands on the server. Keep it off unless you need it.
 [console]

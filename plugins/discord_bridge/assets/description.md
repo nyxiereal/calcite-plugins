@@ -4,7 +4,7 @@ Causeway links chat on your server with channels on Discord, through a bot of yo
 - Messages from Discord appear in the game with display names, role colours, clickable links, replies, attachments and stickers.
 - Joins, leaves, deaths, advancements, and the server's start and stop are sent as cards or as text. You can reword each one or turn it off.
 - `/players` in Discord lists who is online, and the bot's status line shows how many are.
-- Moderators can use `/whitelist` to add Java players. This is off by default. When enabled, the bridge sends the requested name to Mojang for verification.
+- Moderators can use `/whitelist` to add Java players through Mojang. The optional Bedrock helper checks gamertags with GeyserMC and falls back to Crafty. Both options are off by default.
 - Nobody in the game can ping `@everyone`, a role or a user unless you allow it.
 - Chat that Discord can't take yet waits until it can.
 

@@ -78,6 +78,8 @@ host_functions! {
     fn config_read(out: *mut u8, cap: usize);
     fn config_write_default(text: *const u8, len: usize);
     fn data_folder_read(path: *const u8, len: usize, out: *mut u8, cap: usize);
+    fn data_folder_write(path: *const u8, len: usize, data: *const u8, size: usize);
+    fn data_folder_remove(path: *const u8, len: usize);
     fn data_read(owner: u32, key: u64, lifetime: u32, name: *const u8, len: usize, out: *mut u8, cap: usize);
     fn data_write(owner: u32, key: u64, lifetime: u32, name: *const u8, len: usize, data: *const u8, data_len: usize);
     fn data_remove(owner: u32, key: u64, lifetime: u32, name: *const u8, len: usize);
@@ -282,6 +284,14 @@ impl Ctx {
 
     pub fn read_file(self, path: &str) -> Result<String> {
         self.string(|out, cap| unsafe { raw::data_folder_read(self.0, path.as_ptr(), path.len(), out, cap) })
+    }
+
+    pub fn write_file(self, path: &str, data: &str) -> Result<()> {
+        check(unsafe { raw::data_folder_write(self.0, path.as_ptr(), path.len(), data.as_ptr(), data.len()) }).map(drop)
+    }
+
+    pub fn remove_file(self, path: &str) -> Result<()> {
+        check(unsafe { raw::data_folder_remove(self.0, path.as_ptr(), path.len()) }).map(drop)
     }
 
     /// A record the host keeps in memory until the server stops, so it outlives a reload.

@@ -120,6 +120,7 @@ pub enum Kind {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Listing {
     name: String,
+    bedrock: bool,
     /// Who asked, for the log.
     who: String,
     interaction: u64,
@@ -220,6 +221,8 @@ pub struct Bridge {
     me: Option<u64>,
     /// The servers the slash commands were sent to.
     commanded: HashSet<u64>,
+    /// The local whitelist helper answers in the plugin folder.
+    bedrock: Option<(Listing, i64)>,
     lines: Option<(Tag, Tag)>,
     to_game: VecDeque<Tag>,
     missed: usize,
@@ -289,6 +292,7 @@ impl Bridge {
             app: None,
             me: None,
             commanded: HashSet::new(),
+            bedrock: None,
             lines: None,
             to_game: VecDeque::new(),
             missed: 0,
@@ -614,6 +618,18 @@ impl Bridge {
                 // The bot may see channels of other servers, whose names aren't for this one.
                 if number(&json["guild_id"]) == Some(guild) {
                     self.guilds.entry(guild).or_default().channels.insert(id, json["name"].as_str().map(printable));
+                }
+            }
+            Kind::Pending(listing) if listing.bedrock => {
+                if !self.config.whitelist.enabled || !self.config.whitelist.bedrock || !ctx.has_capability(crate::abi::CAP_CONSOLE) {
+                    self.finish(now, &listing, "Bedrock whitelisting is unavailable on this server.");
+                } else if self.bedrock.is_some() {
+                    self.finish(now, &listing, "Another Bedrock lookup is in progress. Try again shortly.");
+                } else if ctx.write_file(&format!("bedrock-{}.request", listing.interaction), &listing.name).is_err() {
+                    self.finish(now, &listing, "Couldn't reach the Bedrock whitelist helper.");
+                } else {
+                    self.say(ctx, INFO, &format!("Discord user {} requested Bedrock whitelist add {}", listing.who, listing.name));
+                    self.bedrock = Some((listing, now + MINUTE));
                 }
             }
             Kind::Pending(listing) => {
@@ -1075,10 +1091,16 @@ impl Bridge {
                 self.ask(Kind::Command, "POST", path.clone(), Some(body));
             }
             if self.config.whitelist.enabled {
-                let option = json!({"name": "player", "description": "Their Java Edition name", "type": 3, "required": true, "min_length": 1, "max_length": 16});
+                let bedrock = self.config.whitelist.bedrock;
+                let description = if bedrock { "Java name or Xbox gamertag, including spaces" } else { "Their Java Edition name" };
+                let mut options = vec![json!({"name": "player", "description": description, "type": 3, "required": true, "min_length": 1, "max_length": 16})];
+                if bedrock {
+                    options.push(json!({"name": "edition", "description": "Minecraft edition (defaults to Java)", "type": 3,
+                        "choices": [{"name": "Java", "value": "java"}, {"name": "Bedrock", "value": "bedrock"}]}));
+                }
                 // Discord shows it to who has every permission given here, so this names only one.
                 let shown = Permissions::KICK_MEMBERS.bits().to_string();
-                let body = json!({"name": "whitelist", "description": "Let a player join the Minecraft server", "type": 1, "default_member_permissions": shown, "options": [option]});
+                let body = json!({"name": "whitelist", "description": "Let a player join the Minecraft server", "type": 1, "default_member_permissions": shown, "options": options});
                 self.ask(Kind::Command, "POST", path.clone(), Some(body));
             }
             if self.config.console.enabled {
@@ -1107,7 +1129,7 @@ impl Bridge {
         } else if command.name == "console" {
             (self.run_console(ctx, &interaction, given("command").unwrap_or_default()), false)
         } else if command.name == "whitelist" && self.config.whitelist.enabled {
-            match self.listing(ctx, &interaction, given("player").unwrap_or_default()) {
+            match self.listing(ctx, &interaction, given("player").unwrap_or_default(), given("edition").unwrap_or("java")) {
                 Ok(listing) => {
                     // 5 says the answer comes later, as Discord waits only 3 seconds for this one.
                     self.respond(ctx.now(), &interaction, Kind::Pending(listing), &json!({"type": 5, "data": {"flags": 64}}));
@@ -1136,7 +1158,7 @@ impl Bridge {
     }
 
     /// Checks who used `/whitelist` and the name they gave, or says what to tell them.
-    fn listing(&self, ctx: Ctx, interaction: &Interaction, name: &str) -> Result<Listing, String> {
+    fn listing(&self, ctx: Ctx, interaction: &Interaction, name: &str, edition: &str) -> Result<Listing, String> {
         let who = asker(interaction);
         // Discord hides the command from others, but a server's settings can show it to anyone.
         if !interaction.member.as_ref().and_then(|member| member.permissions).is_some_and(moderates) {
@@ -1144,10 +1166,43 @@ impl Bridge {
             return Err("Only those who may kick, ban or time out members can add players.".into());
         }
         let name = name.trim();
-        if !is_player_name(name) {
-            return Err("That isn't a Java Edition name. They have up to 16 letters, digits and underscores.".into());
+        match edition {
+            "java" if !is_player_name(name) => return Err("That isn't a Java Edition name. They have up to 16 letters, digits and underscores.".into()),
+            "java" => {}
+            "bedrock" if self.config.whitelist.bedrock => {
+                if !(1..=16).contains(&name.chars().count()) || name.starts_with('.') || name.contains('/') || name.chars().any(char::is_control) {
+                    return Err("Enter the Xbox gamertag without the server's dot prefix.".into());
+                }
+            }
+            _ => return Err("That edition isn't available on this server.".into()),
         }
-        Ok(Listing { name: name.into(), who, interaction: interaction.id.get(), token: interaction.token.clone() })
+        Ok(Listing { name: name.into(), bedrock: edition == "bedrock", who, interaction: interaction.id.get(), token: interaction.token.clone() })
+    }
+
+    fn check_bedrock(&mut self, ctx: Ctx, now: i64) {
+        let Some((listing, deadline)) = self.bedrock.take() else { return };
+        let path = format!("bedrock-{}.result", listing.interaction);
+        let text = match ctx.read_file(&path) {
+            Ok(name) => {
+                let _ = ctx.remove_file(&path);
+                if name.is_empty() {
+                    "Couldn't whitelist that gamertag. Check the spelling or try again later.".into()
+                } else if ctx.run_console("whitelist reload").is_err() {
+                    "Saved the account, but an operator needs to reload the whitelist.".into()
+                } else {
+                    format!("Saved **{}** to the whitelist and requested a reload.", escape(&name, Allowed::default()))
+                }
+            }
+            Err(_) if now < deadline => {
+                self.bedrock = Some((listing, deadline));
+                return;
+            }
+            Err(_) => {
+                let _ = ctx.remove_file(&format!("bedrock-{}.request", listing.interaction));
+                "The Bedrock helper timed out. Ask an operator to check the whitelist.".into()
+            }
+        };
+        self.finish(now, &listing, &text);
     }
 
     /// Adds a player by the name their account has, and gives the answer.
@@ -1433,6 +1488,9 @@ impl Bridge {
         remove_queues(ctx, std::mem::take(&mut self.saved));
         let now = ctx.now();
         self.ticks += 1;
+        if self.bedrock.is_some() && self.ticks % 10 == 0 {
+            self.check_bedrock(ctx, now);
+        }
         if self.ticks % 20 == 1 {
             self.count_players(ctx, now);
         }

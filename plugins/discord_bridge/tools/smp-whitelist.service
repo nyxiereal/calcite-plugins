@@ -1,0 +1,15 @@
+[Unit]
+Description=Resolve Bedrock gamertags for the Discord bridge
+
+[Service]
+Type=oneshot
+User=calcite
+Group=calcite
+WorkingDirectory=/srv/metrosmp/plugins/discord_bridge
+ExecStart=/usr/local/bin/smp-whitelist discord
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/srv/metrosmp

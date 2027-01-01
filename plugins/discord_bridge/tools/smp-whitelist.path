@@ -1,0 +1,8 @@
+[Unit]
+Description=Watch for Discord Bedrock whitelist requests
+
+[Path]
+PathExistsGlob=/srv/metrosmp/plugins/discord_bridge/bedrock-*.request
+
+[Install]
+WantedBy=multi-user.target
