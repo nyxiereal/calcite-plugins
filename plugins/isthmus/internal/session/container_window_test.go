@@ -83,7 +83,7 @@ func TestClose255(t *testing.T) {
 		if m.opened {
 			t.Fatal("stale reply")
 		}
-		i.windowReply(&packet.NetworkStackLatency{Timestamp: m.ping})
+		i.windowReply(&packet.NetworkStackLatency{Timestamp: m.ping, NeedsResponse: true})
 		if !m.opened {
 			t.Fatal("no open after reply")
 		}
@@ -147,7 +147,7 @@ func TestWindowProbeTimeout(t *testing.T) {
 	}
 	m.retryAt = time.Now()
 	i.windowTick(tick{})
-	i.windowReply(&packet.NetworkStackLatency{Timestamp: m.ping})
+	i.windowReply(&packet.NetworkStackLatency{Timestamp: m.ping, NeedsResponse: true})
 	if i.blocked() || i.menu != &i.own || i.menu.opened || len(*sent) != 1 {
 		t.Fatal("late probe reopened an abandoned screen")
 	}

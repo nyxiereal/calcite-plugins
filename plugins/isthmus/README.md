@@ -15,6 +15,7 @@ We joined a local Calcite server with the Bedrock 1.26.71 client on Linux. We st
 - We swam, used a boat and flew with an elytra and rockets. Terrain and mobs loaded. We saw fog at the world border and could not cross it.
 - A wall of 96 different maps filled in five seconds. We also saw banners, scoreboards and team colours on named mobs.
 - Titles stayed on screen when we switched items. We typed an answer in a dialog and confirmed the command.
+- We joined a copy of a world with 91 custom biomes, walked around and went to the Nether and back.
 - We saw our own Character Creator skin and tested player heads on the floor, on walls and on armour stands.
 
 ### Known limits
@@ -78,7 +79,7 @@ global_linking = true
 
 ### Go back
 
-Stop Calcite, move the Isthmus bundle out of `plugins/` and restore any forwarding rules you changed. Start Calcite and the old Bedrock Velocity instance with its original Geyser and Floodgate files. Restore its automatic restart setting. Verify the same accounts again. Keep the current world unless you need to recover data from the backup.
+Stop Calcite rather than restarting it. After a hot restart the bridge keeps its port for up to a minute. Then move the Isthmus bundle out of `plugins/` and restore any forwarding rules you changed. Start Calcite and the old Bedrock Velocity instance with its original Geyser and Floodgate files. Restore its automatic restart setting. Verify the same accounts again. Keep the current world unless you need to recover data from the backup.
 
 
 ## Settings

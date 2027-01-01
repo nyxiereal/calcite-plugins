@@ -211,7 +211,7 @@ func TestTemporaryChest(t *testing.T) {
 			if !v.NeedsResponse || pos == (p.BlockPos{}) {
 				t.Fatal("latency before fake chest")
 			}
-			b.send(&packet.NetworkStackLatency{Timestamp: v.Timestamp})
+			b.send(&packet.NetworkStackLatency{Timestamp: v.Timestamp * 1_000_000, NeedsResponse: true})
 			replied = true
 		case *packet.ContainerOpen:
 			if !replied {

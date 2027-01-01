@@ -55,7 +55,7 @@ func TestUIParity(t *testing.T) {
 	b.client("/isthmus connectiontest")
 	b.until("both connections", func(pk packet.Packet) bool {
 		if r, ok := pk.(*packet.NetworkStackLatency); ok && r.NeedsResponse {
-			b.send(&packet.NetworkStackLatency{Timestamp: r.Timestamp})
+			b.send(&packet.NetworkStackLatency{Timestamp: r.Timestamp * 1_000_000, NeedsResponse: true})
 		}
 		v, ok := pk.(*packet.Text)
 		return ok && strings.Contains(v.Message, "Current connection") && !strings.Contains(v.Message, "timed out")

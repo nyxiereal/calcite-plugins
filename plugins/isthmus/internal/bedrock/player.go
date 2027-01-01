@@ -69,6 +69,22 @@ type Player struct {
 	spawnMu    sync.Mutex
 	spawned    bool
 	spawnTimer *time.Timer
+	cause      atomic.Pointer[error]
+}
+
+// fail keeps the first reason, as closing makes every later read and write fail too.
+func (p *Player) fail(err error) {
+	if !errors.Is(err, net.ErrClosed) && p.Context().Err() == nil {
+		p.cause.CompareAndSwap(nil, &err)
+	}
+}
+
+// Cause says why the bridge ended the connection. It is nil if the client left or the network failed.
+func (p *Player) Cause() error {
+	if err := p.cause.Load(); err != nil && !errors.Is(*err, io.EOF) {
+		return *err
+	}
+	return nil
 }
 
 type outgoing struct {
@@ -104,6 +120,7 @@ func (p *Player) ChunkRadius() int { return int(p.radius.Load()) }
 func (p *Player) ReadPacket() (packet.Packet, error) {
 	pk, err := p.read(false)
 	if err != nil {
+		p.fail(err)
 		_ = p.Close()
 		return nil, err
 	}
@@ -244,6 +261,7 @@ func (p *Player) WritePacket(pk packet.Packet) error {
 		if cosmetic && errors.Is(err, errLimit) {
 			return nil
 		}
+		p.fail(err)
 		_ = p.Close()
 	}
 	return err

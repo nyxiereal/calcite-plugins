@@ -336,6 +336,8 @@ func (s *State) Snapshot(c Context) Snapshot {
 		f(p.EntityDataFlagInvisible, true)
 		scale = 0
 		if name == "interaction" {
+			// Scale 0 also takes the hit box away, so nobody could click it.
+			scale = 1
 			width = min(64, max(0, s.number("WIDTH")))
 			height = min(64, max(0, s.number("HEIGHT")))
 			flag(m, p.EntityDataFlagHasCollision, width > 0 && height > 0)

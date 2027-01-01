@@ -1,20 +1,40 @@
 package world
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"math"
 	"regexp"
+	"slices"
+	"strings"
 
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/model"
 	"github.com/sandertv/gophertunnel/minecraft/protocol"
 	"github.com/sandertv/gophertunnel/minecraft/protocol/packet"
 )
 
-// Keep IDs below the palette index limit shared with the block encoder.
+// The client disconnects with "InitialConnection-90" on a custom ID outside 30000 to 65534.
+// The definition and the encoder also need them below 32768.
 const (
-	firstCustomBiome = 20000
+	firstCustomBiome = 30000
 	maxCustomBiomes  = 512
 )
 
-var biomeName = regexp.MustCompile(`^[a-z0-9_.-]+:[a-z0-9_./-]+$`)
+var (
+	biomeName        = regexp.MustCompile(`^[a-z0-9_.-]+:[a-z0-9_./-]+$`)
+	bedrockBiomeName = regexp.MustCompile(`^[a-z0-9_.-]+:[a-z0-9_.-]+$`)
+)
+
+// clientBiomeName hashes names with slashes. Replacing the slash could make two names equal.
+func clientBiomeName(name string) string {
+	if bedrockBiomeName.MatchString(name) && !strings.HasPrefix(name, "minecraft:") && !strings.HasPrefix(name, "isthmus:") {
+		return name
+	}
+	sum := sha256.Sum256([]byte(name))
+	return "isthmus:" + hex.EncodeToString(sum[:16])
+}
+
+func finite(v float32) bool { return !math.IsNaN(float64(v)) && !math.IsInf(float64(v), 0) }
 
 // BiomePalette keeps an ID stable across Java reconnects for one Bedrock client.
 type BiomePalette struct {
@@ -39,7 +59,7 @@ func (b *BiomePalette) Reconcile(regs *model.Registries) bool {
 	before := len(b.definitions)
 	for i, name := range regs.Biomes {
 		climate, ok := regs.Climates[uint32(i)]
-		if !ok || len(name) > 256 || !biomeName.MatchString(name) {
+		if !ok || !finite(climate.Temperature) || !finite(climate.Downfall) || len(name) > 256 || !biomeName.MatchString(name) {
 			continue
 		}
 		if _, vanilla := biomeIDs[name]; vanilla {
@@ -70,6 +90,16 @@ func (b *BiomePalette) Definitions() *packet.BiomeDefinitionList {
 	if len(b.definitions) == 0 {
 		return list
 	}
+	// Beside custom biomes the client only takes vanilla ones by their full names. Some short names
+	// are also tags, so add the full ones instead of changing them.
+	list.StringList = slices.Clone(list.StringList)
+	list.BiomeDefinitions = slices.Clone(list.BiomeDefinitions)
+	for i := range list.BiomeDefinitions {
+		def := &list.BiomeDefinitions[i]
+		name := list.StringList[def.NameIndex]
+		def.NameIndex = int16(len(list.StringList))
+		list.StringList = append(list.StringList, "minecraft:"+name)
+	}
 	var plains protocol.BiomeDefinition
 	for _, def := range list.BiomeDefinitions {
 		if list.StringList[def.NameIndex] == "minecraft:plains" {
@@ -85,7 +115,7 @@ func (b *BiomePalette) Definitions() *packet.BiomeDefinitionList {
 		if c.Water != 0 {
 			d.MapWaterColour = c.Water
 		}
-		list.StringList = append(list.StringList, v.name)
+		list.StringList = append(list.StringList, clientBiomeName(v.name))
 		list.BiomeDefinitions = append(list.BiomeDefinitions, d)
 	}
 	return list

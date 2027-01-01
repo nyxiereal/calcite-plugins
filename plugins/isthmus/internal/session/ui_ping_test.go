@@ -18,11 +18,11 @@ func TestLatencyReplies(t *testing.T) {
 	server := packets[0].(*packet.NetworkStackLatency)
 	u.command("ping")
 	ping := packets[1].(*packet.NetworkStackLatency)
-	if u.javaID != -123 || server.Timestamp == ping.Timestamp || u.keepAlive.matches(server) {
+	if u.javaID != -123 || server.Timestamp == ping.Timestamp {
 		t.Fatal(server, ping)
 	}
 	for _, stamp := range []int64{server.Timestamp, server.Timestamp / 1_000_000, server.Timestamp * 1_000_000} {
-		if !u.keepAlive.matches(&packet.NetworkStackLatency{Timestamp: stamp}) {
+		if !u.keepAlive.matches(&packet.NetworkStackLatency{Timestamp: stamp, NeedsResponse: true}) {
 			t.Fatal(stamp)
 		}
 	}

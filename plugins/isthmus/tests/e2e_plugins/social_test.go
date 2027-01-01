@@ -72,11 +72,25 @@ func TestPluginCommands(t *testing.T) {
 	s.tp(b, .5, -60, .5, 0, 0)
 	b.stand(4)
 	for _, cmd := range []struct{ name, want string }{
-		{"sethome corner", "corner"}, {"homes", "corner"}, {"kits", "starter"}, {"vivecraft", "Vivecraft"}, {"voicechat help", "voicechat"},
+		{"sethome corner", "corner"}, {"vivecraft", "Vivecraft"}, {"voicechat help", "voicechat"},
 	} {
 		t.Log(cmd.name)
 		b.command(cmd.name)
 		b.text(cmd.want)
+	}
+	// Calcentials shows these in menus, which open once the client has the chest they hang on.
+	for _, cmd := range []string{"homes", "kits"} {
+		t.Log(cmd)
+		b.command(cmd)
+		menu := until(b, func(pk packet.Packet) bool {
+			if v, ok := pk.(*packet.NetworkStackLatency); ok && v.Timestamp < 0 {
+				// The real client echoes the request's flag and changes the time unit.
+				b.write(&packet.NetworkStackLatency{Timestamp: v.Timestamp * 1_000_000, NeedsResponse: true})
+			}
+			_, ok := pk.(*packet.ContainerOpen)
+			return ok
+		}).(*packet.ContainerOpen)
+		b.write(&packet.ContainerClose{WindowID: menu.WindowID, ContainerType: menu.ContainerType})
 	}
 	s.tp(b, 10.5, -60, 1.5, 0, 0)
 	b.stand(3)

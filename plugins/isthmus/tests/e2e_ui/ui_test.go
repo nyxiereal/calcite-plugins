@@ -117,7 +117,7 @@ func TestUI(t *testing.T) {
 		if !ok || !v.NeedsResponse {
 			return false
 		}
-		b.send(&packet.NetworkStackLatency{Timestamp: v.Timestamp})
+		b.send(&packet.NetworkStackLatency{Timestamp: v.Timestamp * 1_000_000, NeedsResponse: true})
 		return true
 	})
 	b.until("ping", func(pk packet.Packet) bool {

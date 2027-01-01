@@ -14,8 +14,9 @@ type roundTrip struct {
 }
 
 func (p roundTrip) matches(r *packet.NetworkStackLatency) bool {
-	// Inventory probes are negative. Bedrock builds echo different time units.
-	return !r.NeedsResponse && p.token > 0 && (r.Timestamp == p.token || r.Timestamp == p.token*1_000_000 || r.Timestamp == p.token*1_000_000_000_000)
+	// Inventory probes are negative. Bedrock builds echo different time units, and 1.26.71 leaves
+	// NeedsResponse set in its answer, so only the token tells whose it is.
+	return p.token > 0 && (r.Timestamp == p.token || r.Timestamp == p.token*1_000_000 || r.Timestamp == p.token*1_000_000_000_000)
 }
 
 type latency struct {

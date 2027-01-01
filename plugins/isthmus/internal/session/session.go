@@ -4,6 +4,7 @@ package session
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"time"
 
@@ -65,6 +66,7 @@ type session struct {
 	joined                                    java.Joined
 	pos                                       java.Position
 	started, positioned, ready, spawned, dead bool
+	initialised                               bool
 	waiting                                   []java.Event
 	waitingBytes                              int
 	deadline                                  time.Time
@@ -129,6 +131,7 @@ func Run(parent context.Context, p *bedrock.Player, c control.Settings, skins *s
 		_ = p.Disconnect("Xbox verification is required")
 		return
 	}
+	start := time.Now()
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	defer p.Close()
@@ -157,6 +160,9 @@ func Run(parent context.Context, p *bedrock.Player, c control.Settings, skins *s
 	}
 	s.loop()
 	if p.Context().Err() != nil {
+		if line := dropped(p.Cause(), s.initialised, time.Since(start)); line != "" {
+			log(line)
+		}
 		return
 	}
 	if s.err != nil {
@@ -166,6 +172,19 @@ func Run(parent context.Context, p *bedrock.Player, c control.Settings, skins *s
 		s.reason = "Connection to Calcite closed"
 	}
 	_ = p.Disconnect(s.reason)
+}
+
+// dropped describes an end worth a log line: one the bridge caused, or a client that left before it
+// was in the world, as it does after a packet it can't read.
+func dropped(cause error, initialised bool, after time.Duration) string {
+	after = after.Round(100 * time.Millisecond)
+	if cause != nil {
+		return fmt.Sprintf("Bedrock connection closed after %s: %v", after, cause)
+	}
+	if !initialised {
+		return fmt.Sprintf("Bedrock client left while joining, after %s", after)
+	}
+	return ""
 }
 
 func (s *session) loop() {
@@ -238,7 +257,10 @@ func (s *session) receive(pk packet.Packet, moves *rate.Limiter) {
 		} else if pk.ActionType == protocol.PlayerActionDimensionChangeDone {
 			s.restorePlayer(pk)
 		}
-	case *packet.Respawn, *packet.ServerBoundLoadingScreen, *packet.ModalFormResponse, *packet.SetLocalPlayerAsInitialised:
+	case *packet.SetLocalPlayerAsInitialised:
+		s.initialised = true
+		s.dispatch(pk)
+	case *packet.Respawn, *packet.ServerBoundLoadingScreen, *packet.ModalFormResponse:
 		s.dispatch(pk)
 	default:
 		if s.ready {

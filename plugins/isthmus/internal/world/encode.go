@@ -19,7 +19,7 @@ type encoder struct {
 	buf     []byte
 	n       int
 	palette [model.SectionBlocks]uint16
-	index   [paletteCount]uint16 // One-based so that unused entries are zero.
+	index   [max(paletteCount, firstCustomBiome+maxCustomBiomes)]uint16 // One-based so that unused entries are zero.
 	cells   [model.SectionBlocks]uint16
 	water   [128]uint32
 	actors  []actorLocation

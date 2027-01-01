@@ -83,8 +83,9 @@ func (i *inventory) windowTick(tick) {
 
 func (i *inventory) windowReply(e *packet.NetworkStackLatency) {
 	m := i.menu
-	// Bedrock builds differ on whether the reply uses milliseconds or nanoseconds.
-	if e.NeedsResponse || m.ping == 0 || (e.Timestamp != m.ping && e.Timestamp != m.ping/1000000 && e.Timestamp != m.ping*1000000) {
+	// Bedrock builds differ on whether the reply uses milliseconds or nanoseconds, and 1.26.71 echoes
+	// NeedsResponse too.
+	if m.ping == 0 || (e.Timestamp != m.ping && e.Timestamp != m.ping/1000000 && e.Timestamp != m.ping*1000000) {
 		return
 	}
 	m.ping = 0

@@ -2,6 +2,9 @@ package world
 
 import (
 	"bytes"
+	"fmt"
+	"math"
+	"strings"
 	"testing"
 
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/model"
@@ -37,4 +40,50 @@ func TestCustomBiome(t *testing.T) {
 	r.CustomBiomes = map[uint32]uint16{0: 65535}
 	r.Biomes[0] = "test:invalid"
 	Encode(col, overworld, r)
+}
+
+// The client disconnects while joining if one custom entry is out of range or has a bad name.
+func TestCustomBiomeLimits(t *testing.T) {
+	regs := model.Registries{Climates: map[uint32]model.BiomeClimate{}}
+	for i := range maxCustomBiomes + 8 {
+		regs.Biomes = append(regs.Biomes, fmt.Sprintf("test:cave/biome_%d", i))
+		regs.Climates[uint32(i)] = model.BiomeClimate{Temperature: -.7, Downfall: 1.2}
+	}
+	regs.Biomes = append(regs.Biomes, "test:cave_biome_0", "minecraft:from_a_pack", "test:not_finite")
+	for i := range 3 {
+		regs.Climates[uint32(maxCustomBiomes+8+i)] = model.BiomeClimate{}
+	}
+	regs.Biomes[0], regs.Biomes[len(regs.Biomes)-3] = regs.Biomes[len(regs.Biomes)-3], regs.Biomes[0]
+	regs.Biomes[1], regs.Biomes[len(regs.Biomes)-2] = regs.Biomes[len(regs.Biomes)-2], regs.Biomes[1]
+	regs.Biomes[2], regs.Biomes[len(regs.Biomes)-1] = regs.Biomes[len(regs.Biomes)-1], regs.Biomes[2]
+	regs.Climates[2] = model.BiomeClimate{Temperature: float32(math.Inf(1))}
+	var b BiomePalette
+	b.Reconcile(&regs)
+	list := b.Definitions()
+	seen := map[string]bool{}
+	custom, plains := 0, false
+	for _, def := range list.BiomeDefinitions {
+		name := list.StringList[def.NameIndex]
+		plains = plains || name == "minecraft:plains" && def.Depth != 0
+		if seen[name] {
+			t.Fatal("duplicate", name)
+		}
+		seen[name] = true
+		if def.BiomeID == -1 {
+			if !strings.HasPrefix(name, "minecraft:") {
+				t.Fatal("the client refuses a short vanilla name beside custom ones", name)
+			}
+			continue
+		}
+		custom++
+		if def.BiomeID < 30000 || !bedrockBiomeName.MatchString(name) || strings.HasPrefix(name, "minecraft:") || !finite(def.Temperature) {
+			t.Fatal(name, def)
+		}
+		if def.Depth == 0 || def.MapWaterColour == 0 {
+			t.Fatal("missing plains defaults", name, def)
+		}
+	}
+	if custom != maxCustomBiomes || !plains || !seen["test:cave_biome_0"] || regs.CustomBiomes[2] != 0 {
+		t.Fatal(custom, plains)
+	}
 }
