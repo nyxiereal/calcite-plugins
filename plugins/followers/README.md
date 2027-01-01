@@ -12,7 +12,7 @@ Sitting pets, leashed animals, passengers and animals carrying another rider sta
 
 Put the packed file from the [releases](https://github.com/nyxiereal/calcite-plugins/releases) in `plugins/`. On servers with `require-trusted-plugins=true`, add `followers` to `trusted-plugins` and start Calcite or run `/restart`. Players need no mod.
 
-Followers uses Calcite API 1.22 and runs natively on Linux x64 and arm64. It needs `events`, `live` and `world_write` to check arrivals, move the original entities and protect them. It uses `console` for `tp` across dimensions and `ride` to remount. Queuing these commands lets Refract translate packets for older clients. Both commands use server UUIDs.
+Followers uses Calcite API 1.22 and runs natively on Linux x64 and arm64. It needs `events`, `live` and `world_write` to check arrivals, move the original entities and protect them. It uses `console` for `tp` across dimensions and `execute` to check the rider is still nearby before `ride`. Queuing these commands lets Refract translate packets for older clients. Both commands use server UUIDs. The server logs each transfer and remount. Operators can also see these messages if console broadcasts and command feedback are on.
 
 ## Settings
 

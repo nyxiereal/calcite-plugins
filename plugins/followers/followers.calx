@@ -49,7 +49,7 @@ struct Trip {
 
 struct Crossing {
     id: Uuid
-    world: u64
+    origin: u64
     seconds: i32
     rider: Player?
 }
@@ -59,6 +59,7 @@ struct Trips {
     protected: LinkedMap<u64, i64> = LinkedMap<u64, i64>()
     next_expiry: i64 = 0
     crossing: List<Crossing> = []
+    remounts: List<(Player, Uuid)> = []
 }
 
 fn uuid(data: LinkedMap<String, Tag>, key: String) -> Uuid? {
@@ -104,7 +105,7 @@ impl abi.LiveInstance for Trips {
             let ok(e) = Event.read(id, input) else return 0
             let c = RegionCtx { token: ctx }
             if let err(why) = self.event(c, e) { if let err(_) = c.log(LOG_LEVEL_WARN, "event: {why.name()}") {} }
-        } else if not self.pending.is_empty() or not self.protected.is_empty() or not self.crossing.is_empty() {
+        } else if not self.pending.is_empty() or not self.protected.is_empty() or not self.crossing.is_empty() or not self.remounts.is_empty() {
             let c = LiveCtx { token: ctx }
             if let err(why) = self.finish(c) { if let err(_) = c.log(LOG_LEVEL_WARN, "arrival: {why.name()}") {} }
         }
@@ -141,16 +142,22 @@ impl Trips {
             }
             for entity in expired { _ = self.protected.remove(entity) }
         }
+        // The command selector can miss a newly transferred mount until the next tick.
+        while let (player, id) = self.remounts.pop() {
+            let ok(mob) = ctx.live_entity_by_uuid(id) else continue
+            let ok(now) = ctx.live_entity(mob) else continue
+            try remount(ctx, player, id, now)
+        }
         while let trip = self.crossing.pop() {
             let ok(mob) = ctx.live_entity_by_uuid(trip.id) else continue
             let ok(now) = ctx.live_entity(mob) else continue
-            if now.world != trip.world {
+            if now.world == trip.origin {
                 try ctx.log(LOG_LEVEL_WARN, "A follower stayed in its original dimension.")
                 continue
             }
             try self.arrived(ctx, mob, trip.seconds, tick)
             try ctx.live_entity_set(mob, LIVE_FIELD_PORTAL_COOLDOWN, 300.0)
-            if let player = trip.rider { try remount(ctx, player, trip.id, now) }
+            if let player = trip.rider { self.remounts.push((player, trip.id)) }
         }
         if self.pending.is_empty() { return }
         let ok(cfg) = Config.config_from_text(try ctx.config_read()) else {
@@ -242,7 +249,7 @@ impl Trips {
                (try ctx.live_guarded(World { raw: at.world }, block(at.x), block(at.y), block(at.z))) == 2 { return }
             let who = uuid_text(try ctx.player_uuid(player))
             try ctx.command_run_console("tp {uuid_text(id)} {who}")
-            self.crossing.push(Crossing { id: id, world: at.world, seconds: seconds, rider: if riding { some(player) } else { none } })
+            self.crossing.push(Crossing { id: id, origin: mob.world, seconds: seconds, rider: if riding { some(player) } else { none } })
         }
     }
 
@@ -260,7 +267,9 @@ fn remount(ctx: LiveCtx, player: Player, id: Uuid, mob: LiveEntity) ! AbiError {
     let ok(at) = ctx.player_location(player) else return
     if at.world != mob.world or distance_squared(at, mob.x, mob.y, mob.z) > 16.0 or mob.flags & 8192 != 0 { return }
     let who = uuid_text(try ctx.player_uuid(player))
-    try ctx.command_run_console("ride {who} mount {uuid_text(id)}")
+    let vehicle = uuid_text(id)
+    // The rider can teleport again before Calcite runs this command.
+    try ctx.command_run_console("execute as {who} at @s at {vehicle} if entity @s[distance=..4] run ride @s mount {vehicle}")
 }
 
 fn block(n: f64) -> i32 { return i32.saturate(n.floor()) }
