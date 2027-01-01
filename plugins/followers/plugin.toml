@@ -1,0 +1,22 @@
+id = "followers"
+name = "Followers"
+version = "0.1.0"
+api_version = "1.22"
+capabilities = ["events", "live", "world_write", "console"]
+
+[directory]
+summary = "Bring standing pets, allays and your mount along when you teleport."
+category = "gameplay"
+tags = ["pets", "mounts", "teleport", "survival"]
+homepage = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/followers"
+source = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/followers"
+issues = "https://github.com/nyxiereal/calcite-plugins/issues"
+license = "GPL-3.0-only"
+notes = "Your followers can travel through portals and teleport with you. Sitting pets stay home."
+description_file = "assets/description.md"
+
+[[directory.compatibility]]
+mc_version = "26.4.1"
+protocol = 779
+calcite_version = "1.0.1"
+players = "no_client_install"

@@ -1,0 +1,320 @@
+import calcite.{Aabb, AbiError, CALL_KIND_EVENT, CALL_KIND_LIVE, EVENT_ENTITY_DAMAGE, EVENT_PLAYER_TELEPORT, Entity, GlobalCtx, LIVE_CALL_TICK_END, LIVE_ENTITIES_LIVING, LIVE_FIELD_FALL_DISTANCE, LIVE_FIELD_PORTAL_COOLDOWN, LIVE_PLACE_TELEPORT, LOG_LEVEL_WARN, LiveCtx, LiveEntity, Location, PRIORITY_NORMAL, PRIORITY_OBSERVE, Player, RegionCtx, RegistryEntry, Uuid, Vec3, World}
+import calcite.abi
+import calcite.attrs.{config, plugin}
+import calcite.kit.{Event, Part, from_bytes}
+import std.nbt.{Tag}
+
+@plugin(id: "followers", name: "Followers", version: "0.1.0", api: "1.22")
+pub struct Followers {
+    config: Config
+    travel: Travel
+}
+
+@config
+pub struct Config {
+    pub radius: i32 = 50
+    pub cross_dimensions: bool = true
+    pub allays: bool = true
+    pub mounts: bool = true
+    pub stay_behind: String = "minecraft:nautilus"
+    pub protect: bool = true
+    pub protection_seconds: i32 = 20
+}
+
+pub struct Travel {}
+
+impl Part for Travel {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        _ = try ctx.event_subscribe(EVENT_PLAYER_TELEPORT, PRIORITY_OBSERVE)
+        _ = try ctx.event_subscribe(EVENT_ENTITY_DAMAGE, PRIORITY_NORMAL)
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if kind != CALL_KIND_EVENT and (kind != CALL_KIND_LIVE or u32.wrap(target) != LIVE_CALL_TICK_END) { return none }
+        return some(abi.live_call(token, kind, target, u32.wrap(data.len()), create))
+    }
+}
+
+fn create() -> dyn abi.LiveInstance { return Trips {} }
+
+struct Trip {
+    player: Player
+    origin: Location
+    world: u64
+    to: Vec3
+    mount: Uuid?
+    waited: i32 = 0
+    waiting: Set<Uuid> = Set<Uuid>()
+}
+
+struct Crossing {
+    id: Uuid
+    origin: u64
+    seconds: i32
+    rider: Player?
+}
+
+struct Trips {
+    pending: List<Trip> = []
+    protected: LinkedMap<u64, i64> = LinkedMap<u64, i64>()
+    next_expiry: i64 = 0
+    crossing: List<Crossing> = []
+    remounts: List<(Player, Uuid, i64)> = []
+}
+
+fn uuid(data: LinkedMap<String, Tag>, key: String) -> Uuid? {
+    let tag = data.find(key) else return none
+    let ok(id) = Uuid.from_nbt(tag) else return none
+    return some(id)
+}
+
+fn mount(ctx: RegionCtx, player: Player) -> Uuid? {
+    let ok(entity) = ctx.player_entity(player) else return none
+    let ok(bytes) = ctx.entity_nbt_read(entity) else return none
+    let ok(Tag.Compound(data)) = from_bytes(bytes) else return none
+    let Tag.Compound(ride) = data.find("RootVehicle") else return none
+    return uuid(ride, "Attach")
+}
+
+fn follows(data: LinkedMap<String, Tag>, allay: bool, player: Uuid) -> bool {
+    if allay {
+        let Tag.Compound(brain) = data.find("Brain") else return false
+        let Tag.Compound(memories) = brain.find("memories") else return false
+        let Tag.Compound(liked) = memories.find("minecraft:liked_player") else return false
+        return uuid(liked, "value") == some(player)
+    }
+    if let Tag.Byte(sit) = data.find("Sitting") { if sit != 0 { return false } }
+    return uuid(data, "Owner") == some(player)
+}
+
+fn distance_squared(at: Location, x: f64, y: f64, z: f64) -> f64 {
+    let dx = at.x - x
+    let dy = at.y - y
+    let dz = at.z - z
+    return dx * dx + dy * dy + dz * dz
+}
+
+impl abi.LiveInstance for Trips {
+    fn call(mut self, ctx: u64, kind: u32, target: u64, input_len: u32) -> i32 {
+        if kind == CALL_KIND_EVENT {
+            let id = u32.wrap(target)
+            if id == EVENT_ENTITY_DAMAGE and self.protected.is_empty() { return 0 }
+            var input = List<u8>()
+            let n = abi.invocation_input(ctx, mut input)
+            if n < 0 { return n }
+            let ok(e) = Event.read(id, input) else return 0
+            let c = RegionCtx { token: ctx }
+            if let err(why) = self.event(c, e) { if let err(_) = c.log(LOG_LEVEL_WARN, "event: {why.name()}") {} }
+        } else if not self.pending.is_empty() or not self.protected.is_empty() or not self.crossing.is_empty() or not self.remounts.is_empty() {
+            let c = LiveCtx { token: ctx }
+            if let err(why) = self.finish(c) { if let err(_) = c.log(LOG_LEVEL_WARN, "arrival: {why.name()}") {} }
+        }
+        return 0
+    }
+}
+
+impl Trips {
+    fn event(mut self, ctx: RegionCtx, e: Event) ! AbiError {
+        if e.id == EVENT_ENTITY_DAMAGE {
+            let entity = e.get<u64>("entity") else return
+            let until = self.protected.find(entity) else return
+            if (try ctx.server_tick()) < until { try ctx.event_cancel(true) }
+            return
+        }
+        if try ctx.event_cancelled() { return }
+        let player = e.player("player") else return
+        let origin = try ctx.player_location(player)
+        let world = e.get<u64>("to_world") else return
+        let to = e.get<Vec3>("to") else return
+        if origin.world == world and distance_squared(origin, to.x, to.y, to.z) == 0.0 { return }
+        self.pending.push(Trip { player: player, origin: origin, world: world, to: to, mount: mount(ctx, player) })
+    }
+
+    // Guards and travel costs can still stop a teleport after the last listener.
+    fn finish(mut self, ctx: LiveCtx) ! AbiError {
+        let tick = try ctx.server_tick()
+        if self.next_expiry != 0 and tick >= self.next_expiry {
+            self.next_expiry = 0
+            var expired = List<u64>()
+            for (entity, until) in self.protected {
+                if until <= tick { expired.push(entity) }
+                else if self.next_expiry == 0 or until < self.next_expiry { self.next_expiry = until }
+            }
+            for entity in expired { _ = self.protected.remove(entity) }
+        }
+        while let trip = self.crossing.pop() {
+            let ok(mob) = ctx.live_entity_by_uuid(trip.id) else continue
+            let ok(now) = ctx.live_entity(mob) else continue
+            if now.world == trip.origin {
+                try ctx.log(LOG_LEVEL_WARN, "A follower stayed in its original dimension.")
+                continue
+            }
+            try self.arrived(ctx, mob, trip.seconds, tick)
+            try ctx.live_entity_set(mob, LIVE_FIELD_PORTAL_COOLDOWN, 300.0)
+            if let player = trip.rider { self.remounts.push((player, trip.id, tick + 40)) }
+        }
+        // UUID lookup includes hidden chunks. Commands and area queries skip them.
+        var loading = List<(Player, Uuid, i64)>()
+        while let (player, id, deadline) = self.remounts.pop() {
+            let ok(at) = ctx.player_location(player) else continue
+            let box = Aabb { min_x: at.x - 4.0, min_y: at.y - 4.0, min_z: at.z - 4.0,
+                             max_x: at.x + 4.0, max_y: at.y + 4.0, max_z: at.z + 4.0 }
+            var found = false
+            for mob in try ctx.live_entities(World { raw: at.world }, box, LIVE_ENTITIES_LIVING) {
+                if mob.uuid_most != id.most or mob.uuid_least != id.least { continue }
+                try remount(ctx, player, id, mob)
+                found = true
+                break
+            }
+            if not found and tick < deadline { loading.push((player, id, deadline)) }
+        }
+        self.remounts = loading
+        if self.pending.is_empty() { return }
+        let ok(cfg) = Config.config_from_text(try ctx.config_read()) else {
+            self.pending.clear()
+            try ctx.log(LOG_LEVEL_WARN, "Check config.toml. Followers stayed behind.")
+            return
+        }
+        // Trace consecutive jumps backwards from the player's confirmed location.
+        var origins = Map<u64, Location>()
+        var waiting = List<Trip>()
+        while let queued = self.pending.pop() {
+            var trip = queued
+            let ok(at) = ctx.player_location(trip.player) else continue
+            let end = origins.get(trip.player.raw) ?? at
+            if end.world != trip.world or (trip.waited == 0 and distance_squared(end, trip.to.x, trip.to.y, trip.to.z) > 0.01) { continue }
+            origins.insert(trip.player.raw, trip.origin)
+            if not cfg.cross_dimensions and trip.origin.world != at.world { continue }
+            trip.world = at.world
+            let cx = block(at.x) >> 4
+            let cz = block(at.z) >> 4
+            let ready = (try ctx.live_chunk_state(World { raw: at.world }, cx, cz)) & 1 != 0
+            if trip.waited == 0 or ready {
+                if let err(why) = self.bring(ctx, mut trip, at, cfg, tick, ready) { try ctx.log(LOG_LEVEL_WARN, "followers: {why.name()}") }
+            }
+            if not ready and not trip.waiting.is_empty() and trip.waited < 100 {
+                trip.waited += 1
+                waiting.push(trip)
+            }
+        }
+        while let trip = waiting.pop() { self.pending.push(trip) }
+    }
+
+    fn bring(mut self, ctx: LiveCtx, trip: mut Trip, at: Location, cfg: Config, tick: i64, ready: bool) ! AbiError {
+        let player = try ctx.player_uuid(trip.player)
+        let from = trip.origin
+        let r = f64(cfg.radius.max(1).min(256))
+        let box = Aabb { min_x: from.x - r, min_y: from.y - r, min_z: from.z - r,
+                         max_x: from.x + r, max_y: from.y + r, max_z: from.z + r }
+        var excluded = Set<String>()
+        for name in cfg.stay_behind.split(",") { excluded.insert(name.trim()) }
+        for mob in try ctx.live_entities(World { raw: from.world }, box, LIVE_ENTITIES_LIVING) {
+            let id = Uuid { most: mob.uuid_most, least: mob.uuid_least }
+            if trip.waited > 0 and not trip.waiting.contains(id) { continue }
+            // Skip players, dead entities, passengers and occupied mounts.
+            if mob.flags & (128 | 256 | 8192) != 0 or mob.vehicle != 0 or mob.leash_holder != 0 { continue }
+            let riding = trip.mount == some(id)
+            if not riding and distance_squared(from, mob.x, mob.y, mob.z) > r * r { continue }
+            let ok(name) = ctx.id_name(RegistryEntry { raw: mob.kind }) else continue
+            if excluded.contains(name) { continue }
+            if riding {
+                if not cfg.mounts { continue }
+            } else {
+                let allay = name == "minecraft:allay"
+                if allay {
+                    if not cfg.allays { continue }
+                } else if not pet(name) { continue }
+                let ok(bytes) = ctx.live_entity_read(Entity { raw: mob.entity }) else continue
+                let ok(Tag.Compound(data)) = from_bytes(bytes) else continue
+                if not follows(data, allay, player) { continue }
+            }
+            // The last player leaving can unload this chunk before the queued transfer runs.
+            if trip.waited == 0 and (not ready or from.world != at.world) {
+                if let err(why) = ctx.terrain_request(World { raw: from.world }, block(mob.x), block(mob.z)) {
+                    try ctx.log(LOG_LEVEL_WARN, "Could not keep a follower loaded: {why.name()}")
+                }
+            }
+            if not ready {
+                trip.waiting.insert(id)
+                continue
+            }
+            if let err(why) = self.move(ctx, mob, at, trip.player, riding, cfg, tick) {
+                try ctx.log(LOG_LEVEL_WARN, "Could not bring {name}: {why.name()}")
+            }
+        }
+    }
+
+    fn move(mut self, ctx: LiveCtx, mob: LiveEntity, at: Location, player: Player, riding: bool, cfg: Config, tick: i64) ! AbiError {
+        let entity = Entity { raw: mob.entity }
+        let id = Uuid { most: mob.uuid_most, least: mob.uuid_least }
+        let seconds = if cfg.protect { cfg.protection_seconds } else { 0 }
+        if mob.world == at.world {
+            let dest = Location { world: at.world, x: at.x, y: at.y, z: at.z, yaw: mob.yaw, pitch: mob.pitch }
+            try ctx.live_entity_place(entity, dest, LIVE_PLACE_TELEPORT)
+            try self.arrived(ctx, entity, seconds, tick)
+            if riding { self.remounts.push((player, id, tick + 40)) }
+        } else {
+            // Live crossings and remounts send packets before Refract can translate them.
+            if (try ctx.live_guarded(World { raw: mob.world }, block(mob.x), block(mob.y), block(mob.z))) == 2 or
+               (try ctx.live_guarded(World { raw: at.world }, block(at.x), block(at.y), block(at.z))) == 2 { return }
+            let who = uuid_text(try ctx.player_uuid(player))
+            try ctx.command_run_console("tp {uuid_text(id)} {who}")
+            self.crossing.push(Crossing { id: id, origin: mob.world, seconds: seconds, rider: if riding { some(player) } else { none } })
+        }
+    }
+
+    fn arrived(mut self, ctx: LiveCtx, moved: Entity, seconds: i32, tick: i64) ! AbiError {
+        if seconds > 0 {
+            let until = tick + i64(seconds.min(86400)) * 20
+            self.protected.insert(moved.raw, until)
+            if self.next_expiry == 0 or until < self.next_expiry { self.next_expiry = until }
+        }
+        try ctx.live_entity_set(moved, LIVE_FIELD_FALL_DISTANCE, 0.0)
+    }
+}
+
+fn remount(ctx: LiveCtx, player: Player, id: Uuid, mob: LiveEntity) ! AbiError {
+    let ok(at) = ctx.player_location(player) else return
+    if at.world != mob.world or distance_squared(at, mob.x, mob.y, mob.z) > 16.0 or mob.flags & 8192 != 0 { return }
+    let who = uuid_text(try ctx.player_uuid(player))
+    let vehicle = uuid_text(id)
+    // The rider can teleport again before Calcite runs this command.
+    try ctx.command_run_console("execute as {who} at @s at {vehicle} if entity @s[distance=..4] run ride @s mount {vehicle}")
+}
+
+fn block(n: f64) -> i32 { return i32.saturate(n.floor()) }
+
+// Console arguments come only from the two server UUIDs, never names or configuration.
+fn uuid_text(id: Uuid) -> String {
+    let a = id.most >> 32
+    let b = (id.most >> 16) & 65535
+    let c = id.most & 65535
+    let d = id.least >> 48
+    let e = id.least & 0xffffffffffffu64
+    return "{a:08x}-{b:04x}-{c:04x}-{d:04x}-{e:012x}"
+}
+
+fn pet(name: String) -> bool {
+    return match name {
+        "minecraft:wolf" | "minecraft:cat" | "minecraft:parrot" | "minecraft:nautilus" | "minecraft:zombie_nautilus" => true,
+        _ => false,
+    }
+}
+
+@test
+fn only_standing_pets_of_the_owner_follow() {
+    var data = LinkedMap<String, Tag>()
+    let owner = Uuid { most: 7, least: 9 }
+    data.insert("Owner", owner.to_nbt())
+    assert(follows(data, false, owner))
+    assert(not follows(data, false, Uuid()))
+    assert(not follows(data, true, owner))
+    data.insert("Sitting", Tag.Byte(1))
+    assert(not follows(data, false, owner))
+}
+
+@test
+fn uuid_arguments_have_fixed_width() {
+    assert(uuid_text(Uuid { most: 0x0123456789abcdefu64, least: 0xfedcba9876543210u64 }) == "01234567-89ab-cdef-fedc-ba9876543210")
+    assert(uuid_text(Uuid { least: 1 }) == "00000000-0000-0000-0000-000000000001")
+}
