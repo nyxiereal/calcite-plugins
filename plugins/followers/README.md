@@ -28,7 +28,7 @@ Edit `plugins/followers/config.toml`, then run `/plugin reload followers`. Reloa
 | `protect` | `true` | Cancel damage to animals after they arrive |
 | `protection_seconds` | `20` | Protect them for 0 to 86400 seconds at 20 ticks per second |
 
-Followers waits up to 100 ticks for the destination chunk. After a dimension change, it waits up to 40 more ticks for the mount to become visible within four blocks of you. It requests temporary loading tickets for the animals at the departure point. If the server runs out of tickets and unloads a chunk, its animals can stay behind. A cancelled teleport leaves them where they are.
+Followers waits up to 100 ticks for the destination chunk. It waits up to 40 more ticks for the mount to become visible within four blocks of you. It requests temporary loading tickets for the animals at the departure point. If the server runs out of tickets and unloads a chunk, its animals can stay behind. A cancelled teleport leaves them where they are.
 
 ## Build and test
 

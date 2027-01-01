@@ -252,7 +252,7 @@ impl Trips {
             let dest = Location { world: at.world, x: at.x, y: at.y, z: at.z, yaw: mob.yaw, pitch: mob.pitch }
             try ctx.live_entity_place(entity, dest, LIVE_PLACE_TELEPORT)
             try self.arrived(ctx, entity, seconds, tick)
-            if riding { try remount(ctx, player, id, try ctx.live_entity(entity)) }
+            if riding { self.remounts.push((player, id, tick + 40)) }
         } else {
             // Live crossings and remounts send packets before Refract can translate them.
             if (try ctx.live_guarded(World { raw: mob.world }, block(mob.x), block(mob.y), block(mob.z))) == 2 or
