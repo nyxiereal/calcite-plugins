@@ -395,6 +395,45 @@ def icon_hitch():
     return i
 
 
+def icon_followers(cat=False):
+    i = Icon()
+    for x in (11, 41):
+        i.rect(x, 8, x + 12, 24, NAVY)
+        i.rect(x + 2, 6, x + 10, 21, PAPER)
+        i.rect(x + 4, 11, x + 8, 20, SHADE)
+    i.rect(8, 20, 56, 49, NAVY)
+    i.rect(10, 18, 54, 46, PAPER)
+    i.rect(14, 46, 50, 51, SHADE)
+    i.rect(16, 51, 48, 56, NAVY)
+    i.rect(29, 51, 35, 58, PAPER)
+    for x in (16, 42):
+        i.rect(x, 28, x + 6, 35, NAVY)
+    if cat:
+        for x in (4, 44):
+            for y in (38, 42):
+                i.rect(x, y, x + 16, y + 2, NAVY)
+        i.rect(28, 36, 36, 40, NAVY)
+    else:
+        i.rect(21, 36, 43, 48, SHADE)
+        i.rect(26, 34, 38, 41, NAVY)
+        i.rect(30, 40, 34, 44, NAVY)
+    return i
+
+
+def followers():
+    image = Image.new("RGB", (WIDE, HIGH), PAPER)
+    pen = ImageDraw.Draw(image)
+    pen.rectangle((0, 147, WIDE, HIGH), NAVY)
+    pen.rectangle((78, 91, 241, 170), NAVY)
+    pen.rectangle((90, 99, 229, 162), INK)
+    for x in range(7, WIDE, 13):
+        y = 110 + x * 7 % 33
+        pen.rectangle((x, y, x + 3, y + 3), SHADE)
+    image.paste(Image.fromarray(icon_followers().px), (93, 99))
+    image.paste(Image.fromarray(icon_followers(cat=True).px), (163, 99))
+    return np.asarray(image)
+
+
 def icon_turn():
     i = Icon()
     i.rect(29, 11, 33, 25, NAVY)
@@ -431,6 +470,7 @@ def turn():
 ART = {
     "aragonite": (icon_aragonite, aragonite, "Aragonite", "Worlds in a sixth of the space"),
     "discord_bridge": (icon_discord_bridge, discord_bridge, "Causeway", "Chat between Minecraft and Discord"),
+    "followers": (icon_followers, followers, "Followers", "Teleport with your pets"),
     "hitch": (icon_hitch, hitch, "Hitch", "Use a lead on another player"),
     "ridgeline": (icon_ridgeline, ridgeline, "Ridgeline", "Distant Horizons and Voxy terrain"),
     "timber": (icon_timber, timber, "Timberline", "One chop fells the whole tree"),
