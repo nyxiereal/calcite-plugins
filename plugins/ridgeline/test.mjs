@@ -517,6 +517,35 @@ for (const mode of ['hit', 'old', 'missing', 'wrong position', 'bad length', 'ba
 }
 console.log('Persistent cache, live fallback, invalidation and cancellation passed')
 
+// A full file queue must not lose either deletion or flood the host with
+// duplicates when hundreds of blocks change in the same section.
+{
+  const original = host.async_file
+  const paths = []
+  let full = true
+  host.async_file = (ctx, op, p, n) => {
+    assert.equal(op, 3)
+    paths.push(memory(p, n).toString())
+    return full ? -10 : 0
+  }
+  wasm = instantiate()
+  assert.equal(wasm.calcite_v1_on_load(0n), 0)
+  for (let i = 0; i < 300; i++) call(event, 15n, 0)
+  const files = ['baked/0000001fffffff06', 'baked/voxy/0000001fffffff06']
+  assert.deepEqual(paths.splice(0), files)
+  const step = () => { tick++; call(Buffer.alloc(0), flight, 2) }
+  step()
+  assert.deepEqual(paths.splice(0), [files[0]])
+  full = false
+  step()
+  assert.deepEqual(paths.splice(0), files)
+  step()
+  assert.deepEqual(paths, [])
+  call(event, 15n, 0)
+  assert.deepEqual(paths, files)
+  host.async_file = original
+}
+
 // Build the same section through the Anvil reader and compare every byte except its two dates.
 if (process.argv.includes('--bake')) {
   const dir = mkdtempSync('build/bake-')

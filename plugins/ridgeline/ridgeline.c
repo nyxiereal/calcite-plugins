@@ -824,10 +824,43 @@ static int file_op(uint64_t ctx, uint64_t pos, unsigned action, unsigned callbac
     return calcite_v1_async_file(ctx, action, path, at + 16, size ? dto : NULL, size, callback, op);
 }
 
-static void remove_file(uint64_t ctx, uint64_t pos, int columns_file) {
+// Calcite returns DENIED when all 256 file slots are busy. Keep the failed
+// deletes in order and leave room for reads when the slots open up.
+#define DELETE_QUEUE 4096
+static struct {
+    uint64_t pos;
+    int columns;
+} deletes[DELETE_QUEUE];
+static unsigned first_delete, delete_count;
+static uint64_t last_edit;
+static int64_t last_edit_tick;
+
+static void remove_file(uint64_t ctx, uint64_t pos, int columns) {
     uint64_t op;
-    if (file_op(ctx, pos, CALCITE_V1_FILE_OP_DELETE, UINT32_MAX, &op, columns_file))
-        calcite_v1_log(ctx, CALCITE_V1_LOG_LEVEL_WARN, TEXT("Could not queue terrain cache invalidation"));
+    int rc = file_op(ctx, pos, CALCITE_V1_FILE_OP_DELETE, UINT32_MAX, &op, columns);
+    if (!rc)
+        return;
+    if (rc == CALCITE_V1_STATUS_DENIED && delete_count < DELETE_QUEUE) {
+        unsigned i = (first_delete + delete_count++) % DELETE_QUEUE;
+        deletes[i].pos = pos;
+        deletes[i].columns = columns;
+        return;
+    }
+    calcite_v1_log(ctx, CALCITE_V1_LOG_LEVEL_WARN, TEXT("Could not queue terrain cache invalidation"));
+}
+
+static void retry_deletes(uint64_t ctx) {
+    for (unsigned n = 0; delete_count && n < 16; n++) {
+        uint64_t op;
+        int rc = file_op(ctx, deletes[first_delete].pos, CALCITE_V1_FILE_OP_DELETE, UINT32_MAX,
+                         &op, deletes[first_delete].columns);
+        if (rc == CALCITE_V1_STATUS_DENIED)
+            break;
+        if (rc)
+            calcite_v1_log(ctx, CALCITE_V1_LOG_LEVEL_WARN, TEXT("Could not retry terrain cache invalidation"));
+        first_delete = (first_delete + 1) % DELETE_QUEUE;
+        delete_count--;
+    }
 }
 
 static Text file_result(uint64_t ctx, uint64_t op, uint8_t *result, unsigned cap) {
@@ -961,13 +994,16 @@ static int progress(uint64_t ctx, Pending *q, Config c, int64_t tick) {
 static struct { uint64_t op, pos; } writes[8];
 
 static void save_file(uint64_t ctx, uint64_t pos) {
-    if (beams.n || saved > FILE_LIMIT || dirty)
+    // A delayed delete must never remove a fresh file.
+    if (delete_count || beams.n || saved > FILE_LIMIT || dirty)
         return;
     for (unsigned i = 0; i < 8; i++) {
         if (writes[i].op)
             continue;
         uint64_t op;
         if (!file_op(ctx, pos, CALCITE_V1_FILE_OP_WRITE, JOBS + i, &op, 0)) {
+            if (last_edit == pos)
+                last_edit = 0;
             writes[i].pos = pos;
             writes[i].op = op;
             // The new file holds every change so far. Another one sets this again.
@@ -1407,9 +1443,14 @@ static void touch(uint64_t ctx, World *w, int x, int z, int64_t tick, int urgent
     if (c.baked && urgent && IS(world_text(w), "minecraft:overworld")) {
         unsigned sx = (pos >> 8) & 255, sz = (pos >> 36) & 255;
         edited[sx][sz / 32] |= 1u << (sz % 32);
-        remove_file(ctx, pos, 0);
-        if (c.voxy)
-            remove_file(ctx, pos, 1);
+        // An explosion or a tree can change many blocks in the same section.
+        if (last_edit != pos || last_edit_tick != tick) {
+            remove_file(ctx, pos, 0);
+            if (c.voxy)
+                remove_file(ctx, pos, 1);
+            last_edit = pos;
+            last_edit_tick = tick;
+        }
     }
     for (unsigned k = 0; k < CACHE; k++)
         if (cache[k].world == w->id && cache[k].pos == pos)
@@ -1764,6 +1805,7 @@ int32_t ridgeline_call(uint64_t ctx, uint32_t kind, uint64_t target, uint32_t n)
         return 0;
     fuel_at(tick);
     if (kind == CALCITE_V1_CALL_KIND_TASK && target == FLIGHT) {
+        retry_deletes(ctx);
         tick_all(ctx, tick);
         recover_tasks(ctx, tick);
         follow(ctx, tick);
