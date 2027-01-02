@@ -67,6 +67,7 @@ pub struct Touchstone {
     portal: Portal
     joined: Joined
     respawn: Respawn
+    started: Started
     shadow_realm: ShadowRealm
     touchstone: Run
 }
@@ -385,6 +386,13 @@ pub fn joined(ctx: RegionCtx, e: Event) ! AbiError {
     let player = e.player("player") else return
     let cfg = try Config.get(ctx)
     try rejoin(ctx, player, cfg.realm_enabled(), cfg.player_alerts_only)
+}
+
+// A hot restart can carry over a half-built cell. Its world and edit handles
+// belong to the previous process. The saved cell and sentences stay in place.
+@on("server_started")
+pub fn started(ctx: GlobalCtx, _e: Event) ! AbiError {
+    try (Realm {}).put(ctx)
 }
 
 @every(ticks: 20, delay: 1)
