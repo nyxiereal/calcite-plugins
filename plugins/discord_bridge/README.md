@@ -146,7 +146,7 @@ Grant the plugin the `console` capability. You can leave the separate `/console`
 
 For Java, the bridge checks the name with Mojang and sends `whitelist add` to Calcite. Only the moderator sees the reply. The server logs who asked.
 
-For Bedrock, use `/whitelist player:Oak Tree edition:Bedrock` with the Xbox gamertag, including spaces and without the dot prefix. The helper looks up the XUID through GeyserMC and falls back to Crafty. It checks global account links before saving the linked Java account or the Floodgate UUID. The bridge then requests `whitelist reload`. Use `whitelist list` to check the result.
+For Bedrock, use `/whitelist player:.Oak Tree`, with a dot and the Xbox gamertag. The name from the game or the log, such as `.Oak_Tree`, works too. You can also leave the dot out and choose `edition:Bedrock`. The helper looks up the XUID through GeyserMC and falls back to Crafty. It checks global account links before saving the linked Java account or the Floodgate UUID. The bridge then requests `whitelist reload`. Use `whitelist list` to check the result.
 
 The [helper and systemd units](tools/) assume Linux, a server user named `calcite`, a server in `/srv/metrosmp` and Isthmus with global linking and no local overrides. Adjust those paths for your server. Install the script as `/usr/local/bin/smp-whitelist` and the two units in `/etc/systemd/system`. Run `systemctl daemon-reload` and `systemctl enable --now smp-whitelist.path`. Set `bedrock = true` under `[whitelist]` and run `/discord reload`. The bridge needs `data_folder` and `console`. The path unit starts the helper as the server user only when a request arrives. The helper processes one gamertag at a time.
 
