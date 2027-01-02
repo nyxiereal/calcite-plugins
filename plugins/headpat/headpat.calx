@@ -1,0 +1,495 @@
+import calcite.{AbiError, BlockBox, CALL_KIND_MESSAGE, CAP_MODDED_CLIENTS, CAP_PERSISTENCE, CAP_VIRTUAL, Connection, Entity, EntitySnapshot, GAME_MODE_SPECTATOR, GlobalCtx, HAND_MAIN, MESSAGE_TARGET_PLAYER, NetCtx, Player, PROTOCOL_STATE_PLAY, REGISTRY_ENTITY_TYPE, REGISTRY_PARTICLE_TYPE, RegionCtx, SCOPE_NET, SOUND_SOURCE_NEUTRAL, SOUND_SOURCE_PLAYERS, Task, Uuid, Vec3, VIRTUAL_KIND_FAKE_ENTITY, VirtualObject, World}
+import calcite.attrs.{Owner, message, nbt, on, on_reload, plugin, session, task}
+import calcite.kit.{Event, Nbt, Part, TaskOn, Text, from_bytes, to_bytes}
+import std.math
+import std.nbt.{Tag}
+
+// The PatPat mod's channels. It talks in UUIDs to a server that says hello as 1.0.0, and in network
+// entity IDs, which plugins don't get, to a newer one.
+const HELLO_OUT: str = "patpat:hello_patpat_player_s2c_packet"
+const HELLO_IN: str = "patpat:hello_patpat_server_c2s_packet"
+const PAT_OUT: str = "patpat:pat_entity_s2c_packet"
+const PAT_IN: str = "patpat:pat_entity_c2s_packet"
+const CURRENT: u64 = 0x0900000000000000
+
+// A held button clicks every 4 ticks. One that arrives a tick early still counts.
+const COOLDOWN: i64 = 3
+const PAT_TICKS: i64 = 6
+const VOICE_TICKS: i64 = 40
+const SEEN_FROM: f64 = 48.0
+const REACH: f64 = 6.0
+
+@plugin(id: "headpat", name: "Headpat", version: "0.1.0", api: "1.20")
+pub struct Headpat {
+    hand: Hand
+    guest: Guest
+    click: Click
+    stroke: Stroke
+    greet: Greet
+    greet_all: GreetAll
+    joined: Joined
+    quit: Quit
+    adopted: Adopted
+    reloaded: Reloaded
+    asked: Asked
+    mod: ModChannels
+}
+
+// The hand a player pats with. Nothing in it outlives `start + PAT_TICKS` but the two cooldowns.
+@session(per: Owner.Player)
+pub struct Hand {
+    pub target: u64 = 0
+    pub parts: List<u64> = []
+    pub timer: u64 = 0
+    pub start: i64 = 0
+    pub voice: i64 = 0
+}
+
+@session(per: Owner.Player)
+pub struct Guest {
+    pub modded: bool = false
+}
+
+// What a PatPat client sent, on its way from the network thread to its player's region.
+@message(region: "ask")
+pub struct Asked {
+    player: u64
+    hello: bool
+    target: Uuid
+}
+
+pub enum Friend {
+    Person
+    Dog
+    Cat
+    Parrot
+}
+
+// --- who can be patted ---------------------------------------------------------------------------
+
+fn friend(ctx: RegionCtx, e: EntitySnapshot) -> Friend? ! AbiError {
+    // An invisible player must not be given away by a hand over their head.
+    if e.health <= 0.0f32 or e.flags & 16 != 0 { return none }
+    if e.flags & 128 != 0 { return some(Friend.Person) }
+    for (name, kind) in [("minecraft:wolf", Friend.Dog), ("minecraft:cat", Friend.Cat), ("minecraft:parrot", Friend.Parrot)] {
+        if (try ctx.id_resolve(REGISTRY_ENTITY_TYPE, name)).raw == e.kind { return some(kind) }
+    }
+    return none
+}
+
+fn empty_handed(ctx: RegionCtx, p: Player) -> bool ! AbiError {
+    let bytes = try ctx.inventory_get(try ctx.player_inventory(p), try ctx.player_selected_slot(p))
+    let Tag.Compound(stack) = try from_bytes(bytes) else return true
+    let Tag.String(id) = stack.find("id") else return true
+    return id == "minecraft:air"
+}
+
+@on("player_interact_entity")
+pub fn click(ctx: RegionCtx, e: Event) ! AbiError {
+    if try ctx.event_cancelled() { return }
+    let p = e.player("player") else return
+    let hand = e.get<u32>("hand") else return
+    let raw = e.get<u64>("entity") else return
+    let me = try ctx.entity_snapshot(try ctx.player_entity(p))
+    if me.flags & 2 == 0 or not (try ready(ctx)) { return }
+    let ok(hit) = ctx.entity_snapshot(Entity { raw: raw }) else return
+    let kind = (try friend(ctx, hit)) else return
+    if (try ctx.player_game_mode(p)) == GAME_MODE_SPECTATOR or not (try empty_handed(ctx, p)) { return }
+    if let Friend.Person = kind {
+        // A click does nothing to a player, so other plugins such as Hitch can still have it.
+        if hand != HAND_MAIN { return }
+    } else {
+        // Or the pet sits down or gets up. The client tries the other hand when this one does nothing.
+        try ctx.event_cancel(true)
+        if hand != HAND_MAIN { return }
+    }
+    try pat(ctx, p, me, hit, kind, false)
+}
+
+fn ask(ctx: RegionCtx, m: Asked) ! AbiError {
+    let p = Player { raw: m.player }
+    if not (try ready(ctx)) { return }
+    if not (try Guest.of(ctx, p)).modded { try Guest { modded: true }.put(ctx, p) }
+    if m.hello or (try ctx.player_game_mode(p)) == GAME_MODE_SPECTATOR { return }
+    let me = try ctx.entity_snapshot(try ctx.player_entity(p))
+    if me.health <= 0.0f32 or not (try empty_handed(ctx, p)) { return }
+    let hit = (try near(ctx, p, me, m.target)) else return
+    let kind = (try friend(ctx, hit)) else return
+    try pat(ctx, p, me, hit, kind, true)
+}
+
+fn cell(at: f64) -> i32 { return i32.saturate(at.floor()) }
+
+// The client names any entity it likes. Only one it could touch counts.
+fn near(ctx: RegionCtx, p: Player, me: EntitySnapshot, id: Uuid) -> EntitySnapshot? ! AbiError {
+    let world = World { raw: (try ctx.player_location(p)).world }
+    let box = BlockBox {
+        min_x: cell(me.x - REACH), min_y: cell(me.y - REACH), min_z: cell(me.z - REACH),
+        max_x: cell(me.x + REACH), max_y: cell(me.y + REACH), max_z: cell(me.z + REACH),
+    }
+    for e in try ctx.entities_in_box(world, box) {
+        if e.uuid_most != id.most or e.uuid_least != id.least or e.entity == me.entity { continue }
+        let (x, y, z) = (e.x - me.x, e.y - me.y, e.z - me.z)
+        return if x * x + y * y + z * z <= REACH * REACH { some(e) } else { none }
+    }
+    return none
+}
+
+fn ready(ctx: RegionCtx) -> bool ! AbiError {
+    return (try ctx.has_capability(CAP_PERSISTENCE)) and (try ctx.has_capability(CAP_VIRTUAL))
+}
+
+// --- the pat -------------------------------------------------------------------------------------
+
+fn pat(ctx: RegionCtx, p: Player, me: EntitySnapshot, hit: EntitySnapshot, kind: Friend, by_mod: bool) ! AbiError {
+    let now = try ctx.server_tick()
+    var hand = try Hand.of(ctx, p)
+    if hand.start != 0 and now >= hand.start and now - hand.start < COOLDOWN { return }
+    if hand.target != hit.entity {
+        drop_hand(ctx, hand)
+        hand = Hand { voice: hand.voice, target: hit.entity }
+    }
+    hand.start = now
+    let world = World { raw: (try ctx.player_location(p)).world }
+    let pose = try Pose.over(ctx, me, hit, kind)
+    // A reload takes the hand away without a word to this record.
+    if not hand.parts.is_empty() {
+        if let err(_) = move_hand(ctx, hand.parts, pose, 0) {
+            drop_hand(ctx, hand)
+            hand.parts = []
+        }
+    }
+    if hand.parts.is_empty() {
+        hand.parts = try make_hand(ctx, world, pose)
+        hand.timer = (try Stroke.after(ctx, TaskOn.Player(p), 1, 1, to_bytes(p.raw.to_nbt()))).raw
+    }
+    let modded = try ctx.has_capability(CAP_MODDED_CLIENTS)
+    let top = Vec3 { x: pose.x, y: pose.y, z: pose.z }
+    for info in try ctx.server_players() {
+        if info.world != world.raw or (info.x - hit.x).abs() > SEEN_FROM or (info.z - hit.z).abs() > SEEN_FROM { continue }
+        let viewer = Player { raw: info.player }
+        let ok(guest) = Guest.of(ctx, viewer) else continue
+        if guest.modded {
+            // The mod has already drawn its own player's pat.
+            if modded and not (by_mod and viewer.raw == p.raw) {
+                if let err(_) = tell_mod(ctx, viewer, hit, me) { continue }
+            }
+            continue
+        }
+        for raw in hand.parts {
+            if let err(_) = ctx.virtual_show(VirtualObject { raw: raw }, viewer) { continue }
+        }
+        let pitch = 1.3f32 + f32.nearest(f64.nearest(now % 5) * 0.06)
+        if let err(_) = ctx.player_sound(viewer, "minecraft:block.wool.hit", SOUND_SOURCE_PLAYERS, top, 0.5f32, pitch) { continue }
+    }
+    if hand.voice == 0 or now < hand.voice or now - hand.voice >= VOICE_TICKS {
+        hand.voice = now
+        try answer(ctx, p, world, top, hit, kind)
+    }
+    try hand.put(ctx, p)
+}
+
+fn answer(ctx: RegionCtx, p: Player, world: World, top: Vec3, hit: EntitySnapshot, kind: Friend) ! AbiError {
+    let heart = try ctx.id_resolve(REGISTRY_PARTICLE_TYPE, "minecraft:heart")
+    try ctx.world_particles(world, heart, Vec3 { x: top.x, y: top.y + 0.35, z: top.z }, Vec3 { x: 0.25, y: 0.1, z: 0.25 }, 2, 0.0f32)
+    let sound = match kind {
+        Friend.Person => {
+            let other = try ctx.player_by_uuid(Uuid { most: hit.uuid_most, least: hit.uuid_least })
+            let name = try ctx.player_name(p)
+            if let ok(text) = Text.plain("{name} pats you").component(ctx) { try ctx.player_send(other, text, true) }
+            return
+        }
+        Friend.Dog => "minecraft:entity.wolf.pant",
+        Friend.Cat => "minecraft:entity.cat.purr",
+        Friend.Parrot => "minecraft:entity.parrot.ambient",
+    }
+    if try quiet(ctx, Entity { raw: hit.entity }) { return }
+    try ctx.world_sound(world, sound, SOUND_SOURCE_NEUTRAL, top, 0.7f32, 1.0f32)
+}
+
+fn quiet(ctx: RegionCtx, e: Entity) -> bool ! AbiError {
+    let Tag.Compound(data) = try from_bytes(try ctx.entity_nbt_read(e)) else return false
+    let Tag.Byte(silent) = data.find("Silent") else return false
+    return silent != 0
+}
+
+@task
+pub fn stroke(ctx: RegionCtx, captures: List<u8>) ! AbiError {
+    let ok(raw) = u64.from_nbt(try from_bytes(captures)) else return
+    let p = Player { raw: raw }
+    let ok(hand) = Hand.of(ctx, p) else return
+    let age = (try ctx.server_tick()) - hand.start
+    if age >= 0 and age < PAT_TICKS {
+        if let ok(true) = follow(ctx, p, hand, age) { return }
+    }
+    drop_hand(ctx, hand)
+    try Hand { start: hand.start, voice: hand.voice }.put(ctx, p)
+}
+
+fn follow(ctx: RegionCtx, p: Player, hand: Hand, age: i64) -> bool ! AbiError {
+    let target = Entity { raw: hand.target }
+    let hit = try ctx.entity_snapshot(target)
+    let kind = (try friend(ctx, hit)) else return false
+    if (try ctx.entity_world(target)).raw != (try ctx.player_location(p)).world { return false }
+    let me = try ctx.entity_snapshot(try ctx.player_entity(p))
+    try move_hand(ctx, hand.parts, try Pose.over(ctx, me, hit, kind), age)
+    return true
+}
+
+fn drop_hand(ctx: RegionCtx, hand: Hand) {
+    if hand.timer != 0 {
+        if let err(_) = ctx.task_cancel(Task { raw: hand.timer }) {}
+    }
+    for raw in hand.parts {
+        if let err(_) = ctx.virtual_destroy(VirtualObject { raw: raw }) { continue }
+    }
+}
+
+// --- the hand ------------------------------------------------------------------------------------
+
+// The arm comes in from the right of whoever pats. Straight on, its sleeve would hide the hand.
+const ARM_TURN: f64 = 60.0
+
+/// Where the palm rests, and the way the arm points.
+pub struct Pose {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub yaw: f32
+}
+
+/// How high the top of the head is, and how far in front of the middle.
+pub fn head(kind: Friend, sneaking: bool, small: bool) -> (f64, f64) {
+    let (up, ahead) = match kind {
+        Friend.Person => (if sneaking { 1.55 } else { 1.88 }, 0.0),
+        Friend.Dog => (0.88, 0.42),
+        Friend.Cat => (0.66, 0.42),
+        Friend.Parrot => (0.72, 0.0),
+    }
+    return if small { (up * 0.6, ahead * 0.6) } else { (up, ahead) }
+}
+
+/// The height of the palm over the head, by ticks since the pat began.
+pub fn lift(age: i64) -> f64 {
+    return match age {
+        0 => 0.26,
+        1 => 0.08,
+        2 => 0.0,
+        3 => 0.1,
+        _ => 0.26,
+    }
+}
+
+impl Pose {
+    fn over(ctx: RegionCtx, me: EntitySnapshot, hit: EntitySnapshot, kind: Friend) -> Pose ! AbiError {
+        var small = false
+        if hit.flags & 128 == 0 {
+            if let ok(Tag.Compound(data)) = from_bytes(try ctx.entity_nbt_read(Entity { raw: hit.entity })) {
+                if let Tag.Int(age) = data.find("Age") { small = age < 0 }
+            }
+        }
+        let (up, ahead) = head(kind, hit.flags & 2 != 0, small)
+        let turn = f64(hit.yaw) * math.PI / 180.0
+        return Pose {
+            x: hit.x - math.sin(turn) * ahead,
+            y: hit.y + up,
+            z: hit.z + math.cos(turn) * ahead,
+            yaw: f32.nearest(math.atan2(-(me.x - hit.x), me.z - hit.z) * 180.0 / math.PI - ARM_TURN),
+        }
+    }
+}
+
+@nbt
+pub struct Shape {
+    pub translation: List<f32>
+    pub scale: List<f32>
+    pub left_rotation: List<f32>
+    pub right_rotation: List<f32>
+}
+
+// The hand at rest over the origin: a block, its low corner and its size. The arm is towards +Z.
+fn bones() -> List<(String, List<f32>, List<f32>)> {
+    let skin = String("minecraft:white_terracotta")
+    return [
+        (skin.copy(), [-0.17f32, 0.0f32, -0.09f32], [0.34f32, 0.11f32, 0.27f32]),
+        (skin.copy(), [-0.17f32, 0.0f32, -0.29f32], [0.075f32, 0.09f32, 0.2f32]),
+        (skin.copy(), [-0.0817f32, 0.0f32, -0.33f32], [0.075f32, 0.09f32, 0.24f32]),
+        (skin.copy(), [0.0067f32, 0.0f32, -0.32f32], [0.075f32, 0.09f32, 0.23f32]),
+        (skin.copy(), [0.095f32, 0.0f32, -0.27f32], [0.075f32, 0.09f32, 0.18f32]),
+        (skin, [0.17f32, 0.0f32, -0.1f32], [0.08f32, 0.09f32, 0.17f32]),
+        (String("minecraft:cyan_wool"), [-0.19f32, -0.02f32, 0.18f32], [0.38f32, 0.17f32, 0.2f32]),
+    ]
+}
+
+fn place(pose: Pose, age: i64) -> LinkedMap<String, Tag> {
+    var spec = LinkedMap<String, Tag>()
+    spec.insert("pos", Tag.List([Tag.Double(pose.x), Tag.Double(pose.y + lift(age)), Tag.Double(pose.z)]))
+    spec.insert("rotation", Tag.List([Tag.Float(pose.yaw), Tag.Float(0.0f32)]))
+    return spec
+}
+
+fn move_hand(ctx: RegionCtx, parts: List<u64>, pose: Pose, age: i64) ! AbiError {
+    let spec = to_bytes(Tag.Compound(place(pose, age)))
+    for raw in parts { try ctx.virtual_update(VirtualObject { raw: raw }, spec) }
+}
+
+fn make_hand(ctx: RegionCtx, world: World, pose: Pose) -> List<u64> ! AbiError {
+    let dimension = try ctx.world_name(world)
+    var parts = List<u64>()
+    for (id, corner, size) in bones() {
+        var block = LinkedMap<String, Tag>()
+        block.insert("id", Tag.String(id.copy()))
+        let shape = Shape {
+            translation: corner.copy(),
+            scale: size.copy(),
+            left_rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+            right_rotation: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+        }
+        var data = LinkedMap<String, Tag>()
+        data.insert("transformation", shape.to_nbt())
+        data.insert("block_state", Tag.Compound(block))
+        data.insert("teleport_duration", Tag.Int(1))
+        var spec = place(pose, 0)
+        spec.insert("world", Tag.String(dimension.copy()))
+        spec.insert("type", Tag.String("minecraft:block_display"))
+        spec.insert("nbt", Tag.Compound(data))
+        parts.push((try ctx.virtual_create(VIRTUAL_KIND_FAKE_ENTITY, to_bytes(Tag.Compound(spec)))).raw)
+    }
+    return parts
+}
+
+// --- the PatPat mod ------------------------------------------------------------------------------
+
+fn put_uuid(out: mut List<u8>, e: EntitySnapshot) {
+    for half in [e.uuid_most, e.uuid_least] {
+        for n in 0..8 { out.push(u8.wrap(half >> u32.wrap(56 - n * 8))) }
+    }
+}
+
+fn tell_mod(ctx: RegionCtx, viewer: Player, hit: EntitySnapshot, by: EntitySnapshot) ! AbiError {
+    var body = List<u8>()
+    put_uuid(mut body, hit)
+    put_uuid(mut body, by)
+    try ctx.custom_payload_send(try ctx.player_connection(viewer), PAT_OUT, body)
+}
+
+/// The 16 bytes of a UUID, and nothing for a body of any other length.
+pub fn read_uuid(data: List<u8>) -> Uuid? {
+    if data.len() != 16 { return none }
+    var halves: List<u64> = [0, 0]
+    for n in 0usize..16 { halves[n / 8] = halves[n / 8] << 8 | u64(data[n]) }
+    return some(Uuid { most: halves[0], least: halves[1] })
+}
+
+pub struct ModChannels {}
+
+impl Part for ModChannels {
+    fn part_load(ctx: GlobalCtx) ! AbiError {
+        if not (try ctx.has_capability(CAP_MODDED_CLIENTS)) { return }
+        for channel in [HELLO_OUT, HELLO_IN, PAT_OUT, PAT_IN] {
+            try ctx.channel_register(channel, 1u32 << PROTOCOL_STATE_PLAY)
+        }
+    }
+
+    fn part_call(token: u64, kind: u32, target: u64, data: List<u8>) -> i32? {
+        if kind != CALL_KIND_MESSAGE or ((token >> 56) & 15) != u64(SCOPE_NET) { return none }
+        if let err(e) = receive(NetCtx { token: token }, data) { return some(e.code) }
+        return some(0)
+    }
+}
+
+fn receive(ctx: NetCtx, data: List<u8>) ! AbiError {
+    let channel = try ctx.custom_payload_channel()
+    let hello = channel == HELLO_IN
+    if not hello and channel != PAT_IN { return }
+    var target = Uuid { most: 0, least: 0 }
+    if not hello {
+        let id = read_uuid(data) else return
+        target = id
+    }
+    let p = try ctx.connection_player(Connection { raw: CURRENT })
+    let m = Asked { player: p.raw, hello: hello, target: target }
+    try ctx.message_send(MESSAGE_TARGET_PLAYER, p.raw, Asked.channel(), to_bytes(m.to_nbt()), 0)
+}
+
+// A client announces its channels some time after it joins, and a hello before that is dropped
+// without an error. So it's sent once a second until the mod answers.
+@task
+pub fn greet(ctx: RegionCtx, captures: List<u8>) ! AbiError {
+    let Tag.List(both) = try from_bytes(captures) else return
+    let ok(raw) = u64.from_nbt(both[0]) else return
+    let ok(left) = u64.from_nbt(both[1]) else return
+    let p = Player { raw: raw }
+    // A task from before a hot restart names a player the new process knows by another handle.
+    let ok(guest) = Guest.of(ctx, p) else return
+    if guest.modded { return }
+    try ctx.custom_payload_send(try ctx.player_connection(p), HELLO_OUT, [1, 0, 0])
+    if left > 0 { try schedule_hello(ctx, p, left - 1) }
+}
+
+fn schedule_hello(ctx: RegionCtx, p: Player, left: u64) ! AbiError {
+    _ = try Greet.after(ctx, TaskOn.Player(p), 20, 0, to_bytes(Tag.List([p.raw.to_nbt(), left.to_nbt()])))
+}
+
+fn welcome(ctx: RegionCtx, p: Player) ! AbiError {
+    if (try ready(ctx)) and (try ctx.has_capability(CAP_MODDED_CLIENTS)) { try schedule_hello(ctx, p, 9) }
+}
+
+@on("player_join")
+pub fn joined(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    try welcome(ctx, p)
+}
+
+@on("player_quit")
+pub fn quit(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    if try ctx.has_capability(CAP_PERSISTENCE) { drop_hand(ctx, try Hand.of(ctx, p)) }
+}
+
+// Display and task handles survive a hot restart. The entity handle may now be something else.
+@on("hot_restart_adopt")
+pub fn adopted(ctx: RegionCtx, e: Event) ! AbiError {
+    let p = e.player("player") else return
+    if not (try ready(ctx)) { return }
+    drop_hand(ctx, try Hand.of(ctx, p))
+    try Hand.clear(ctx, p)
+    try welcome(ctx, p)
+}
+
+// A player's task can't be scheduled while the plugin loads, and a global one can.
+@on_reload
+pub fn reloaded(ctx: GlobalCtx, _previous: String) ! AbiError {
+    if not (try ctx.has_capability(CAP_PERSISTENCE)) or not (try ctx.has_capability(CAP_MODDED_CLIENTS)) { return }
+    _ = try GreetAll.after(ctx, TaskOn.Global, 1, 0, [])
+}
+
+@task
+pub fn greet_all(ctx: GlobalCtx, _captures: List<u8>) ! AbiError {
+    for info in try ctx.server_players() {
+        let p = Player { raw: info.player }
+        _ = try Greet.after(ctx, TaskOn.Player(p), 20, 0, to_bytes(Tag.List([p.raw.to_nbt(), 9u64.to_nbt()])))
+    }
+}
+
+@test
+fn only_sixteen_bytes_are_a_uuid() {
+    let id = read_uuid([1, 2, 3, 4, 5, 6, 7, 8, 255, 0, 0, 0, 0, 0, 0, 9])!
+    assert(id.most == 0x0102030405060708)
+    assert(id.least == 0xff00000000000009)
+    assert(read_uuid([]) == none)
+    assert(read_uuid([1, 2, 3]) == none)
+}
+
+@test
+fn a_pat_touches_the_head_once() {
+    assert(lift(2) == 0.0)
+    for age in 0..PAT_TICKS { assert(age == 2 or lift(age) > 0.0) }
+    assert(lift(PAT_TICKS - 1) == lift(0))
+}
+
+@test
+fn a_small_pet_has_a_lower_head() {
+    assert(head(Friend.Dog, false, true).0 < head(Friend.Dog, false, false).0)
+    assert(head(Friend.Person, true, false).0 < head(Friend.Person, false, false).0)
+}

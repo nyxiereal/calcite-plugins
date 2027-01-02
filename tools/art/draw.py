@@ -434,6 +434,84 @@ def followers():
     return np.asarray(image)
 
 
+def patting_hand(rect, x, y):
+    """A hand with its fingers to the left and a sleeve to the right, 44 wide and 15 high."""
+    rect(x + 15, y, x + 32, y + 13, PAPER)
+    rect(x + 15, y + 10, x + 32, y + 13, SHADE)
+    for k, start in enumerate((5, 1, 0, 4)):
+        rect(x + start, y + k * 3, x + 16, y + k * 3 + 2, PAPER)
+    rect(x + 30, y - 2, x + 44, y + 15, NAVY)
+    rect(x + 30, y - 2, x + 33, y + 15, PAPER)
+
+
+def icon_headpat():
+    i = Icon()
+    # A dog, ears folded back under the hand.
+    for x in (9, 47):
+        i.rect(x, 25, x + 8, 42, SHADE)
+    i.rect(13, 23, 51, 52, PAPER)
+    i.rect(13, 48, 51, 52, SHADE)
+    for x in (19, 38):
+        i.rect(x, 33, x + 7, 36, NAVY)
+    i.rect(23, 39, 41, 55, SHADE)
+    i.rect(28, 39, 36, 44, NAVY)
+    i.rect(31, 44, 33, 49, NAVY)
+    patting_hand(i.rect, 12, 9)
+    return i
+
+
+def headpat():
+    """The dog has its turn. A cat and a parrot wait."""
+    image = Image.new("RGB", (WIDE, HIGH), PAPER)
+    pen = ImageDraw.Draw(image)
+
+    def rect(x0, y0, x1, y1, colour):
+        pen.rectangle((x0, y0, x1 - 1, y1 - 1), colour)
+
+    rect(0, 160, WIDE, HIGH, NAVY)
+    rect(0, 160, WIDE, 163, INK)
+    # The dog.
+    for x in (136, 150, 178, 192):
+        rect(x, 144, x + 7, 164, INK)
+    rect(132, 124, 202, 148, INK)
+    rect(198, 116, 205, 130, INK)
+    rect(108, 112, 142, 140, INK)
+    rect(98, 124, 110, 138, INK)
+    rect(98, 124, 103, 129, NAVY)
+    rect(114, 120, 119, 123, PAPER)
+    rect(134, 114, 142, 128, NAVY)
+    # The cat.
+    for x in (40, 62):
+        rect(x, 148, x + 5, 164, NAVY)
+    rect(38, 138, 70, 152, NAVY)
+    rect(20, 132, 42, 150, NAVY)
+    for x in (22, 35):
+        rect(x, 127, x + 5, 133, NAVY)
+    for x in (24, 33):
+        rect(x, 138, x + 4, 141, PAPER)
+    rect(68, 118, 72, 142, NAVY)
+    # The parrot.
+    rect(252, 126, 270, 156, INK)
+    rect(250, 112, 268, 130, INK)
+    rect(244, 119, 251, 127, NAVY)
+    rect(254, 117, 258, 121, PAPER)
+    rect(260, 130, 274, 150, NAVY)
+    rect(266, 150, 272, 166, INK)
+    rect(257, 104, 260, 113, INK)
+    for x in (256, 262):
+        rect(x, 156, x + 2, 161, INK)
+
+    def outlined(x0, y0, x1, y1, colour):
+        rect(x0 - 1, y0 - 1, x1 + 1, y1 + 1, INK)
+        rect(x0, y0, x1, y1, colour)
+
+    for k, start in enumerate((4, 1, 0, 3)):
+        outlined(104 + start, 97 + k * 3, 124, 99 + k * 3, SHADE)
+    outlined(118, 97, 138, 109, SHADE)
+    rect(136, 94, 156, 112, INK)
+    return np.asarray(image)
+
+
 def icon_turn():
     i = Icon()
     i.rect(29, 11, 33, 25, NAVY)
@@ -471,6 +549,7 @@ ART = {
     "aragonite": (icon_aragonite, aragonite, "Aragonite", "Worlds in a sixth of the space"),
     "discord_bridge": (icon_discord_bridge, discord_bridge, "Causeway", "Chat between Minecraft and Discord"),
     "followers": (icon_followers, followers, "Followers", "Teleport with your pets"),
+    "headpat": (icon_headpat, headpat, "Headpat", "Pat players, dogs, cats and parrots"),
     "hitch": (icon_hitch, hitch, "Hitch", "Use a lead on another player"),
     "ridgeline": (icon_ridgeline, ridgeline, "Ridgeline", "Distant Horizons and Voxy terrain"),
     "timber": (icon_timber, timber, "Timberline", "One chop fells the whole tree"),

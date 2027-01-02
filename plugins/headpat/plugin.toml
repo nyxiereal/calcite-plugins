@@ -1,0 +1,22 @@
+id = "headpat"
+name = "Headpat"
+version = "0.1.0"
+api_version = "1.20"
+capabilities = ["events", "persistence", "virtual", "modded_clients"]
+
+[directory]
+summary = "Crouch and right-click with an empty hand to pat players, dogs, cats and parrots."
+category = "gameplay"
+tags = ["pets", "players", "social", "survival", "multiplayer"]
+homepage = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/headpat"
+source = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/headpat"
+issues = "https://github.com/nyxiereal/calcite-plugins/issues"
+license = "GPL-3.0-only"
+notes = "Pat other players, dogs, cats and parrots. Everyone nearby sees it without a mod. Players who have the PatPat mod see its own animation."
+description_file = "assets/description.md"
+
+[[directory.compatibility]]
+mc_version = "26.4.1"
+protocol = 779
+calcite_version = "1.0.1"
+players = "no_client_install"

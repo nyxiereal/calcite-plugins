@@ -16,6 +16,10 @@ banner = "Causeway: a causeway of basalt columns between two shores, with a spee
 [followers]
 banner = "Followers: a wolf and a cat in front of a portal"
 
+[headpat]
+banner = "Headpat: a hand over a dog, with a cat and a parrot waiting their turn"
+gallery = [["docs/pats.png", "Left: a player without a mod pats a dog. Right: a player with the PatPat mod pats another player"]]
+
 [hitch]
 banner = "Hitch: two hikers hold opposite ends of a lead across a mountain ravine"
 
