@@ -23,7 +23,7 @@ import std.nbt.{Tag}
 import calcite.items.{edit_item}
 import packets.{CHANNEL, HAND, CLEAR, IMPULSE, VERIFY, Packets}
 
-@plugin(id: "touchstone", name: "Touchstone", version: "0.2.1")
+@plugin(id: "touchstone", name: "Touchstone", version: "0.2.2")
 pub struct Touchstone {
     packets: Packets
     feedback: Feedback

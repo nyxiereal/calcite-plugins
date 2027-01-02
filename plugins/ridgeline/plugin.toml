@@ -1,6 +1,6 @@
 id = "ridgeline"
 name = "Ridgeline"
-version = "0.4.0"
+version = "0.5.0"
 api_version = "1.20"
 capabilities = ["modded_clients", "world_write", "events", "files", "persistence", "action_audit", "whole_world"]
 
@@ -12,7 +12,7 @@ homepage = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/ridge
 source = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/ridgeline"
 issues = "https://github.com/nyxiereal/calcite-plugins/issues"
 license = "GPL-3.0-only"
-notes = "Serves Voxy clients through LSS as well as Distant Horizons, keeps sessions when the plugin is replaced after a fault, and serves terrain when players are far apart."
+notes = "Ridgeline shares terrain requests more evenly between players. An optional helper can now prepare Distant Horizons terrain on demand from saved chunks. Ridgeline checks existing files first and resumes after a hot restart. It also retries cache deletions when the file queue fills up. This release uses GPLv3."
 description_file = "assets/description.md"
 
 [[directory.compatibility]]

@@ -1,6 +1,6 @@
 id = "touchstone"
 name = "Touchstone"
-version = "0.2.1"
+version = "0.2.2"
 api_version = "1.20"
 protocol = [779]
 capabilities = ["events", "commands", "persistence", "messaging", "console", "mine_as_player", "world_write", "dynamic_worlds", "raw_packets"]
@@ -13,7 +13,7 @@ homepage = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/touch
 source = "https://github.com/nyxiereal/calcite-plugins/tree/main/plugins/touchstone"
 issues = "https://github.com/nyxiereal/calcite-plugins/issues"
 license = "GPL-3.0-only"
-notes = "Touchstone reopens the Shadow Realm after a hot restart and retries the trip home when a released player has to wait for terrain. It also avoids false alerts from sword sweeps and tree felling plugins. To identify assisted breaks, the dig check can allow one break at the limit before it resumes enforcement."
+notes = "Touchstone skips repeated lookups when it checks entity movement and metadata in busy areas. A hot restart during Shadow Realm setup no longer leaves the cell stuck halfway through construction."
 description_file = "assets/description.md"
 commands = ["/touchstone", "/touchstone player <name>", "/touchstone jail <name> <reason>", "/touchstone reset <name>", "/touchstone alerts"]
 

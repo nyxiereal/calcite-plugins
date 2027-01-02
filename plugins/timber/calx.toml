@@ -1,6 +1,6 @@
 [package]
 name = "timber"
-version = "0.3.0"
+version = "0.3.1"
 allow_unsafe_modules = ["calcite.abi"]
 
 [dependencies]
