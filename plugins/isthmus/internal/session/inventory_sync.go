@@ -1,6 +1,9 @@
 package session
 
 import (
+	"bytes"
+	"encoding/binary"
+	"slices"
 	"time"
 
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/items"
@@ -28,6 +31,13 @@ type inventoryMenu struct {
 	offers          *java.MerchantOffers
 	trades          []java.Trade
 	pending         *pendingCraft
+	cut             int32     // the stonecutter recipe Java was last told to select
+	quiet           time.Time // hide the crafting grid until then, while Java fills and empties it for a recipe
+}
+
+func (m *inventoryMenu) gridSlot(n int) bool {
+	slot, ok := m.bedSlot(n)
+	return ok && (slot.Container == p.ContainerCraftingInput || slot.Container == p.ContainerCraftingOutputPreview)
 }
 
 var playerLayout = items.Player()
@@ -72,7 +82,17 @@ func (i *inventory) set(dst *inventorySlot, s items.Stack, request int32) bool {
 		return false
 	}
 	id := int32(0)
-	if s.Count != 0 {
+	lost := dst.lost
+	if request != 0 || lost != nil && time.Since(lost.at) > time.Second {
+		lost = nil
+	}
+	if request == 0 && lost == nil && dst.request != 0 && dst.stack.Count != 0 {
+		lost = &lostItem{dst.stack, dst.view.StackNetworkID, dst.request, time.Now()}
+	}
+	switch {
+	case s.Count != 0 && lost != nil && equalStack(lost.stack, s):
+		id, request, lost = lost.id, lost.request, nil
+	case s.Count != 0:
 		id = i.next()
 	}
 	// The original Java stack stays intact even if Bedrock cannot show its components.
@@ -85,15 +105,24 @@ func (i *inventory) set(dst *inventorySlot, s items.Stack, request int32) bool {
 		i.send(&packet.ContainerRegistryCleanup{RemovedContainers: []p.FullContainerName{dst.contents.Container}})
 	}
 	// A burst of Q presses uses the original network ID and decreasing counts.
-	var previous [4]int32
+	var previous, recent, cooked [4]int32
+	if request == 0 && s.Count > 0 && dst.stack.Count > 0 && compatible(s, dst.stack) {
+		cooked[0] = dst.view.StackNetworkID
+		copy(cooked[1:], dst.cooked[:])
+	}
 	if s.Count > 0 && s.Count < dst.stack.Count && compatible(s, dst.stack) {
 		previous[0] = dst.view.StackNetworkID
 		copy(previous[1:], dst.previous[:])
 		if request == 0 {
+			recent[0] = dst.view.StackNetworkID
+			copy(recent[1:], dst.recent[:])
 			request = dst.request
 		}
+	} else if request == 0 && durabilityWear(dst.stack, s) {
+		recent[0] = dst.view.StackNetworkID
+		copy(recent[1:], dst.recent[:])
 	}
-	*dst = inventorySlot{stack: s, view: view, request: request, previous: previous}
+	*dst = inventorySlot{stack: s, view: view, request: request, previous: previous, recent: recent, cooked: cooked, lost: lost}
 	if view.Stack.NBTData["bundle_id"] != nil {
 		if stacks, err := i.ctx.BundleContents(s); err == nil {
 			ids := make([]int32, len(stacks))
@@ -110,6 +139,49 @@ func (i *inventory) set(dst *inventorySlot, s items.Stack, request int32) bool {
 }
 func (i *inventory) hand(slot *inventorySlot) bool {
 	return slot == &i.player[36+i.selected] || slot == &i.player[45]
+}
+
+func (s inventorySlot) matchesHeld(reported p.ItemInstance) bool {
+	if s.view.Stack.ItemType != reported.Stack.ItemType {
+		return false
+	}
+	id := reported.StackNetworkID
+	return id == 0 || id == s.view.StackNetworkID || slices.Contains(s.recent[:], id)
+}
+
+func durabilityWear(old, next items.Stack) bool {
+	if old.Count <= 0 || old.Count != next.Count || old.ID != next.ID || !slices.Equal(old.Removed, next.Removed) {
+		return false
+	}
+	var oldDmg, nextDmg uint64
+	ia, ib := 0, 0
+	for {
+		for ia < len(old.Added) && items.ComponentName(old.Added[ia].Type) == "minecraft:damage" {
+			v, n := binary.Uvarint(old.Added[ia].Data)
+			if n <= 0 || n != len(old.Added[ia].Data) {
+				return false
+			}
+			oldDmg = v
+			ia++
+		}
+		for ib < len(next.Added) && items.ComponentName(next.Added[ib].Type) == "minecraft:damage" {
+			v, n := binary.Uvarint(next.Added[ib].Data)
+			if n <= 0 || n != len(next.Added[ib].Data) {
+				return false
+			}
+			nextDmg = v
+			ib++
+		}
+		if ia == len(old.Added) || ib == len(next.Added) {
+			break
+		}
+		if old.Added[ia].Type != next.Added[ib].Type || !bytes.Equal(old.Added[ia].Data, next.Added[ib].Data) {
+			return false
+		}
+		ia++
+		ib++
+	}
+	return ia == len(old.Added) && ib == len(next.Added) && nextDmg > oldDmg
 }
 
 // Java can finish the previous click after Bedrock has already closed the window.
@@ -158,12 +230,13 @@ func (i *inventory) listen() {
 				i.preview(m, slot)
 			}
 		}
+		if i.menu == m && i.ready && !m.opened && m.layout.ContainerType == p.ContainerTypeLectern {
+			i.showMenu()
+		}
 		if changed {
 			i.dispatch(heldChanged{})
 		}
-		if i.ready {
-			i.sync()
-		}
+		i.refreshAt = time.Now()
 	})
 	on(i.session, func(e java.ContainerSlot) {
 		m := i.target(e.ContainerID)
@@ -198,6 +271,10 @@ func (i *inventory) listen() {
 	})
 }
 
+// working says whether Java is still filling the grid for a recipe. The client must not see the steps in between.
+// It gets the whole window once the recipe is done or has failed.
+func (i *inventory) working() bool { return i.menu.pending != nil && i.menu.pending.filled != nil }
+
 func playerIndex(n int32) int {
 	switch {
 	case n < 0 || n > 40:
@@ -224,7 +301,7 @@ func (i *inventory) update(m *inventoryMenu, n int, s items.Stack) {
 	if i.ready && !i.blocked() && m == i.menu && n == 0 && m.layout.ContainerType == p.ContainerTypeLectern {
 		i.lectern()
 	}
-	if i.ready && (m == i.menu || n >= 5 && m == &i.own && n < 46) {
+	if i.ready && !i.working() && (m == i.menu || n >= 5 && m == &i.own && n < 46) {
 		i.sendSlot(m, n)
 	}
 }
@@ -262,7 +339,7 @@ func (i *inventory) sendSlot(m *inventoryMenu, n int) {
 		return
 	}
 	win, index, ok := m.address(n)
-	if !ok {
+	if !ok || !m.quiet.IsZero() && m.gridSlot(n) {
 		return
 	}
 	slot := m.slots[n]
@@ -272,10 +349,33 @@ func (i *inventory) sendSlot(m *inventoryMenu, n int) {
 	}
 }
 
+// Java answers each click of a big craft with the whole window. Send the client only the last one of a burst.
+const refreshQuiet = 10 * time.Millisecond
+
+func (i *inventory) refresh() {
+	if !i.ready || i.working() {
+		return
+	}
+	if !i.refreshAt.IsZero() {
+		i.refreshTicks++
+		if time.Since(i.refreshAt) < refreshQuiet && i.refreshTicks < 3 {
+			return
+		}
+		i.sync()
+	}
+	if len(i.deferred) > 0 && i.menu.pending == nil {
+		i.resume()
+	}
+}
+
+// refreshing says whether Java is in the middle of sending windows.
+func (i *inventory) refreshing() bool { return i.ready && !i.refreshAt.IsZero() && !i.blocked() }
+
 func (i *inventory) sync() {
 	if i.blocked() {
 		return
 	}
+	i.refreshAt, i.refreshTicks = time.Time{}, 0
 	main, armour, off := make([]p.ItemInstance, 36), make([]p.ItemInstance, 4), make([]p.ItemInstance, 1)
 	for n := 5; n <= 45; n++ {
 		win, index, _ := i.own.address(n)

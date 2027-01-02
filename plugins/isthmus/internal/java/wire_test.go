@@ -188,12 +188,13 @@ func TestBlocks(t *testing.T) {
 
 type capture struct {
 	net.Conn
-	data bytes.Buffer
+	data   bytes.Buffer
+	writes int
 }
 
 func (c *capture) SetWriteDeadline(time.Time) error { return nil }
 
-func (c *capture) Write(p []byte) (int, error) { return c.data.Write(p) }
+func (c *capture) Write(p []byte) (int, error) { c.writes++; return c.data.Write(p) }
 
 func (c *capture) Close() error { return nil }
 
@@ -247,8 +248,13 @@ func TestSend(t *testing.T) {
 	if s.Chat(strings.Repeat("x", 257)) == nil || s.Command("foo\nbar") == nil || s.Move(0, &model.Vec3{Y: math.NaN()}, nil, true, false) == nil {
 		t.Fatal("bad input accepted")
 	}
+	out.writes = 0
+	requireOK(t, s.MoveAndEndTick(0, &pos, &rot, true, false))
+	if out.writes != 1 {
+		t.Fatalf("MoveAndEndTick made %d writes, want 1", out.writes)
+	}
 	in := bufio.NewReader(&out.data)
-	for _, expected := range []packet{{30, 3}, {31, 0}, {32, 1}, {33, 2}, {43, 127}, {42, 0, 1, 0}, {43, 0}, {42, 0, 2, 0}, {42, 0, 0, 0}, {42, 0, 6, 0}, {40, 2}, {40, 0}, {13}, {44}, {12, 0}} {
+	for _, expected := range []packet{{30, 3}, {31, 0}, {32, 1}, {33, 2}, {43, 127}, {42, 0, 1, 0}, {43, 0}, {42, 0, 2, 0}, {42, 0, 0, 0}, {42, 0, 6, 0}, {40, 2}, {40, 0}, {13}, {44}, {12, 0}, {31, 1}, {13}} {
 		p, err := readFrame(in, -1)
 		requireOK(t, err)
 		if p[0] >= 30 && p[0] <= 33 {

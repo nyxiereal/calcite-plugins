@@ -195,3 +195,26 @@ func TestSignWrap(t *testing.T) {
 		}
 	}
 }
+
+// The client crashes on a lectern that has a book but doesn't say which.
+func TestLecternBook(t *testing.T) {
+	seen := 0
+	for id := range uint32(len(facts.States)) {
+		a := facts.Actors[lookup(id).actor]
+		if a.Kind != "lectern" {
+			continue
+		}
+		pk := BlockEntityData(model.BlockEntity{Type: uint32(a.Type)}, id, overworld, ActorHooks{})
+		if pk == nil {
+			t.Fatal(id)
+		}
+		_, book := pk.NBTData["book"]
+		if has := a.Props["has_book"] == "true"; book != has || (pk.NBTData["hasBook"] == byte(1)) != has || (pk.NBTData["totalPages"] == int32(0)) == has {
+			t.Fatal(pk.NBTData)
+		}
+		seen++
+	}
+	if seen != 16 {
+		t.Fatal(seen)
+	}
+}

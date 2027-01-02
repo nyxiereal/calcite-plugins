@@ -12,12 +12,11 @@ import (
 func (a *blockActions) listenSounds() {
 	on(a.session, func(e java.GameEvent) {
 		if e.ID == 6 {
-			a.send(&packet.PlaySound{SoundName: "random.orb", Position: eyes(a.pos.Pos), Volume: .5, Pitch: .5, LoopCount: -1})
+			a.send(&packet.PlaySound{SoundName: "random.orb", Position: eyes(a.pos.Pos), Volume: .5, Pitch: .5})
 		}
 	})
 	on(a.session, func(e *packet.ActorEvent) {
-		if e.EntityRuntimeID == self && e.EventType == packet.ActorEventFeed && a.budget > 0 && !a.dead {
-			a.budget--
+		if e.EntityRuntimeID == self && e.EventType == packet.ActorEventFeed && !a.dead && (a.feed == nil || a.feed.Allow()) {
 			a.send(&packet.ActorEvent{EntityRuntimeID: self, EventType: e.EventType, EventData: e.EventData})
 		}
 	})
@@ -50,7 +49,7 @@ func (a *actors) equipmentEvent(v *actor, event byte) bool {
 			totem, _ := a.itemContext().Bedrock(items.Stack{ID: id, Count: 1}, 1)
 			a.send(&packet.InventoryContent{WindowID: p.WindowIDOffHand, Content: []p.ItemInstance{totem}})
 		}
-		a.send(&packet.PlaySound{SoundName: "random.totem", Position: pos, Volume: 1, Pitch: .95 + rand.Float32()*.1, LoopCount: -1}, &packet.ActorEvent{EntityRuntimeID: v.Runtime, EventType: packet.ActorEventTalismanActivate})
+		a.send(&packet.PlaySound{SoundName: "random.totem", Position: pos, Volume: 1, Pitch: .95 + rand.Float32()*.1}, &packet.ActorEvent{EntityRuntimeID: v.Runtime, EventType: packet.ActorEventTalismanActivate})
 		if temporary {
 			a.send(&packet.InventoryContent{WindowID: p.WindowIDOffHand, Content: []p.ItemInstance{a.inventory.player[45].view}})
 		}

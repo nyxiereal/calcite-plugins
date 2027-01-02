@@ -23,6 +23,7 @@ type terrain struct {
 	holdDeath         bool
 	overworld         model.HeightRange
 	replay            map[model.ChunkPos]bool // true if replacing a column already sent
+	pendingBlocks     map[model.BlockPos]uint32
 	order             []model.ChunkPos
 	batches           int
 	pressured         bool
@@ -44,10 +45,12 @@ func init() {
 			}
 		})
 		t.replay = make(map[model.ChunkPos]bool)
+		t.pendingBlocks = make(map[model.BlockPos]uint32)
 		on(s, func(r worldReset) {
 			t.respawnInPlace = r.RespawnInPlace
 			t.respawning, t.holdDeath = false, false
 			t.order = t.order[:0]
+			clear(t.pendingBlocks)
 			if r.RespawnInPlace {
 				return
 			}
@@ -77,18 +80,47 @@ func init() {
 			s.send(&packet.SetSpawnPosition{SpawnType: packet.SpawnTypeWorld, Position: pos, SpawnPosition: pos, Dimension: world.DimensionID(dim)})
 		})
 		on(s, func(e java.Blocks) {
+			// Java repeats unchanged blocks around every click. By the time the client hears that, it may have placed
+			// a block there, and would remove it again. blockActions undoes the predictions that Java refuses.
+			changed := make([]model.BlockChange, 0, len(e.Changes))
 			for _, c := range e.Changes {
 				s.invalidateActor(c)
+				if old, ok := s.block(c.Pos); ok && old == c.State {
+					continue
+				}
 				t.set(c, s.joined.Dimension.MinY)
+				changed = append(changed, c)
 			}
-			e.Changes = s.visibleChanges(e.Changes)
-			if len(e.Changes) == 0 {
+			changes := s.visibleChanges(changed)
+			if len(changes) == 0 {
 				return
 			}
-			if len(e.Changes) == 1 {
-				s.send(s.blockUpdates(e.Changes[0])...)
+			backlogged := s.backlogged()
+			var immediate []model.BlockChange
+			for _, c := range changes {
+				cp := model.ChunkPos{X: c.Pos.X >> 4, Z: c.Pos.Z >> 4}
+				if _, queued := t.replay[cp]; queued {
+					// The queued column already has c.State via t.set and will carry it on send.
+					delete(t.pendingBlocks, c.Pos)
+					continue
+				}
+				if backlogged && len(t.pendingBlocks) < 4096 && !inReach(s.pos.Pos, c.Pos, 8) {
+					if t.pendingBlocks == nil {
+						t.pendingBlocks = make(map[model.BlockPos]uint32)
+					}
+					t.pendingBlocks[c.Pos] = c.State
+					continue
+				}
+				delete(t.pendingBlocks, c.Pos)
+				immediate = append(immediate, c)
+			}
+			if len(immediate) == 0 {
+				return
+			}
+			if len(immediate) == 1 {
+				s.send(s.blockUpdates(immediate[0])...)
 			} else {
-				s.send(world.SectionUpdates(e.Changes, s.joined.Dimension)...)
+				s.send(world.SectionUpdates(immediate, s.joined.Dimension)...)
 			}
 		})
 		on(s, func(e java.ViewCenter) {
@@ -132,6 +164,7 @@ func (t *terrain) centerOn(pos model.ChunkPos) {
 		if !t.inView(p) {
 			delete(t.columns, p)
 			delete(t.replay, p)
+			t.clearPendingBlocks(p)
 		}
 	}
 }
@@ -239,7 +272,7 @@ func (s *session) enterWorld() {
 	for p := range t.columns {
 		t.replay[p] = false
 	}
-	if t.columns[t.center] != nil && !s.bed.Backlogged() {
+	if t.columns[t.center] != nil && !s.backlogged() {
 		s.sendColumn(t.center)
 	}
 }

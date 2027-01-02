@@ -11,11 +11,15 @@ import (
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/world"
 )
 
+// A phone's connection often pauses for a few ticks. Keep flying on the last input, as Java's own client would.
+const driveHold = 20
+
 type driveInput struct {
 	inputs         int
 	yaw, pitch     float32
 	boost, elapsed int32
 	dash, cooldown int
+	boxes          []world.Box
 }
 
 func (a *actors) canDrive(v *actor) bool {
@@ -44,14 +48,26 @@ func (a *actors) canDrive(v *actor) bool {
 	return false
 }
 
-func (a *actors) driveMount(v *actor) {
+func (a *actors) driveMount(v *actor, steer bool) {
 	if !a.canDrive(v) || a.dead || a.remountTicks > 0 || v.teleport {
 		return
 	}
 	pos := v.motion.Position
 	fluid := a.blockName(cellAt(pos))
 	v.ground = supported(pos, v.state.Type.Width, a.block)
-	delta, drag := a.acceleration(v, fluid)
+	var delta mgl32.Vec3
+	drag := mgl32.Vec3{.91, .98, .91}
+	if steer {
+		delta, drag = a.acceleration(v, fluid)
+	} else {
+		if v.ground || fluid == "minecraft:lava" {
+			drag[0] *= .6
+			drag[2] *= .6
+		}
+		if fluid == "minecraft:water" {
+			drag = mgl32.Vec3{.8, .8, .8}
+		}
+	}
 	vel := v.motion.Velocity.Add(delta)
 	for i, n := range vel {
 		vel[i] = min(2, max(-2, n))
@@ -61,7 +77,14 @@ func (a *actors) driveMount(v *actor) {
 	if lava {
 		vel[1] = min(.15, max(0, float32(cellAt(pos).Y)+1-pos[1]))
 	}
-	next, ground := moveMount(v, vel, a.block, flying)
+	if !steer && v.ground && vel.LenSqr() < 1e-6 {
+		v.motion.Velocity = mgl32.Vec3{}
+		return
+	}
+	next, ground, boxes := moveMount(v, vel, a.block, flying, a.drive.boxes[:0])
+	if cap(boxes) <= 256 {
+		a.drive.boxes = boxes[:0]
+	}
 	if !a.insideBorderPoint(float64(next[0]), float64(next[2])) {
 		return
 	}
@@ -195,6 +218,11 @@ func (a *actors) acceleration(v *actor, fluid string) (mgl32.Vec3, mgl32.Vec3) {
 		drag = mgl32.Vec3{.5, .5, .5}
 	}
 	input := mgl32.Vec3{x*cos - z*sin, y, z*cos + x*sin}
+	if fly {
+		// Java scales the keys by the small flying speed before it caps their length, so climbing or strafing
+		// adds to the forward speed.
+		return input.Mul(speed), drag
+	}
 	return input.Mul(speed / max(1, input.Len())), drag
 }
 func viewVector(pitch, yaw float32) mgl32.Vec3 {
@@ -203,11 +231,11 @@ func viewVector(pitch, yaw float32) mgl32.Vec3 {
 }
 
 // Expand the terrain around the player's collision box by the mount's extra width.
-func moveMount(v *actor, delta mgl32.Vec3, block blockAt, flying bool) (mgl32.Vec3, bool) {
+func moveMount(v *actor, delta mgl32.Vec3, block blockAt, flying bool, boxes []world.Box) (mgl32.Vec3, bool, []world.Box) {
 	pos := v.motion.Position
 	for i, n := range pos {
 		if !(n >= -3.2e7 && n <= 3.2e7 && delta[i] >= -2 && delta[i] <= 2) {
-			return pos, v.ground
+			return pos, v.ground, boxes
 		}
 	}
 	end := pos.Add(delta)
@@ -215,7 +243,6 @@ func moveMount(v *actor, delta mgl32.Vec3, block blockAt, flying bool) (mgl32.Ve
 	height := v.state.Type.Height
 	lo := cellAt(mgl32.Vec3{min(pos[0], end[0]) - half, min(pos[1], end[1]) - 1.5, min(pos[2], end[2]) - half})
 	hi := cellAt(mgl32.Vec3{max(pos[0], end[0]) + half, max(pos[1], end[1]) + height + 1, max(pos[2], end[2]) + half})
-	var boxes []world.Box
 	pad := float64(half) - .3
 	for x := lo.X; x <= hi.X; x++ {
 		for z := lo.Z; z <= hi.Z; z++ {
@@ -227,7 +254,7 @@ func moveMount(v *actor, delta mgl32.Vec3, block blockAt, flying bool) (mgl32.Ve
 				}
 				for _, b := range world.CollisionBoxes(id, at) {
 					if len(boxes) >= 2048 {
-						return pos, v.ground
+						return pos, v.ground, boxes
 					}
 					boxes = append(boxes, world.Box{b[0] + float64(x) - pad, b[1] + float64(y), b[2] + float64(z) - pad, b[3] + float64(x) + pad, b[4] + float64(y), b[5] + float64(z) + pad})
 				}
@@ -236,5 +263,5 @@ func moveMount(v *actor, delta mgl32.Vec3, block blockAt, flying bool) (mgl32.Ve
 	}
 	point := func(v mgl32.Vec3) model.Vec3 { return model.Vec3{X: float64(v[0]), Y: float64(v[1]), Z: float64(v[2])} }
 	result := collision.Resolve(point(pos), point(end), collision.Input{Height: float64(height), StepHeight: 1, Fly: flying, Ground: v.ground, Dynamic: boxes}, nil)
-	return vector(result.Pos), result.OnGround
+	return vector(result.Pos), result.OnGround, boxes
 }

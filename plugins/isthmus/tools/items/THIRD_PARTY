@@ -7,7 +7,8 @@ registry, block and brewing data. The Minecraft EULA applies to the server
 and vanilla game data. https://www.minecraft.net/en-us/eula
 
 The generator uses mappings/items.json, mappings/item_data_components.json,
-bedrock/runtime_item_states.26_70.json and creative_items.26_70.json in Geyser.
+bedrock/runtime_item_states.26_70.json, creative_items.26_70.json and
+item_components.26_70.nbt in Geyser.
 The potion, banner, enchantment, firework and inventory slot tables adapt
 Geyser's inventory/item, level/FireworkColor and translator/inventory sources.
 https://github.com/GeyserMC/mappings

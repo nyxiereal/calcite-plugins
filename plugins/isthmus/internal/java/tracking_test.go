@@ -43,7 +43,7 @@ func TestTracking(t *testing.T) {
 	move.HeadYaw = 45
 	check(86, packet{1, 32}, move)
 	check(36, append(packet{1}, make(packet, 38)...), EntityMove{EntityID: 1, Teleport: true})
-	check(129, append(packet{1}, make(packet, 61)...), EntityMove{EntityID: 1, Teleport: true})
+	check(129, append(packet{1}, make(packet, 61)...), EntityMove{EntityID: 1, Teleport: true, Forced: true})
 	check(105, packet{1, 128, 0, 1, 1, 1, 0, 0}, Equipment{1, []EquipmentSlot{{0, items.Stack{}}, {1, items.Stack{ID: 1, Count: 1}}}})
 	check(135, packet{1, 1, 2, 63, 240, 0, 0, 0, 0, 0, 0, 1, 1, 'x', 0, 0, 0, 0, 0, 0, 0, 0, 1}, Attributes{1, []Attribute{{2, 1, []Modifier{{"x", 0, 1}}}}})
 	check(136, packet{1, 2, 3, 4, 5}, MobEffect{1, 2, 3, 4, 5, false})

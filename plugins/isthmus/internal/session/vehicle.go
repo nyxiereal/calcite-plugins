@@ -4,7 +4,9 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"time"
 
+	"github.com/go-gl/mathgl/mgl32"
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/entity"
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/java"
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/model"
@@ -27,6 +29,7 @@ func (a *actors) installVehicles() {
 			v.teleport = true
 			v.moved = true
 			a.dirty[v] = true
+			a.vehicleTeleportAt = time.Now()
 			a.pos.Pos = e.Pos
 		}
 	})
@@ -40,10 +43,11 @@ func (a *actors) installVehicles() {
 			if e.TargetEntityRuntimeID != 0 && e.TargetEntityRuntimeID != v.Runtime {
 				return
 			}
-			if a.uses.Allow() {
+			if a.releaseSneak == 0 && a.dismounts.Allow() {
 				a.forward(a.java.Input(java.PlayerInput{Sneak: true}))
 				a.releaseSneak = 2
-				a.remountTicks = 20
+				a.leavingVehicle = true
+				a.remountTicks = 40
 			}
 		case packet.InteractActionOpenInventory:
 			if a.uses.Allow() {
@@ -60,6 +64,12 @@ func (a *actors) mount() *actor {
 	return nil
 }
 
+// steering says whether the player moves this mount. Java's broadcasts about it are then a moment old, and following them
+// pulls it back. When Java disagrees, it sends a VehicleMove or a teleport.
+func (a *actors) steering(v *actor) bool {
+	return v == a.mount() && (v.state.Type.BoatVariant >= 0 || v.state.Type.PowerMount() && v.state.Saddled || a.canDrive(v)) && len(v.riders) > 0 && v.riders[0] == a.local && v.vehicle == nil
+}
+
 func (a *actors) dismount(v *actor) {
 	if mount := v.vehicle; mount != nil {
 		mount.riders = slices.DeleteFunc(mount.riders, func(r *actor) bool { return r == v })
@@ -74,6 +84,7 @@ func (a *actors) dismount(v *actor) {
 		if v.Runtime == self {
 			a.riding = false
 			a.remountTicks = 0
+			a.vehicleTeleportAt = time.Time{}
 			a.drive = driveInput{}
 			a.jumpLock(false)
 			mount.state.LocalRider = false
@@ -202,9 +213,6 @@ func (a *actors) steer(e blockInput) {
 			a.drive.dash = power
 			a.forward(a.java.StartRidingJump(int32(power)))
 			a.jumpTicks = -1
-		} else if a.jumpTicks < 0 {
-			a.forward(a.java.StopRidingJump())
-			a.jumpTicks = 0
 		}
 	case "minecraft:pig", "minecraft:strider", "minecraft:happy_ghast":
 	default:
@@ -215,7 +223,7 @@ func (a *actors) steer(e blockInput) {
 	id, ok := e.p.ClientPredictedVehicle.Value()
 	a.drive.inputs = 0
 	if !ok {
-		a.drive.inputs = 3
+		a.drive.inputs = driveHold
 	}
 	a.drive.yaw = e.p.Yaw
 	a.drive.pitch = e.p.Pitch
@@ -230,9 +238,12 @@ func (a *actors) steer(e blockInput) {
 	xyz := e.p.Position
 	xyz[1] -= v.state.Type.Offset
 	if xyz.Sub(v.motion.Position).LenSqr() > 64 {
-		v.teleport = true
-		v.moved = true
-		a.dirty[v] = true
+		if time.Since(a.vehicleTeleportAt) >= time.Second {
+			a.vehicleTeleportAt = time.Now()
+			v.teleport = true
+			v.moved = true
+			a.dirty[v] = true
+		}
 		return
 	}
 	pos := model.Vec3{X: float64(xyz[0]), Y: float64(xyz[1]), Z: float64(xyz[2])}
@@ -264,9 +275,15 @@ func (a *actors) vehicleTick() {
 	v := a.mount()
 	if v != nil {
 		a.jumpLock(v.state.LockJump())
+		if a.jumpTicks < 0 {
+			a.forward(a.java.StopRidingJump())
+			a.jumpTicks = 0
+		}
 		if a.drive.inputs > 0 {
 			a.drive.inputs--
-			a.driveMount(v)
+			a.driveMount(v, true)
+		} else if v.state.Type.Java != "minecraft:happy_ghast" && (!v.ground || v.motion.Velocity != (mgl32.Vec3{})) {
+			a.driveMount(v, false)
 		}
 		if a.remountTicks > 0 {
 			a.remountTicks--
@@ -280,11 +297,18 @@ func (a *actors) vehicleTick() {
 		}
 	}
 	a.rowTick = !a.rowTick
-	if a.rowTick {
+	if a.rowTick && !a.backlogged() {
 		for boat := range a.boats {
 			if boat.visible && boat != v && boat.state.Row() {
-				boat.metadata = true
-				a.dirty[boat] = true
+				left, right := boat.state.RowTimes()
+				a.send(&packet.SetActorData{EntityRuntimeID: boat.Runtime, EntityMetadata: p.EntityMetadata{
+					p.EntityDataKeyRowTimeLeft:  left,
+					p.EntityDataKeyRowTimeRight: right,
+				}})
+				if boat.sent != nil {
+					boat.sent[p.EntityDataKeyRowTimeLeft] = left
+					boat.sent[p.EntityDataKeyRowTimeRight] = right
+				}
 			}
 		}
 	}

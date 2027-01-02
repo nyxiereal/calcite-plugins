@@ -226,9 +226,18 @@ func (h ActorHooks) items(n, tag compound, a data.Actor) {
 		put(n, "item", tag["item"])
 	case "lectern":
 		book := put(n, "book", tag["Book"])
-		n["hasBook"] = flag(a.Props["has_book"] == "true" || len(book) > 0)
+		held := len(book) > 0
+		if !held && a.Props["has_book"] == "true" {
+			// Java never says which book it is until someone opens it, and the client crashes if hasBook has no book.
+			n["book"] = compound{"Name": "minecraft:writable_book", "Count": byte(1), "Damage": int16(0)}
+			held = true
+		}
+		n["hasBook"] = flag(held)
 		n["page"] = max(int32(0), integer(tag["Page"])/2)
 		n["totalPages"] = int32(len(list(obj(book["tag"])["pages"])))
+		if held {
+			n["totalPages"] = max(int32(1), n["totalPages"].(int32))
+		}
 	case "brushable_block":
 		dir := integer(tag["hit_direction"])
 		if tag["hit_direction"] != nil && dir >= 0 && dir <= 5 && h.Item != nil {

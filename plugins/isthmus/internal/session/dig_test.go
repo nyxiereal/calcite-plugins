@@ -4,6 +4,8 @@ import (
 	"math"
 	"testing"
 
+	"github.com/go-gl/mathgl/mgl32"
+	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/items"
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/java"
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/model"
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/world"
@@ -15,6 +17,7 @@ func testBlocks() *blockActions {
 	s := &session{}
 	s.joined.Dimension = model.Dimension{Height: 16}
 	s.inventory = &inventory{session: s}
+	s.inventory.menu = &s.inventory.own
 	col := &model.Column{Sections: []model.Section{{}}}
 	s.terrain.columns = map[model.ChunkPos]*model.Column{{}: col}
 	s.pos.Pos = model.Vec3{X: .5, Y: 1, Z: .5}
@@ -166,5 +169,109 @@ func TestPredictedDigWaitsForFullProgress(t *testing.T) {
 	a.action(p.PlayerActionAbortBreak, bedPos(second), -1)
 	if a.dig != nil || len(restored) != 2 || restored[1] != bedPos(second) {
 		t.Fatalf("abort restored %v", restored)
+	}
+}
+
+func TestBurstBudgetsAndChainedDigAndBridge(t *testing.T) {
+	a := testBlocks()
+	a.java = new(java.Client)
+	a.writePacket = func(packet.Packet) error { return nil }
+	stone, _ := world.DefaultState("minecraft:stone")
+	a.terrain.set(model.BlockChange{Pos: model.BlockPos{X: 1}, State: stone}, 0)
+	a.terrain.set(model.BlockChange{Pos: model.BlockPos{X: 2}, State: stone}, 0)
+
+	// No-op ContinueDestroyBlock heartbeats must not consume budget.
+	a.action(p.PlayerActionStartBreak, p.BlockPos{0, 0, 0}, 1)
+	before := a.budget
+	for range 20 {
+		a.action(p.PlayerActionContinueDestroyBlock, p.BlockPos{0, 0, 0}, 1)
+	}
+	if a.budget != before {
+		t.Fatalf("heartbeats drained budget: %d -> %d", before, a.budget)
+	}
+
+	// Stop and abort actions succeed even with budget == 0, and do not forward when inactive.
+	a.budget = 0
+	a.using = activeUse{item: 1}
+	seqBefore := a.seq
+	a.action(p.PlayerActionStopItemUseOn, p.BlockPos{}, 0)
+	if a.using.item != 0 || a.seq != seqBefore+1 {
+		t.Fatalf("stop item use failed with zero budget: using=%+v seq=%d", a.using, a.seq)
+	}
+	// Repeating StopItemUseOn when idle must not forward.
+	a.action(p.PlayerActionStopItemUseOn, p.BlockPos{}, 0)
+	if a.seq != seqBefore+1 {
+		t.Fatal("idle StopItemUseOn forwarded to Java")
+	}
+	// AbortBreak works with budget == 0, and repeats do not forward.
+	a.action(p.PlayerActionAbortBreak, p.BlockPos{0, 0, 0}, -1)
+	if a.dig != nil || a.seq != seqBefore+2 {
+		t.Fatalf("abort failed with zero budget: dig=%+v seq=%d", a.dig, a.seq)
+	}
+	a.action(p.PlayerActionAbortBreak, p.BlockPos{0, 0, 0}, -1)
+	if a.seq != seqBefore+2 {
+		t.Fatal("idle AbortBreak forwarded to Java")
+	}
+
+	// Chained 3-block predicted digs complete in order.
+	a.budget = actionBudgetCap
+	a.action(p.PlayerActionStartBreak, p.BlockPos{0, 0, 0}, 1)
+	a.action(p.PlayerActionPredictDestroyBlock, p.BlockPos{0, 0, 0}, 1)
+	a.action(p.PlayerActionContinueDestroyBlock, p.BlockPos{1, 0, 0}, 1)
+	a.action(p.PlayerActionPredictDestroyBlock, p.BlockPos{1, 0, 0}, 1)
+	a.action(p.PlayerActionContinueDestroyBlock, p.BlockPos{2, 0, 0}, 1)
+	a.action(p.PlayerActionPredictDestroyBlock, p.BlockPos{2, 0, 0}, 1)
+	if len(a.queuedDigs) != 2 {
+		t.Fatalf("expected 2 queued digs, got %d", len(a.queuedDigs))
+	}
+	for range 500 {
+		a.mineTick()
+	}
+	if a.predictions[model.BlockPos{X: 0}] == 0 || a.predictions[model.BlockPos{X: 1}] == 0 || a.predictions[model.BlockPos{X: 2}] == 0 {
+		t.Fatalf("chained digs did not finish: %v", a.predictions)
+	}
+
+	// Chained bridge placements survive >250ms RTT (8 ticks) and still check support/item.
+	a = testBlocks()
+	a.java = new(java.Client)
+	a.writePacket = func(packet.Packet) error { return nil }
+	stoneItem, _ := items.JavaID("minecraft:stone")
+	a.inventory.set(&a.inventory.player[36], items.Stack{ID: stoneItem, Count: 64}, 0)
+	a.predictions[model.BlockPos{X: 1}] = 1
+	click := func(x int32) {
+		a.clientTick += 4
+		a.use(p.UseItemTransactionData{
+			ActionType: p.UseItemActionClickBlock, BlockPosition: p.BlockPos{x, 0, 0}, BlockFace: 5,
+			HeldItem: a.inventory.player[36].view, ClickedPosition: mgl32.Vec3{1, .5, .5},
+			ClientPrediction: p.ClientPredictionSuccess,
+		}, model.Rotation{})
+	}
+	click(1)
+	click(2)
+	if len(a.bridges) != 2 {
+		t.Fatalf("expected 2 queued bridge placements, got %d", len(a.bridges))
+	}
+	for range 8 {
+		a.clock++
+		a.continueBridge()
+	}
+	if len(a.bridges) != 2 {
+		t.Fatalf("bridge expired before 400ms RTT: %d", len(a.bridges))
+	}
+	// Confirm first support block; bridge[0] fires and predicts {2,0,0}, bridge[1] waits.
+	delete(a.predictions, model.BlockPos{X: 1})
+	a.terrain.set(model.BlockChange{Pos: model.BlockPos{X: 1}, State: stone}, 0)
+	a.clock++
+	a.continueBridge()
+	if len(a.bridges) != 1 || a.predictions[model.BlockPos{X: 2}] == 0 {
+		t.Fatalf("first chained bridge did not fire: bridges=%d preds=%v", len(a.bridges), a.predictions)
+	}
+	// Confirm second support block; bridge[1] fires and predicts {3,0,0}.
+	delete(a.predictions, model.BlockPos{X: 2})
+	a.terrain.set(model.BlockChange{Pos: model.BlockPos{X: 2}, State: stone}, 0)
+	a.clock++
+	a.continueBridge()
+	if len(a.bridges) != 0 || a.predictions[model.BlockPos{X: 3}] == 0 {
+		t.Fatalf("second chained bridge did not fire: bridges=%d preds=%v", len(a.bridges), a.predictions)
 	}
 }

@@ -194,16 +194,20 @@ func (m *movingBlocks) advance(tick) {
 			continue
 		}
 		a.step++
-		if a.step == 1 {
-			for _, c := range a.blocks {
-				dst, _ := m.block(adjacent(c.Pos, a.travel()))
-				if budget > 0 && world.Info(dst).Name == "minecraft:moving_piston" {
-					m.send(a.moved(c))
-					budget--
+		if !m.backlogged() {
+			if a.step == 1 {
+				for _, c := range a.blocks {
+					dst, _ := m.block(adjacent(c.Pos, a.travel()))
+					if budget > 0 && world.Info(dst).Name == "minecraft:moving_piston" {
+						m.send(a.moved(c))
+						budget--
+					}
 				}
 			}
+			m.send(a.arm())
+		} else if a.step >= 3 {
+			m.send(a.arm())
 		}
-		m.send(a.arm())
 		if a.step >= 3 {
 			delete(m.arms, pos)
 		}

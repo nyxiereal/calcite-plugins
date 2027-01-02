@@ -3,6 +3,7 @@ package session
 import (
 	"math"
 	"strings"
+	"time"
 
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/java"
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/model"
@@ -39,11 +40,12 @@ func (m *movement) usedBlock(e blockUsed) {
 func (m *movement) correctPosition(p java.Position) {
 	bed := m.pendingBed
 	m.pendingBed = nil
-	m.teleport = false
+	m.lastAuth = authSnap{}
+	m.setTeleport(false)
 	// finishSpawn sends this position in respawn mode when the ground is available.
 	if m.respawnPending || m.terrain.respawnInPlace {
 		m.respawnPending = false
-		m.teleport = true
+		m.setTeleport(true)
 		return
 	}
 	// Java has already acknowledged the teleport. Forwarding it wakes or dismounts Bedrock.
@@ -72,8 +74,11 @@ func (m *movement) destination() java.Position {
 }
 
 func (m *movement) sendTeleport() {
-	m.teleport = true
+	m.setTeleport(true)
+	m.teleportAt = time.Now()
 	m.rejected = 0
+	m.lateAcks = 0
+	m.lastAuth = authSnap{}
 	m.lift = m.teleportLift(m.pos.Pos)
 	m.send(movePlayer(self, m.destination(), m.pos.Rotation.Yaw, true, m.grounded))
 	m.sendVelocity()

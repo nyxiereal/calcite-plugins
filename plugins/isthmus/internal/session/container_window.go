@@ -27,6 +27,14 @@ func (i *inventory) blocked() bool {
 	return i.closing != nil || i.menu.id != 0 && !i.menu.opened
 }
 
+// A click sent before the client saw a window open arrives when Java already shows it. Java would answer
+// by closing that window and opening it again. The time limit keeps clicks working if a window got lost.
+const windowSettle = 2 * time.Second
+
+func (i *inventory) settling() bool {
+	return (i.menu.opened || i.blocked()) && time.Since(i.changed) < windowSettle
+}
+
 func (i *inventory) clientClose(e *packet.ContainerClose) {
 	i.send(e)
 	m := i.menu
@@ -97,6 +105,7 @@ func (i *inventory) displayMenu() {
 	m := i.menu
 	i.dispatch(inventoryOpening{})
 	m.opened = true
+	i.changed = time.Now()
 	switch m.layout.ContainerType {
 	case p.ContainerTypeTrade:
 		if m.offers != nil {
@@ -109,6 +118,9 @@ func (i *inventory) displayMenu() {
 	case 255:
 		i.send(&packet.ContainerOpen{ContainerType: 255, ContainerEntityUniqueID: self})
 	default:
+		if m.layout.ContainerType == p.ContainerTypeLectern {
+			i.lectern()
+		}
 		i.send(&packet.ContainerOpen{WindowID: m.window, ContainerType: m.layout.ContainerType, ContainerPosition: m.holder, ContainerEntityUniqueID: -1})
 	}
 	if m.content || m == &i.own {

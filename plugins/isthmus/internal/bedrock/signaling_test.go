@@ -296,6 +296,9 @@ func TestSpawnTimeout(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("missing spawn acknowledgement did not close the connection")
 	}
+	if err := p.Cause(); err == nil || !strings.Contains(err.Error(), "finish loading") {
+		t.Fatal(err)
+	}
 }
 
 func TestPersistentIdentity(t *testing.T) {

@@ -91,5 +91,6 @@ func (s Sound) Play(pos mgl32.Vec3, volume, pitch float32) *packet.PlaySound {
 	if !valid(pos) || s.Bedrock == "" || len(s.Bedrock) > 256 || !(volume >= 0 && volume <= 1024 && pitch >= 0 && pitch <= 32) {
 		return nil
 	}
-	return &packet.PlaySound{SoundName: s.Bedrock, Position: pos, Volume: volume, Pitch: pitch, LoopCount: -1}
+	// Leave LoopCount at 0 in every PlaySound. The client repeats a sound forever at -1.
+	return &packet.PlaySound{SoundName: s.Bedrock, Position: pos, Volume: volume, Pitch: pitch}
 }

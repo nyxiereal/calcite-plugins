@@ -9,7 +9,6 @@ import (
 	p "github.com/sandertv/gophertunnel/minecraft/protocol"
 	"github.com/sandertv/gophertunnel/minecraft/protocol/packet"
 	"math"
-	"strconv"
 	"strings"
 )
 
@@ -306,9 +305,6 @@ func (s *State) Snapshot(c Context) Snapshot {
 			v.LeftHanded = s.integer("PLAYER_MAIN_HAND") == 0
 		}
 		v.SkinParts = byte(s.integer("PLAYER_MODE_CUSTOMISATION"))
-		if score, ok := s.data["SCORE"].(int32); ok {
-			m[p.EntityDataKeyScore] = strconv.Itoa(int(score))
-		}
 		for i, k := range [...]string{"SHOULDER_PARROT_LEFT", "SHOULDER_PARROT_RIGHT"} {
 			if a, ok := s.data[k].(int32); ok {
 				v.ShoulderParrots[i] = a

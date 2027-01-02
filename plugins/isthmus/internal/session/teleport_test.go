@@ -3,6 +3,7 @@ package session
 import (
 	"math"
 	"testing"
+	"time"
 
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/entity"
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/java"
@@ -72,6 +73,9 @@ func TestTeleportResend(t *testing.T) {
 		m.correctPosition(m.pos)
 		pk := &packet.PlayerAuthInput{InputData: protocol.NewInputFlags(packet.InputFlagCount)}
 		for i := range 20 {
+			if i == 19 {
+				m.teleportAt = time.Now().Add(-time.Second)
+			}
 			if _, ok := checkedPosition(&m, pk); ok {
 				t.Fatal("accepted stale position")
 			}

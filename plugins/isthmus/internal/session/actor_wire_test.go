@@ -141,3 +141,21 @@ func TestPotWobble(t *testing.T) {
 		}
 	}
 }
+
+func TestPostponedBlockArrivesBeforeItsText(t *testing.T) {
+	s := testBlocks().session
+	state, _ := world.DefaultState("minecraft:oak_sign")
+	s.terrain.set(model.BlockChange{State: state}, 0)
+	s.terrain.pendingBlocks = map[model.BlockPos]uint32{{}: state}
+	var sent []packet.Packet
+	rules := bedrockRules{t: t}
+	s.writePacket = func(pk packet.Packet) error { rules.check(pk); sent = append(sent, pk); return nil }
+	s.updateActor(java.BlockEntityUpdate{Entity: model.BlockEntity{Type: 7, NBT: []byte{10, 0}}})
+	if len(sent) < 2 || len(s.terrain.pendingBlocks) != 0 {
+		t.Fatal(sent)
+	}
+	block, ok := sent[0].(*packet.UpdateBlock)
+	if _, text := sent[len(sent)-1].(*packet.BlockActorData); !ok || !text || block.NewBlockRuntimeID != world.NetworkID(state) {
+		t.Fatal(sent)
+	}
+}

@@ -13,7 +13,9 @@ trap 'rm -rf "$tmp"' EXIT
   for input in mappings/{items,item_data_components}.json bedrock/{runtime_item_states,creative_items}.26_70.json; do
     unzip -p "$geyser" "$input" > "${input##*/}"
   done
+  unzip -p "$geyser" bedrock/item_components.26_70.nbt > components.nbt
   "$java" -Xmx1G -DbundlerMainClass=net.minecraft.data.Main -jar "$server" --reports
 )
 go run ./tools/items "$tmp"
+cp "$tmp/components.nbt" internal/items/components.nbt
 ITEM_DEFAULTS="$tmp/item_data_components.json" go test -count=1 -v ./tools/items

@@ -3,6 +3,7 @@ package session
 import (
 	"errors"
 	"slices"
+	"time"
 
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/items"
 	p "github.com/sandertv/gophertunnel/minecraft/protocol"
@@ -19,8 +20,9 @@ type inventoryRequest struct {
 	before        bool
 	command       func() error
 	wait          *pendingCraft
-	placements    int
+	touched       map[int]items.Stack // slots that changed while the request waited
 	consumed      map[int]int32
+	consuming     map[int]int32
 }
 
 func (i *inventory) plan(id int32) *inventoryRequest {
@@ -53,11 +55,33 @@ func (r *inventoryRequest) resolve(ref p.StackRequestSlotInfo) int {
 	}
 	current := r.menu.slots[n]
 	id := ref.StackNetworkID
-	if id != current.view.StackNetworkID && !(id < 0 && (id == current.request || id == r.id && !equalStack(current.stack, r.slots[n]))) {
+	// A furnace changes its own slots. The client can't have seen the newest count yet.
+	cooked := id > 0 && cooking(slot.Container) && slices.Contains(current.cooked[:], id)
+	if id != current.view.StackNetworkID && !cooked && !(id < 0 && (id == current.request || id == r.id && (r.consuming[n] > 0 || !equalStack(current.stack, r.slots[n])))) {
 		return -1
 	}
 	r.refs[n] = slot
 	return n
+}
+
+func cooking(container byte) bool {
+	switch container {
+	case p.ContainerFurnaceIngredient, p.ContainerFurnaceFuel, p.ContainerFurnaceResult, p.ContainerSmokerIngredient, p.ContainerBlastFurnaceIngredient, p.ContainerBrewingStandFuel:
+		return true
+	}
+	return false
+}
+
+// cookedCount adjusts an amount to what the furnace holds by now. The client meant the whole stack it saw.
+func (r *inventoryRequest) cookedCount(ref p.StackRequestSlotInfo, n int, count int32) int32 {
+	have := r.slots[n].Count
+	if ref.StackNetworkID == r.menu.slots[n].view.StackNetworkID || !cooking(ref.Container.ContainerID) {
+		return count
+	}
+	if ref.Container.ContainerID == p.ContainerFurnaceResult && count != (have+1)/2 {
+		return have // Java can't leave part of the output behind.
+	}
+	return min(count, have)
 }
 
 func (i *inventory) requests(batch []p.ItemStackRequest) {
@@ -66,6 +90,11 @@ func (i *inventory) requests(batch []p.ItemStackRequest) {
 		return
 	}
 	if len(batch) == 0 {
+		return
+	}
+	if (i.menu.pending != nil || i.refreshing()) && len(i.deferred)+len(batch) <= 64 {
+		// The client doesn't wait for one recipe before it asks for the next. Don't plan from a half-told window either.
+		i.deferred = append(i.deferred, batch...)
 		return
 	}
 	reply := &packet.ItemStackResponse{}
@@ -223,13 +252,21 @@ func (r *inventoryRequest) splitFurnace(actions []p.StackRequestAction) bool {
 		}
 		count += int32(amount)
 	}
+	extra := r.cookedCount(src, n, count) - count
+	if extra < 0 {
+		return false
+	}
+	count += extra
 	if count != r.slots[n].Count && count != (r.slots[n].Count+1)/2 || !r.take(n, count) {
 		return false
 	}
-	for _, a := range actions {
+	for j, a := range actions {
 		from, to, amount, _ := transferAction(a)
-		dest := r.resolve(to)
-		if r.resolve(from) != n || dest < 0 || dest == r.clickPlan.cursor() || !r.place(dest, int32(amount)) {
+		dest, part := r.resolve(to), int32(amount)
+		if j == len(actions)-1 {
+			part += extra
+		}
+		if r.resolve(from) != n || dest < 0 || dest == r.clickPlan.cursor() || !r.place(dest, part) {
 			return false
 		}
 	}
@@ -274,21 +311,17 @@ func (r *inventoryRequest) transfer(src, dest p.StackRequestSlotInfo, count int3
 		return true
 	}
 	from := r.resolve(src)
-	return from >= 0 && r.move(from, to, count)
+	return from >= 0 && r.move(from, to, r.cookedCount(src, from, count))
 }
 
 func (r *inventoryRequest) commit(response *p.ItemStackResponse) bool {
-	if len(r.clicks)+r.placements > r.budget || r.creativeStack.PreviewOnly() {
+	if len(r.clicks) > r.budget || r.creativeStack.PreviewOnly() {
 		return false
 	}
-	r.budget -= len(r.clicks) + r.placements
+	r.budget -= len(r.clicks)
 	send := func(err error) bool { r.forward(err); return err == nil }
 	if r.command != nil && !send(r.command()) {
 		return false
-	}
-	if r.wait != nil {
-		r.menu.pending = r.wait
-		return true
 	}
 	if r.before && !send(r.java.CreativeSlot(int16(r.creativeSlot), r.creativeStack)) {
 		return false
@@ -302,13 +335,23 @@ func (r *inventoryRequest) commit(response *p.ItemStackResponse) bool {
 	if !r.before && r.creativeSlot >= 0 && !send(r.java.CreativeSlot(int16(r.creativeSlot), r.creativeStack)) {
 		return false
 	}
+	if r.wait != nil {
+		r.menu.pending = r.wait
+		if len(r.clicks) > 0 {
+			r.menu.quiet = time.Now().Add(time.Second)
+		}
+		for n, s := range r.wait.filled {
+			r.set(r.menu.slots[n], s, r.id)
+		}
+		return true
+	}
 	for n := range r.consumed {
 		r.menu.slots[n].request = r.id
 	}
 	changed := false
 	for n, s := range r.slots {
 		slot := r.menu.slots[n]
-		if !r.set(slot, s, r.id) {
+		if _, touched := r.touched[n]; !r.set(slot, s, r.id) && (!touched || r.menu.gridSlot(n)) {
 			continue
 		}
 		changed = changed || r.hand(slot)

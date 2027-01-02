@@ -8,8 +8,12 @@ import (
 )
 
 type spectatorView struct {
-	target *actor
-	mode   int
+	target    *actor
+	mode      int
+	sent      bool
+	lastPos   mgl32.Vec3
+	lastPitch float32
+	lastYaw   float32
 }
 
 const spectatorPreset = 6
@@ -91,6 +95,13 @@ func (a *actors) cameraTick() {
 			pitch, yaw = -pitch, yaw+180
 		}
 	}
+	if a.hardBacklogged() {
+		return
+	}
+	if a.camera.sent && a.camera.lastPos == pos && a.camera.lastPitch == pitch && a.camera.lastYaw == yaw {
+		return
+	}
+	a.camera.sent, a.camera.lastPos, a.camera.lastPitch, a.camera.lastYaw = true, pos, pitch, yaw
 	set := p.CameraInstructionSet{Preset: spectatorPreset, Position: p.Option(pos), Rotation: p.Option(mgl32.Vec2{pitch, yaw}), Ease: p.Option(p.CameraEase{Type: p.EasingTypeLinear, Duration: .15})}
 	a.send(&packet.CameraInstruction{Set: p.Option(set), RemoveTarget: p.Option(true)})
 }

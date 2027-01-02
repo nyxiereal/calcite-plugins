@@ -157,7 +157,7 @@ func init() {
 
 // Moving markers on a wall of maps must not delay pictures the player has not seen yet.
 func (m *mapCache) flush() {
-	if m.bed.Backlogged() {
+	if m.backlogged() {
 		return
 	}
 	for _, picture := range []bool{true, false} {

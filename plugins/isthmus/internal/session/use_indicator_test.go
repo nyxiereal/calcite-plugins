@@ -160,3 +160,20 @@ func TestActionBarIndicatorAfterTitleReset(t *testing.T) {
 		t.Fatal(titles)
 	}
 }
+
+func TestIndicatorSkipsUnchangedBar(t *testing.T) {
+	s := &session{ready: true}
+	u := ui{forms: forms{session: s}, charge: attackIndicator{active: true, speed: 1, mode: 1, lastBar: -1, times: defaultTitleTimes()}}
+	var titles []*packet.SetTitle
+	s.writePacket = func(pk packet.Packet) error {
+		titles = append(titles, pk.(*packet.SetTitle))
+		return nil
+	}
+	for range 22 {
+		u.drawIndicator()
+	}
+	// 20 ticks at speed 1 yields 10 distinct bars (0..9) + 1 final clear = 11 packets instead of 21.
+	if len(titles) != 11 {
+		t.Fatalf("expected 11 packets (10 bars + clear), got %d", len(titles))
+	}
+}

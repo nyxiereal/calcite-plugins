@@ -46,6 +46,36 @@ func init() {
 	})
 }
 
+// squeeze drops spare spaces outside quotes. A phone keyboard adds one after each word it completes, and Java takes
+// a space at the end for the start of another argument.
+func squeeze(s string) string {
+	var out strings.Builder
+	var quote rune
+	space, escaped := false, false
+	for _, r := range s {
+		if quote == 0 && r == ' ' {
+			space = true
+			continue
+		}
+		if space && out.Len() > 0 && out.String() != "/" {
+			out.WriteByte(' ')
+		}
+		space = false
+		switch {
+		case escaped:
+			escaped = false
+		case quote != 0 && r == '\\':
+			escaped = true
+		case r == quote:
+			quote = 0
+		case quote == 0 && r == '"':
+			quote = r
+		}
+		out.WriteRune(r)
+	}
+	return out.String()
+}
+
 func (c chat) input(text string, command bool) {
 	if !c.limit.Allow() || !utf8.ValidString(text) || strings.TrimSpace(strings.TrimPrefix(text, "/")) == "" || strings.IndexFunc(text, func(r rune) bool { return r == '§' || unicode.IsControl(r) }) != -1 {
 		return
@@ -57,7 +87,7 @@ func (c chat) input(text string, command bool) {
 				c.dispatch(localCommand(strings.ToLower(strings.Join(parts[1:], " "))))
 				return
 			}
-			c.forward(c.java.Command(text))
+			c.forward(c.java.Command(squeeze(text)))
 		}
 		return
 	}

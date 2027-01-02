@@ -25,6 +25,7 @@ var transitions = [...][2]int{
 	{packet.InputFlagStartCrawling, packet.InputFlagStopCrawling},
 	{packet.InputFlagStartFlying, packet.InputFlagStopFlying},
 	{packet.InputFlagStartGliding, packet.InputFlagStopGliding},
+	{packet.InputFlagStartSprinting, packet.InputFlagStopSprinting},
 }
 
 // A client sends these edges only once. Keep the latest one when skipping
@@ -50,6 +51,8 @@ func (s *session) mergeFlags(p *packet.PlayerAuthInput, deliver bool) {
 	}
 }
 
+type sprintChanged struct{}
+
 type movement struct {
 	border                 java.Border
 	borderStart            time.Time
@@ -62,8 +65,16 @@ type movement struct {
 	inputMode                  uint32
 	lastTick                   uint64
 	rejected                   int
+	teleportAt                 time.Time
 	lift                       float64
 	insideScaffold             bool
+}
+
+func (m *movement) setTeleport(v bool) {
+	m.teleport = v
+	if m.session != nil {
+		m.teleportPending = v
+	}
 }
 
 func init() {
@@ -135,7 +146,7 @@ func (m *movement) confirmTeleport(p *packet.PlayerAuthInput, target *java.Posit
 		}
 		if math.Abs(float64(d[0])) >= tolerance || math.Abs(float64(d[1])) >= tolerance || math.Abs(float64(d[2])) >= tolerance {
 			m.rejected++
-			if m.rejected >= 20 {
+			if m.rejected >= 20 && (m.teleportAt.IsZero() || time.Since(m.teleportAt) >= time.Second) {
 				m.sendTeleport()
 			}
 			return false
@@ -145,7 +156,7 @@ func (m *movement) confirmTeleport(p *packet.PlayerAuthInput, target *java.Posit
 			m.grounded = true
 		}
 	}
-	m.teleport = false
+	m.setTeleport(false)
 	return true
 }
 
@@ -164,6 +175,10 @@ func (m *movement) sneak(p *packet.PlayerAuthInput) bool {
 func (m *movement) accept(p *packet.PlayerAuthInput) {
 	target, ok := m.position(p)
 	if !ok {
+		if !m.dead {
+			m.mergeFlags(p, false)
+		}
+		m.staleInput(p)
 		return
 	}
 	f := p.InputData.Load
@@ -180,6 +195,18 @@ func (m *movement) accept(p *packet.PlayerAuthInput) {
 	if f(packet.InputFlagStopSwimming) {
 		m.swim = false
 	}
+	// Only the edges say whether the player runs. SprintDown and Sprinting follow the button, which a controller
+	// player lets go of while running.
+	running := m.sprinting
+	if f(packet.InputFlagStartSprinting) {
+		m.sprinting = true
+	}
+	if f(packet.InputFlagStopSprinting) {
+		m.sprinting = false
+	}
+	if m.sprinting != running {
+		m.dispatch(sprintChanged{})
+	}
 	feet := model.BlockPos{X: int32(math.Floor(m.pos.Pos.X)), Y: int32(math.Floor(m.pos.Pos.Y)), Z: int32(math.Floor(m.pos.Pos.Z))}
 	id, _ := m.block(feet)
 	standingIn := world.Info(id).Name
@@ -190,19 +217,23 @@ func (m *movement) accept(p *packet.PlayerAuthInput) {
 		Forward: f(packet.InputFlagUp) || z > 0.01, Backward: f(packet.InputFlagDown) || z < -0.01,
 		Left: f(packet.InputFlagLeft) || x > 0.01, Right: f(packet.InputFlagRight) || x < -0.01,
 		Sneak:  m.sneak(p),
-		Sprint: (m.swim || f(packet.InputFlagSprintDown) || f(packet.InputFlagSprinting) || f(packet.InputFlagStartSprinting)) && !f(packet.InputFlagStopSprinting),
+		Sprint: m.swim || m.sprinting,
 		Jump:   f(packet.InputFlagJumpDown) || f(packet.InputFlagAutoJumpingInWater) || f(packet.InputFlagJumping) || f(packet.InputFlagStartJumping) || f(packet.InputFlagJumpCurrentRaw) || f(packet.InputFlagAscend),
 	}
 	if m.forceInput || input != m.input {
 		m.forceInput = false
-		m.forward(m.java.Input(input))
 		m.input = input
+		// Java needs the sneak key held to dismount. It must not stick to the player's own state.
+		held := input
+		held.Sneak = held.Sneak || m.leavingVehicle
+		m.forward(m.java.Input(held))
 	}
 	if m.gliding && f(packet.InputFlagStartGliding) && !f(packet.InputFlagStopGliding) {
 		m.forward(m.java.StartGliding())
 	}
 	// A stale position can still carry the only release of a held key.
 	if !m.confirmTeleport(p, &target) {
+		m.staleInput(p)
 		return
 	}
 	m.scaffolding(feet)
@@ -227,6 +258,12 @@ func (m *movement) accept(p *packet.PlayerAuthInput) {
 	}
 	m.forward(m.java.MoveAndEndTick(target.Sequence, pos, &target.Rotation, m.grounded, wall))
 	m.pos = target
+	m.movedThisInput = true
+	if !m.teleport && !m.riding {
+		m.lastAuth = snapshotAuth(p)
+	} else {
+		m.lastAuth = authSnap{}
+	}
 }
 
 func climbable(name string) bool {

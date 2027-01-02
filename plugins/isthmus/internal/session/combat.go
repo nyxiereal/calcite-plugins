@@ -9,6 +9,7 @@ import (
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/model"
 	p "github.com/sandertv/gophertunnel/minecraft/protocol"
 	"github.com/sandertv/gophertunnel/minecraft/protocol/packet"
+	"slices"
 )
 
 // The block handler checks this before using or mining a frame's temporary block.
@@ -24,6 +25,7 @@ func (a *actors) installCombat() {
 	on(s, a.equipment)
 	on(s, func(q *actorOwner) { q.unique = a.owners[q.id] })
 	on(s, a.attributes)
+	on(s, a.sprintChanged)
 	on(s, a.effect)
 	on(s, func(e java.Animation) { a.actorEvent(e.EntityID, e) })
 	on(s, func(e java.SwingAnimation) { a.actorEvent(e.EntityID, e) })
@@ -56,8 +58,7 @@ func (a *actors) installCombat() {
 		if u.Hand == p.HandSlotOffHand {
 			slot = 45
 		}
-		held := s.inventory.player[slot].view
-		if held.Stack.ItemType != u.HeldItem.Stack.ItemType || u.HeldItem.StackNetworkID != 0 && held.StackNetworkID != u.HeldItem.StackNetworkID {
+		if !s.inventory.player[slot].matchesHeld(u.HeldItem) {
 			s.inventory.sendSlot(&s.inventory.own, int(slot))
 			return
 		}
@@ -68,7 +69,7 @@ func (a *actors) installCombat() {
 		a.interact(u.TargetEntityRuntimeID, u.ActionType == p.UseItemOnEntityActionAttack, hand, at)
 	})
 	on(s, func(e *packet.Animate) {
-		if e.EntityRuntimeID == self && e.ActionType == packet.AnimateActionSwingArm && a.canInteract() && a.uses.Allow() {
+		if e.EntityRuntimeID == self && e.ActionType == packet.AnimateActionSwingArm && a.canInteract() && a.swings.Allow() {
 			s.dispatch(armSwing{animate: true})
 		}
 	})
@@ -89,7 +90,7 @@ func (a *actors) ensure(id int32) *actor {
 }
 
 func (a *actors) canInteract() bool {
-	if a.dead || a.local == nil || a.inventory == nil || a.inventory.menu != nil && a.inventory.menu.opened {
+	if a.dead || a.local == nil || a.inventory == nil || a.inventory.menu != nil && (a.inventory.menu.opened || a.inventory.settling()) {
 		return false
 	}
 	_, sleeping := a.local.state.BedPosition()
@@ -150,9 +151,20 @@ func (a *actors) interact(runtime uint64, attack bool, hand int32, at mgl32.Vec3
 }
 
 func (a *actors) actorEvent(id int32, e java.Event) {
-	if !a.ready {
+	if !a.ready || id != a.joined.EntityID && a.backlogged() {
+		v := a.all[id]
+		if v == nil {
+			return
+		}
+		if a.ready {
+			// Under backlog, drop transient arm swings and hit particles rather than spawning actors early.
+			switch e.(type) {
+			case java.Animation, java.SwingAnimation:
+				return
+			}
+		}
 		// Cap transient animations separately from persistent effects and passenger state.
-		if v := a.all[id]; v != nil && len(v.pendingEvents) < 16 {
+		if len(v.pendingEvents) < 16 {
 			v.pendingEvents = append(v.pendingEvents, e)
 			a.dirty[v] = true
 		}
@@ -222,6 +234,17 @@ func (a *actors) equipment(e java.Equipment) {
 	}
 }
 
+func walkingSpeed(attr java.Attribute, walk []java.Modifier, all float32) float32 {
+	mods := make([]entity.Modifier, len(walk))
+	for i, m := range walk {
+		mods[i] = entity.Modifier{Operation: byte(m.Operation), Amount: m.Amount}
+	}
+	if _, v, ok := entity.AttributeValue(attr.ID, attr.Base, mods); ok {
+		return v
+	}
+	return all
+}
+
 func (a *actors) attributes(e java.Attributes) {
 	v := a.all[e.EntityID]
 	if v == nil {
@@ -246,6 +269,14 @@ func (a *actors) attributes(e java.Attributes) {
 		switch name {
 		case "minecraft:movement_speed":
 			v.state.Speed = min(2, max(0, value))
+			if v.Runtime == self {
+				// The client starts and stops its own sprint bonus. Java's late answer must not undo that.
+				walk := slices.DeleteFunc(slices.Clone(attr.Modifiers), func(m java.Modifier) bool { return m.ID == "minecraft:sprinting" })
+				if value = walkingSpeed(attr, walk, value); value == v.walkSpeed {
+					continue
+				}
+				v.walkSpeed = value
+			}
 		case "minecraft:flying_speed":
 			v.state.FlyingSpeed = min(.25, max(0, value))
 		case "minecraft:attack_speed":
@@ -284,16 +315,34 @@ func (a *actors) attributes(e java.Attributes) {
 }
 
 func (a *actors) effect(e java.MobEffect) {
-	if !a.ready {
+	if e.Effect < 0 || e.Effect >= 64 {
+		return
+	}
+	if !a.ready || e.EntityID != a.joined.EntityID && a.backlogged() {
 		v := a.all[e.EntityID]
 		if v == nil {
 			return
 		}
+		mask := uint64(1) << e.Effect
 		if e.Remove {
-			delete(v.pendingEffects, e.Effect)
+			if v.effects&mask == 0 {
+				delete(v.pendingEffects, e.Effect)
+				return
+			}
+			if pk := entity.Effect(v.Runtime, e.Effect, 0, 0, 0, packet.MobEffectRemove); pk != nil {
+				if v.pendingEffects == nil {
+					v.pendingEffects = make(map[int32]*packet.MobEffect)
+				}
+				v.pendingEffects[e.Effect] = pk
+				a.dirty[v] = true
+			}
 			return
 		}
-		if pk := entity.Effect(v.Runtime, e.Effect, e.Amplifier, e.Duration, e.Flags, packet.MobEffectAdd); pk != nil {
+		op := byte(packet.MobEffectAdd)
+		if v.effects&mask != 0 {
+			op = packet.MobEffectModify
+		}
+		if pk := entity.Effect(v.Runtime, e.Effect, e.Amplifier, e.Duration, e.Flags, op); pk != nil {
 			if v.pendingEffects == nil {
 				v.pendingEffects = make(map[int32]*packet.MobEffect)
 			}
@@ -303,7 +352,7 @@ func (a *actors) effect(e java.MobEffect) {
 		return
 	}
 	v := a.ensure(e.EntityID)
-	if v == nil || e.Effect < 0 || e.Effect >= 64 {
+	if v == nil {
 		return
 	}
 	mask := uint64(1) << e.Effect
@@ -334,6 +383,8 @@ func (a *actors) reassign(v *actor) {
 	}
 	v.IDs = ids
 	v.visible = false
+	v.sent = nil
+	v.sentProps = p.EntityProperties{}
 	delete(a.dirty, v)
 }
 

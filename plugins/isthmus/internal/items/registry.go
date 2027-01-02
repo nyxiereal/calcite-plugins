@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/items/data"
+	"github.com/sandertv/gophertunnel/minecraft/nbt"
 	"github.com/sandertv/gophertunnel/minecraft/protocol"
 	"github.com/sandertv/gophertunnel/minecraft/protocol/packet"
 )
@@ -16,6 +17,13 @@ import (
 //go:generate ../../tools/items/generate.sh
 //go:embed table.json.gz
 var compressed []byte
+
+// Bedrock draws a data-driven item, such as a bundle or a spear, only from the definition the server sends.
+//
+//go:embed components.nbt
+var componentData []byte
+
+var components map[string]map[string]any
 
 var lodestoneID int32
 var table data.Table
@@ -28,6 +36,14 @@ func init() {
 	}
 	defer r.Close()
 	if err = json.NewDecoder(r).Decode(&table); err != nil {
+		panic(err)
+	}
+	c, err := gzip.NewReader(bytes.NewReader(componentData))
+	if err != nil {
+		panic(err)
+	}
+	defer c.Close()
+	if err = nbt.NewDecoderWithEncoding(c, nbt.BigEndian).Decode(&components); err != nil {
 		panic(err)
 	}
 	for _, e := range table.Registry {
@@ -80,7 +96,7 @@ func short(name string) string { return strings.TrimPrefix(name, "minecraft:") }
 func Registry() []protocol.ItemEntry {
 	out := make([]protocol.ItemEntry, len(table.Registry))
 	for i, e := range table.Registry {
-		out[i] = protocol.ItemEntry{Name: e.Name, RuntimeID: e.ID, Version: e.Version, ComponentBased: e.ComponentBased}
+		out[i] = protocol.ItemEntry{Name: e.Name, RuntimeID: e.ID, Version: e.Version, ComponentBased: e.ComponentBased, Data: components[e.Name]}
 		// Java owns the boost duration. A vanilla Bedrock rocket predicts its own boost.
 		if e.Name == "minecraft:firework_rocket" {
 			out[i].Version, out[i].ComponentBased = protocol.ItemEntryVersionDataDriven, true

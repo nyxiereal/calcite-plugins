@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/go-gl/mathgl/mgl32"
 	"github.com/google/uuid"
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/model"
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/skin"
@@ -352,5 +353,45 @@ func TestPersonaWear(t *testing.T) {
 	m.Tick(model.Vec3{}, nil)
 	if len(cache.requests) != 1 || len(got) != 1 || !got[0].PersonaSkin {
 		t.Fatal("late helmet replaced a persona")
+	}
+}
+
+func TestHeadScanSkipsSmallMoves(t *testing.T) {
+	cache := &fakeCache{}
+	var sent []packet.Packet
+	m := New(t.Context(), cache, func(pk packet.Packet) { sent = append(sent, pk) })
+	headState, _ := world.DefaultState("minecraft:player_head")
+	for x := int32(1); x <= 5; x++ {
+		m.Place(model.BlockPos{X: x}, Texture{Property: "p"})
+	}
+	pose := Pose{Position: mgl32.Vec3{2, 0, 0}, Scale: 1}
+	m.Stand(9, Texture{Property: "s"}, func() Pose { return pose })
+	block := func(model.BlockPos) (uint32, bool) { return headState, true }
+	m.Tick(model.Vec3{}, block)
+	for _, ch := range cache.pending {
+		ch <- skin.Default()
+	}
+	m.Tick(model.Vec3{}, block)
+	m.Tick(model.Vec3{}, block)
+
+	// Moving < 1 block must not re-run selectHeads (m.last stays at origin).
+	m.Tick(model.Vec3{X: 0.4}, block)
+	if m.last != (model.Vec3{}) {
+		t.Fatalf("small move triggered full head scan: last=%v", m.last)
+	}
+	// Moving the stand still emits MovePlayer without re-scanning placed heads.
+	sent = nil
+	pose.Yaw = 45
+	m.Tick(model.Vec3{X: 0.4}, block)
+	if len(sent) != 1 {
+		t.Fatalf("expected 1 stand MovePlayer, got %d", len(sent))
+	}
+	if m.last != (model.Vec3{}) {
+		t.Fatalf("stand rotation triggered full placed-head scan: last=%v", m.last)
+	}
+	// Moving >= 1 block updates m.last via full scan.
+	m.Tick(model.Vec3{X: 1.5}, block)
+	if m.last != (model.Vec3{X: 1.5}) {
+		t.Fatalf("1.5-block move did not rescan: last=%v", m.last)
 	}
 }

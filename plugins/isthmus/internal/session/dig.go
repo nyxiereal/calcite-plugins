@@ -77,33 +77,74 @@ func (a *blockActions) speed(d *excavation) float32 {
 }
 
 func (a *blockActions) action(action int32, pos p.BlockPos, face int32) {
-	if a.budget == 0 || a.dead {
+	if a.dead {
 		return
 	}
-	a.budget--
 	at := javaPos(pos)
+	// Stop and abort actions only forward when active, so they cannot flood Java and must not be dropped on burst exhaustion.
 	switch action {
 	case p.PlayerActionStopItemUseOn:
 		a.release(java.ReleaseUse)
-	case p.PlayerActionStartUsingItem:
-		a.startUsing(a.pos.Rotation)
+		return
 	case p.PlayerActionStopSleeping:
-		a.forward(a.java.StopSleeping())
+		if a.local != nil {
+			if _, sleeping := a.local.state.BedPosition(); sleeping && a.clock >= a.wakeReady {
+				a.wakeReady = a.clock + 10
+				a.forward(a.java.StopSleeping())
+			}
+		}
+		return
 	case p.PlayerActionAbortBreak:
-		if a.queuedDig != nil && a.queuedDig.pos == at {
-			a.cancelQueuedDig()
-			return
+		for i, q := range a.queuedDigs {
+			if q.pos == at {
+				a.cancelQueuedDigsFrom(i)
+				return
+			}
 		}
 		a.endDig(false)
+		return
 	case p.PlayerActionStopBreak, p.PlayerActionPredictDestroyBlock:
 		// Bedrock can predict air early. Only the mining tick may finish the break.
 		if d := a.dig; d != nil && d.pos == at {
 			d.predicted = true
-		} else if q := a.queuedDig; q != nil && q.pos == at {
-			q.predicted = true
-		} else if state, ok := a.target(at); ok && state != 0 {
+			return
+		}
+		for i := range a.queuedDigs {
+			if a.queuedDigs[i].pos == at {
+				a.queuedDigs[i].predicted = true
+				return
+			}
+		}
+		if a.budget == 0 {
+			return
+		}
+		a.budget--
+		if state, ok := a.target(at); ok && state != 0 {
 			a.restore(at)
 		}
+		return
+	case p.PlayerActionStartBreak, p.PlayerActionCreativePlayerDestroyBlock, p.PlayerActionContinueDestroyBlock:
+		if face >= 0 && face <= 5 && a.joined.GameMode != 3 && (action != p.PlayerActionCreativePlayerDestroyBlock || a.joined.GameMode == 1) {
+			if d := a.dig; d != nil && d.pos == at && d.face == byte(face) {
+				if d.lastChip != a.clock && !a.backlogged() {
+					d.lastChip = a.clock
+					a.send(d.particle(packet.LevelEventParticlesCrackBlockDown + face))
+				}
+				return
+			}
+			if n := len(a.queuedDigs); n > 0 && a.queuedDigs[n-1].pos == at {
+				a.queuedDigs[n-1].face = byte(face)
+				return
+			}
+		}
+	}
+	if a.budget == 0 {
+		return
+	}
+	a.budget--
+	switch action {
+	case p.PlayerActionStartUsingItem:
+		a.startUsing(a.pos.Rotation)
 	case p.PlayerActionStartBreak, p.PlayerActionCreativePlayerDestroyBlock, p.PlayerActionContinueDestroyBlock:
 		if face < 0 || face > 5 || a.joined.GameMode == 3 {
 			return
@@ -122,15 +163,21 @@ func (a *blockActions) action(action int32, pos p.BlockPos, face int32) {
 			}
 			return
 		}
-		// One input can finish a block and continue straight into the next.
-		if a.queuedDig != nil || a.dig != nil && a.dig.predicted {
-			if q := a.queuedDig; q != nil && q.pos == at {
-				q.face = byte(face)
+		// One input burst can finish a block and continue straight into the next.
+		if len(a.queuedDigs) > 0 || a.dig != nil && a.dig.predicted {
+			if n := len(a.queuedDigs); n > 0 && !a.queuedDigs[n-1].predicted {
+				a.queuedDigs = a.queuedDigs[:n-1]
+			}
+			if len(a.queuedDigs) >= maxQueuedDigs {
 				return
 			}
-			a.cancelQueuedDig()
+			for _, q := range a.queuedDigs {
+				if q.pos == at {
+					return
+				}
+			}
 			if state, ok := a.target(at); ok && state != 0 && a.predictions[at] == 0 {
-				a.queuedDig = &digTarget{pos: at, face: byte(face), state: state}
+				a.queuedDigs = append(a.queuedDigs, digTarget{pos: at, face: byte(face), state: state})
 			}
 			return
 		}
@@ -194,11 +241,17 @@ func (a *blockActions) destroyEffects(d *excavation) {
 	a.send(d.particle(packet.LevelEventParticlesCrackBlockDown+int32(d.face)), d.particle(packet.LevelEventParticlesDestroyBlock))
 }
 
-func (a *blockActions) cancelQueuedDig() {
-	if q := a.queuedDig; q != nil && q.predicted {
-		a.restore(q.pos)
+func (a *blockActions) cancelQueuedDigsFrom(start int) {
+	for _, q := range a.queuedDigs[start:] {
+		if q.predicted {
+			a.restore(q.pos)
+		}
 	}
-	a.queuedDig = nil
+	a.queuedDigs = a.queuedDigs[:start]
+}
+
+func (a *blockActions) cancelQueuedDig() {
+	a.cancelQueuedDigsFrom(0)
 }
 
 func (a *blockActions) endDig(finish bool) {
@@ -241,16 +294,21 @@ func (a *blockActions) mineTick() {
 	}
 	d := a.dig
 	if d == nil {
-		if q := a.queuedDig; q != nil {
+		for len(a.queuedDigs) > 0 {
+			q := a.queuedDigs[0]
+			a.queuedDigs = a.queuedDigs[1:]
 			if state, ok := a.target(q.pos); !ok || state != q.state || a.joined.GameMode == 3 {
-				a.cancelQueuedDig()
-				return
+				if q.predicted {
+					a.restore(q.pos)
+				}
+				continue
 			}
-			a.queuedDig = nil
 			a.startDig(q.pos, q.face)
 			if a.dig != nil && a.dig.pos == q.pos {
 				a.dig.predicted = q.predicted
-			} else if q.predicted {
+				return
+			}
+			if q.predicted {
 				a.restore(q.pos)
 			}
 		}

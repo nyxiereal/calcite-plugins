@@ -1,9 +1,13 @@
 package session
 
 import (
+	"maps"
 	"math"
 	"math/rand/v2"
+	"reflect"
+	"slices"
 	"sync"
+	"time"
 
 	dragonfly "github.com/df-mc/dragonfly/server/world"
 	"github.com/go-gl/mathgl/mgl32"
@@ -18,6 +22,24 @@ import (
 	"golang.org/x/time/rate"
 )
 
+type wireMotion struct {
+	pos                 mgl32.Vec3
+	pitch, yaw, headYaw byte
+	ground              bool
+}
+
+func quantAngle(deg float32) byte { return byte(deg / (360.0 / 256.0)) }
+
+func wireMotionOf(m entity.Motion, ground bool) wireMotion {
+	return wireMotion{
+		pos:     m.Position,
+		pitch:   quantAngle(m.Pitch),
+		yaw:     quantAngle(m.Yaw),
+		headYaw: quantAngle(m.HeadYaw),
+		ground:  ground,
+	}
+}
+
 type actor struct {
 	entity.IDs
 	hologram, boosting                bool
@@ -30,6 +52,9 @@ type actor struct {
 	uuid                              uuid.UUID
 	state                             *entity.State
 	motion                            entity.Motion
+	sentMotion                        wireMotion
+	sentVel                           mgl32.Vec3
+	lastMoveTick                      uint64
 	translation                       mgl32.Vec3
 	identifier                        string
 	hurt, visible, player             bool
@@ -38,6 +63,10 @@ type actor struct {
 	effects                           uint64
 	leash                             int64
 	health, maxHealth                 float32
+	walkSpeed                         float32 // the player's own speed without the sprint bonus
+	sent                              p.EntityMetadata
+	sentProps                         p.EntityProperties
+	javaSprint                        bool
 	frame                             *model.BlockPos
 	vehicle                           *actor
 	riders                            []*actor
@@ -53,28 +82,31 @@ type dragonParts struct {
 }
 
 type actors struct {
-	camera       spectatorView
-	drive        driveInput
-	predictions  map[*actor]*prediction
-	hook         *actor
-	jumpLocked   bool
-	remountTicks int
-	rowTick      bool
+	camera            spectatorView
+	drive             driveInput
+	predictions       map[*actor]*prediction
+	hook              *actor
+	jumpLocked        bool
+	remountTicks      int
+	vehicleTeleportAt time.Time
+	rowTick           bool
+	criticalDone      bool
 	*session
-	releaseSneak             int
-	lastInput                java.PlayerInput
-	ids                      entity.Tracker
-	all                      map[int32]*actor
-	owners                   map[uuid.UUID]int64
-	frames                   map[model.BlockPos]*actor
-	dirty                    map[*actor]bool
-	removals                 map[int64]bool
-	dragons, boats           map[*actor]bool
-	gameTime                 int64
-	attacks, uses, particles *rate.Limiter
-	sneaking                 bool
-	jumpTicks                int
-	paddles                  [2]bool
+	releaseSneak                                int
+	lastInput                                   java.PlayerInput
+	ids                                         entity.Tracker
+	all                                         map[int32]*actor
+	owners                                      map[uuid.UUID]int64
+	frames                                      map[model.BlockPos]*actor
+	dirty                                       map[*actor]bool
+	removals                                    map[int64]bool
+	dragons, boats                              map[*actor]bool
+	stateful, near, far                         []*actor
+	gameTime                                    int64
+	attacks, uses, swings, dismounts, particles *rate.Limiter
+	sneaking                                    bool
+	jumpTicks                                   int
+	paddles                                     [2]bool
 }
 
 func newActors(s *session) *actors {
@@ -85,7 +117,7 @@ func newActors(s *session) *actors {
 		all: make(map[int32]*actor), owners: make(map[uuid.UUID]int64),
 		frames: make(map[model.BlockPos]*actor), dirty: make(map[*actor]bool),
 		dragons: make(map[*actor]bool), boats: make(map[*actor]bool),
-		attacks: rate.NewLimiter(20, 6), uses: rate.NewLimiter(20, 8), particles: rate.NewLimiter(300, 96),
+		attacks: rate.NewLimiter(20, 20), uses: rate.NewLimiter(20, 20), swings: rate.NewLimiter(20, 20), dismounts: rate.NewLimiter(4, 4), particles: rate.NewLimiter(300, 96),
 	}
 }
 
@@ -108,6 +140,7 @@ func init() {
 		on(s, func(java.Joined) { a.start() })
 		on(s, func(java.Respawn) { a.start() })
 		on(s, func(r worldReset) { a.reset(r.KeepTerrain) })
+		on(s, func(priorityTick) { a.flushPriority() })
 		on(s, func(tick) { a.flush() })
 		on(s, func(e java.Time) { a.gameTime = e.GameTime })
 		on(s, func(e java.PlayerSpawn) {
@@ -150,21 +183,7 @@ func init() {
 				a.move(java.EntityMove{EntityID: e.EntityID, Position: last.Position, HeadYaw: last.Rotation.Yaw})
 			}
 		})
-		on(s, func(e java.Velocity) {
-			if v := a.all[e.EntityID]; v != nil && !v.player {
-				v.motion.Velocity = vector(e.Velocity)
-				if q := a.predictions[v]; q != nil {
-					q.ticks = 0
-					if q.hover > 0 {
-						v.motion.Velocity = mgl32.Vec3{}
-					}
-				}
-				if v.visible {
-					v.velocity = true
-					a.dirty[v] = true
-				}
-			}
-		})
+		on(s, a.velocity)
 		on(s, func(e java.Blocks) {
 			for _, change := range e.Changes {
 				if v := a.frames[change.Pos]; v != nil {
@@ -219,8 +238,10 @@ func (a *actors) reset(keep bool) {
 	a.ids.Reset(a.joined.EntityID)
 	a.gameTime = 0
 	a.riding = false
+	a.leavingVehicle = false
 	a.sneaking = false
 	a.releaseSneak = 0
+	a.vehicleTeleportAt = time.Time{}
 	a.lastInput = java.PlayerInput{}
 	a.jumpTicks = 0
 	a.paddles = [2]bool{}
@@ -326,7 +347,7 @@ func (a *actors) remove(v *actor, restore bool) {
 // Keep only the IDs needed for late despawns. The simulation forgets the actor immediately.
 func (a *actors) retire(id int64, hologram bool) {
 	a.removals[id] = hologram
-	if len(a.removals) >= entity.MaxTracked || !a.bed.Backlogged() {
+	if len(a.removals) >= entity.MaxTracked || !a.backlogged() {
 		a.finishRemoval(id)
 	}
 }
@@ -342,9 +363,28 @@ func (a *actors) finishRemoval(id int64) {
 	delete(a.removals, id)
 }
 
+func (a *actors) velocity(e java.Velocity) {
+	if v := a.all[e.EntityID]; v != nil && !v.player {
+		vel := vector(e.Velocity)
+		v.motion.Velocity = vel
+		if q := a.predictions[v]; q != nil {
+			q.ticks = 0
+			if q.hover > 0 {
+				v.motion.Velocity = mgl32.Vec3{}
+				vel = mgl32.Vec3{}
+			}
+		}
+		// The client moves predicted actors by itself, so a repeated velocity still corrects them.
+		if v.visible && (v.state.Type.PredictMotion() || vel != v.sentVel && !(vel.LenSqr() < 1e-6 && v.sentVel.LenSqr() < 1e-6)) {
+			v.velocity = true
+			a.dirty[v] = true
+		}
+	}
+}
+
 func (a *actors) move(e java.EntityMove) {
 	v := a.all[e.EntityID]
-	if v == nil || v.player {
+	if v == nil || v.player || !e.Forced && a.steering(v) {
 		return
 	}
 	if q := a.predictions[v]; q != nil {
@@ -377,20 +417,55 @@ func (a *actors) move(e java.EntityMove) {
 	a.dirty[v] = true
 }
 
-func (a *actors) flush() {
-	a.gameTime++
+func (a *actors) flushCritical() {
+	// Local control and camera corrections must survive a busy send queue.
+	// Collapse routine mount movement only during a deep outage.
+	mount := a.mount()
+	for _, v := range [3]*actor{a.local, mount, a.camera.target} {
+		if v == nil || !a.dirty[v] {
+			continue
+		}
+		if v != a.local && !v.hasStateUpdate() && a.hardBacklogged() {
+			continue
+		}
+		a.publishActor(v)
+	}
+}
+
+func (a *actors) flushPriority() {
+	a.criticalDone = true
 	a.vehicleTick()
-	a.predict()
 	if a.releaseSneak > 0 {
 		a.releaseSneak--
 		if a.releaseSneak == 0 {
+			a.leavingVehicle = false
 			a.forward(a.java.Input(a.lastInput))
 		}
 	}
-	a.flushPending(a.bed.Backlogged)
+	a.flushCritical()
 	a.cameraTick()
+}
+
+func (a *actors) flush() {
+	a.gameTime++
+	if !a.criticalDone {
+		a.vehicleTick()
+		if a.releaseSneak > 0 {
+			a.releaseSneak--
+			if a.releaseSneak == 0 {
+				a.leavingVehicle = false
+				a.forward(a.java.Input(a.lastInput))
+			}
+		}
+	}
+	a.predict()
+	a.flushPending(a.backlogged)
+	if !a.criticalDone {
+		a.cameraTick()
+	}
+	a.criticalDone = false
 	for v := range a.dragons {
-		if a.bed.Backlogged() {
+		if a.backlogged() {
 			break
 		}
 		if v.visible {
@@ -400,13 +475,93 @@ func (a *actors) flush() {
 	}
 }
 
-func (a *actors) flushPending(backlogged func() bool) {
-	// Local control and camera corrections must survive a busy send queue.
-	for _, v := range []*actor{a.local, a.mount(), a.camera.target} {
-		if a.dirty[v] {
-			a.publishActor(v)
+func (v *actor) hasStateUpdate() bool {
+	return !v.visible || v.metadata || v.teleport || v.hurt || v.pendingLink != nil ||
+		len(v.pendingAttributes) > 0 || len(v.pendingEffects) > 0 || len(v.pendingEvents) > 0 ||
+		v.pendingEquipment != [3]packet.Packet{}
+}
+
+func (a *actors) moveCadence(v *actor, distSq float32) (interval, ticks uint64) {
+	ticks = v.state.Type.Interpolation(v == a.mount())
+	if v == a.local || v == a.mount() || v == a.camera.target || v.state.Type.PredictMotion() || v.teleport || v.hurt {
+		return 1, ticks
+	}
+	if distSq > 48*48 {
+		return 4, max(ticks, 5)
+	}
+	if distSq > 24*24 {
+		return 2, max(ticks, 3)
+	}
+	return 1, ticks
+}
+
+func subPixelThresholdSq(distSq float32) float32 {
+	switch {
+	case distSq > 32*32:
+		return 0.035 * 0.035
+	case distSq > 16*16:
+		return 0.015 * 0.015
+	default:
+		return 0.004 * 0.004
+	}
+}
+
+func metaEqual(a, b any) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	switch x := a.(type) {
+	case byte:
+		y, ok := b.(byte)
+		return ok && x == y
+	case int16:
+		y, ok := b.(int16)
+		return ok && x == y
+	case int32:
+		y, ok := b.(int32)
+		return ok && x == y
+	case int64:
+		y, ok := b.(int64)
+		return ok && x == y
+	case float32:
+		y, ok := b.(float32)
+		return ok && x == y
+	case string:
+		y, ok := b.(string)
+		return ok && x == y
+	case mgl32.Vec3:
+		y, ok := b.(mgl32.Vec3)
+		return ok && x == y
+	case p.BlockPos:
+		y, ok := b.(p.BlockPos)
+		return ok && x == y
+	default:
+		return reflect.DeepEqual(a, b)
+	}
+}
+
+func diffMetadata(prev, next p.EntityMetadata) p.EntityMetadata {
+	if len(prev) == 0 {
+		return next
+	}
+	var diff p.EntityMetadata
+	for k, v := range next {
+		if old, ok := prev[k]; !ok || !metaEqual(old, v) {
+			if diff == nil {
+				diff = make(p.EntityMetadata)
+			}
+			diff[k] = v
 		}
 	}
+	return diff
+}
+
+func equalProperties(a, b p.EntityProperties) bool {
+	return slices.Equal(a.IntegerProperties, b.IntegerProperties) && slices.Equal(a.FloatProperties, b.FloatProperties)
+}
+
+func (a *actors) flushPending(backlogged func() bool) {
+	a.flushCritical()
 	budget := 360
 	for id, shape := range a.removals {
 		if budget <= 0 || backlogged() {
@@ -418,33 +573,94 @@ func (a *actors) flushPending(backlogged func() bool) {
 			budget--
 		}
 	}
-	// Leave dirty actors in place to merge further changes until there is room.
+	if len(a.dirty) == 0 || budget <= 0 || backlogged() {
+		return
+	}
+	// Prioritize actor state (spawns, metadata, health, equipment, effects, links) over
+	// nearby movement, and nearby movement over distant mobs.
+	a.stateful, a.near, a.far = a.stateful[:0], a.near[:0], a.far[:0]
+	origin := vector(a.pos.Pos)
 	for v := range a.dirty {
-		if budget <= 0 || backlogged() {
-			break
-		}
-		if !v.visible || v.metadata {
-			budget -= 4
+		if v.hasStateUpdate() {
+			a.stateful = append(a.stateful, v)
+		} else if distSq := v.motion.Position.Sub(origin).LenSqr(); distSq <= 24*24 {
+			a.near = append(a.near, v)
 		} else {
-			budget--
+			skipVel := v.state.Type.Mob() && !v.state.Type.PredictMotion() && v.moved
+			if (!v.velocity || skipVel) && v.ground == v.sentMotion.ground {
+				if interval, _ := a.moveCadence(v, distSq); interval > 1 && uint64(a.gameTime)-v.lastMoveTick < interval {
+					continue
+				}
+			}
+			a.far = append(a.far, v)
 		}
-		budget -= len(v.pendingEffects) + len(v.pendingEvents)
-		if len(v.pendingAttributes) > 0 {
-			budget--
-		}
-		if v.velocity {
-			budget--
-		}
-		for _, pk := range v.pendingEquipment {
-			if pk != nil {
+	}
+	for _, tier := range [3][]*actor{a.stateful, a.near, a.far} {
+		for _, v := range tier {
+			if budget <= 0 || backlogged() {
+				clear(a.stateful)
+				clear(a.near)
+				clear(a.far)
+				return
+			}
+			if !a.dirty[v] {
+				continue
+			}
+			if !v.visible || v.metadata {
+				budget -= 4
+			} else {
 				budget--
 			}
+			budget -= len(v.pendingEffects) + len(v.pendingEvents)
+			if len(v.pendingAttributes) > 0 {
+				budget--
+			}
+			if v.velocity {
+				budget--
+			}
+			for _, pk := range v.pendingEquipment {
+				if pk != nil {
+					budget--
+				}
+			}
+			if v.dragon != nil && !v.visible {
+				budget -= len(v.dragon.parts)
+			}
+			a.publishActor(v)
 		}
-		if v.dragon != nil && !v.visible {
-			budget -= len(v.dragon.parts)
-		}
-		a.publishActor(v)
 	}
+	clear(a.stateful)
+	clear(a.near)
+	clear(a.far)
+}
+
+func (a *actors) ownSpeed(v *actor) p.Attribute {
+	speed := v.walkSpeed
+	if a.sprinting {
+		speed *= 1.3
+	}
+	out, _ := entity.Attribute("minecraft:movement_speed", speed, 0)
+	return out
+}
+
+// The client forgets a potion or any other speed change whenever it starts or stops running.
+func (a *actors) sprintChanged(sprintChanged) {
+	if v := a.local; v != nil && v.walkSpeed != 0 && v.walkSpeed != .1 {
+		a.send(&packet.UpdateAttributes{EntityRuntimeID: self, Attributes: []p.Attribute{a.ownSpeed(v)}})
+	}
+}
+
+// ownFlags keeps the client's own sprint state and says whether the update holds anything else. Java confirms a sprint
+// a round trip later. By then the client may have stopped or started again, and would follow the old answer.
+func (a *actors) ownFlags(v *actor, meta p.EntityMetadata) bool {
+	java := meta.Flag(p.EntityDataKeyFlags, p.EntityDataFlagSprinting)
+	meta.UnsetFlag(p.EntityDataKeyFlags, p.EntityDataFlagSprinting)
+	echo := java != v.javaSprint && reflect.DeepEqual(meta, v.sent)
+	v.javaSprint, v.sent = java, maps.Clone(meta)
+	if a.sprinting {
+		meta.SetFlag(p.EntityDataKeyFlags, p.EntityDataFlagSprinting)
+	}
+	return !echo
 }
 
 func (a *actors) publishActor(v *actor) {
@@ -502,6 +718,8 @@ func (a *actors) publishActor(v *actor) {
 		if v.visible && !v.player && (v.identifier != snap.Identifier || snap.Identifier == "minecraft:item" || snap.Identifier == "minecraft:painting") {
 			a.send(&packet.RemoveActor{EntityUniqueID: v.Unique})
 			v.visible = false
+			v.sent = nil
+			v.sentProps = p.EntityProperties{}
 		}
 		if !v.visible {
 			motion := v.state.Type.Transform(v.motion, v.translation)
@@ -523,10 +741,25 @@ func (a *actors) publishActor(v *actor) {
 				a.dragonTick(v)
 			}
 			v.visible = true
+			v.sent = maps.Clone(snap.Metadata)
+			v.sentProps = snap.Properties
+			v.sentMotion = wireMotionOf(motion, v.ground)
+			v.sentVel = v.motion.Velocity
+			v.lastMoveTick = uint64(a.gameTime)
 			v.moved = false
 			v.velocity = false
+		} else if v.Runtime == self {
+			if a.ownFlags(v, snap.Metadata) {
+				a.send(&packet.SetActorData{EntityRuntimeID: v.Runtime, EntityMetadata: snap.Metadata, EntityProperties: snap.Properties})
+			}
 		} else {
-			a.send(&packet.SetActorData{EntityRuntimeID: v.Runtime, EntityMetadata: snap.Metadata, EntityProperties: snap.Properties})
+			diff := diffMetadata(v.sent, snap.Metadata)
+			propsChanged := !equalProperties(v.sentProps, snap.Properties)
+			if len(diff) > 0 || propsChanged {
+				a.send(&packet.SetActorData{EntityRuntimeID: v.Runtime, EntityMetadata: diff, EntityProperties: snap.Properties})
+				v.sent = maps.Clone(snap.Metadata)
+				v.sentProps = snap.Properties
+			}
 		}
 		if shape != nil || v.hologram {
 			a.display(v, shape)
@@ -540,13 +773,20 @@ func (a *actors) publishActor(v *actor) {
 		}
 	}
 	if v.velocity {
-		a.send(&packet.SetActorMotion{EntityRuntimeID: v.Runtime, Velocity: v.motion.Velocity})
+		// Non-predicted mobs interpolate from MoveActorDelta; skip redundant motion when they also moved.
+		if !(v.moved && v.visible && !v.player && v.frame == nil && v.state.Type.Mob() && !v.state.Type.PredictMotion() && v != a.mount()) {
+			a.send(&packet.SetActorMotion{EntityRuntimeID: v.Runtime, Velocity: v.motion.Velocity})
+			v.sentVel = v.motion.Velocity
+		}
 		v.velocity = false
 	}
 	if len(v.pendingAttributes) > 0 {
 		for i, attr := range v.pendingAttributes {
 			if attr.Name == "minecraft:health" {
 				v.pendingAttributes[i] = healthAttribute(v.health, v.maxHealth, v.Runtime == self)
+			}
+			if attr.Name == "minecraft:movement" && v.Runtime == self {
+				v.pendingAttributes[i] = a.ownSpeed(v)
 			}
 		}
 		a.send(&packet.UpdateAttributes{EntityRuntimeID: v.Runtime, Attributes: v.pendingAttributes})
@@ -560,17 +800,71 @@ func (a *actors) publishActor(v *actor) {
 	}
 	if v.moved && v.visible && !v.player && v.frame == nil {
 		m := v.state.Type.Transform(v.motion, v.translation)
-		a.send(&packet.MoveActorDelta{EntityRuntimeID: v.Runtime, PositionX: p.Option(m.Position[0]), PositionY: p.Option(m.Position[1]), PositionZ: p.Option(m.Position[2]), RotationX: p.Option(m.Pitch), RotationY: p.Option(m.Yaw), RotationYHead: p.Option(m.HeadYaw), OnGround: v.ground, ForceMove: v.teleport, ForceMoveLocalEntity: v.teleport, Ticks: v.state.Type.Interpolation(v == a.mount())})
+		wm := wireMotionOf(m, v.ground)
+		distSq := m.Position.Sub(vector(a.pos.Pos)).LenSqr()
+		exempt := v == a.local || v == a.mount() || v == a.camera.target || v.state.Type.PredictMotion() || v.teleport || v.hurt
+		interval, ticks := a.moveCadence(v, distSq)
+		sendMove := true
+		if !exempt && wm == v.sentMotion {
+			sendMove = false
+		} else if !exempt && wm.ground == v.sentMotion.ground && wm.pitch == v.sentMotion.pitch && wm.yaw == v.sentMotion.yaw && wm.headYaw == v.sentMotion.headYaw && m.Position.Sub(v.sentMotion.pos).LenSqr() < subPixelThresholdSq(distSq) {
+			sendMove = false
+		} else if interval > 1 && wm.ground == v.sentMotion.ground && uint64(a.gameTime)-v.lastMoveTick < interval {
+			// Keep v.moved and re-mark dirty so the final position flushes on the next cadence tick.
+			a.dirty[v] = true
+			sendMove = false
+		}
+		if sendMove {
+			// The client may have moved an exempt actor itself since the last packet, so send it whole.
+			pk := &packet.MoveActorDelta{
+				EntityRuntimeID:      v.Runtime,
+				OnGround:             v.ground,
+				ForceMove:            v.teleport,
+				ForceMoveLocalEntity: v.teleport,
+				Ticks:                ticks,
+			}
+			if exempt || m.Position[0] != v.sentMotion.pos[0] {
+				pk.PositionX = p.Option(m.Position[0])
+			}
+			if exempt || m.Position[1] != v.sentMotion.pos[1] {
+				pk.PositionY = p.Option(m.Position[1])
+			}
+			if exempt || m.Position[2] != v.sentMotion.pos[2] {
+				pk.PositionZ = p.Option(m.Position[2])
+			}
+			if exempt || wm.pitch != v.sentMotion.pitch {
+				pk.RotationX = p.Option(m.Pitch)
+			}
+			if exempt || wm.yaw != v.sentMotion.yaw {
+				pk.RotationY = p.Option(m.Yaw)
+			}
+			if exempt || wm.headYaw != v.sentMotion.headYaw {
+				pk.RotationYHead = p.Option(m.HeadYaw)
+			}
+			a.send(pk)
+			v.sentMotion = wm
+			v.lastMoveTick = uint64(a.gameTime)
+			v.moved = false
+			v.teleport = false
+		} else if !a.dirty[v] {
+			v.moved = false
+			v.teleport = false
+		}
+	} else {
+		v.moved = false
+		v.teleport = false
 	}
-	v.moved = false
-	v.teleport = false
 	a.linkIfReady(v)
 	for _, rider := range v.riders {
 		a.linkIfReady(rider)
 	}
 	for id, pk := range v.pendingEffects {
 		a.send(pk)
-		v.effects |= 1 << id
+		if pk.Operation == packet.MobEffectRemove {
+			v.effects &^= 1 << id
+		} else {
+			v.effects |= 1 << id
+		}
 	}
 	v.pendingEffects = nil
 	for _, e := range v.pendingEvents {
@@ -647,7 +941,7 @@ func (a *actors) dragonSounds(v *actor) {
 	}
 	d := v.dragon
 	play := func(name string, volume float32) {
-		a.send(&packet.PlaySound{SoundName: "mob.enderdragon." + name, Position: v.motion.Position, Volume: volume, Pitch: .8 + rand.Float32()*.3, LoopCount: -1})
+		a.send(&packet.PlaySound{SoundName: "mob.enderdragon." + name, Position: v.motion.Position, Volume: volume, Pitch: .8 + rand.Float32()*.3})
 	}
 	phase := v.state.DragonPhase()
 	old := d.wing

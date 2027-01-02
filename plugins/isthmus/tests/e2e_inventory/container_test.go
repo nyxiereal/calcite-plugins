@@ -4,6 +4,7 @@ package inventory
 
 import (
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/world"
@@ -35,8 +36,14 @@ func TestContainers(t *testing.T) {
 		pos := p.BlockPos{x, -60, 2}
 		b.command("setblock %d -60 2 %s", x, tc.name)
 		b.until(tc.name+" block", func(pk packet.Packet) bool {
-			v, ok := pk.(*packet.UpdateBlock)
-			return ok && v.Layer == 0 && v.Position == pos
+			switch v := pk.(type) {
+			case *packet.UpdateBlock:
+				return v.Layer == 0 && v.Position == pos
+			case *packet.UpdateSubChunkBlocks:
+				// Another block in the section, such as the grass below, changed in the same tick.
+				return slices.ContainsFunc(v.Blocks, func(c p.BlockChangeEntry) bool { return c.BlockPos == pos })
+			}
+			return false
 		})
 		if tc.name == "chest[type=left,facing=north]" {
 			b.command("setblock %d -60 2 chest[type=right,facing=north]", x+1)
@@ -47,11 +54,18 @@ func TestContainers(t *testing.T) {
 		}
 		b.send(&packet.InventoryTransaction{TransactionData: &p.UseItemTransactionData{ActionType: p.UseItemActionClickBlock, BlockPosition: pos, BlockFace: 2, ClickedPosition: [3]float32{.5, .5, 0}}})
 		var window byte
+		pages := int32(0)
 		b.until(tc.name+" screen", func(pk packet.Packet) bool {
 			b.apply(pk)
+			if v, ok := pk.(*packet.BlockActorData); ok && v.Position == pos && tc.kind == p.ContainerTypeLectern {
+				pages, _ = v.NBTData["totalPages"].(int32)
+			}
 			v, ok := pk.(*packet.ContainerOpen)
 			if !ok {
 				return false
+			}
+			if tc.kind == p.ContainerTypeLectern && pages != 3 {
+				b.Fatalf("the book opened with %d pages", pages)
 			}
 			if v.ContainerType != tc.kind || v.ContainerPosition != pos {
 				b.Fatalf("%s opened as %+v", tc.name, v)

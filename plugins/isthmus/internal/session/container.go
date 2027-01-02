@@ -77,6 +77,7 @@ func (i *inventory) containers() {
 	on(i.session, func(worldReset) {
 		i.closeMenu(true)
 		i.closing = nil
+		i.deferred, i.refreshAt = nil, time.Time{}
 		i.closedID = 0
 		i.takeBook = false
 		i.lastBlock = p.BlockPos{}
@@ -116,6 +117,7 @@ func (i *inventory) containers() {
 	})
 	on(i.session, func(e *packet.ServerboundStonecutterSetRecipe) {
 		if i.menu.layout.ContainerType == p.ContainerTypeStonecutter && i.menu.window == e.ContainerID && e.RecipeIndex >= 0 && e.RecipeIndex < 4096 {
+			i.menu.cut = e.RecipeIndex
 			i.forward(i.java.ContainerButton(i.menu.id, e.RecipeIndex))
 		}
 	})
@@ -130,6 +132,7 @@ func (i *inventory) openMenu(l items.Layout, id int32, title string, entity int6
 	m := i.makeMenu(l, id)
 	m.title, m.entity, m.window = title, entity, i.nextWindow
 	i.menu = &m
+	i.changed = time.Now()
 	if i.ready {
 		i.showMenu()
 	}
@@ -139,6 +142,9 @@ func (i *inventory) showMenu() {
 	m := i.menu
 	if i.closing != nil || m.opened || m.ping != 0 || !m.retryAt.IsZero() {
 		return
+	}
+	if m.layout.ContainerType == p.ContainerTypeLectern && !m.content {
+		return // The client reads the pages once, when the book opens.
 	}
 	if m.layout.ContainerType != p.ContainerTypeTrade && m.layout.ContainerType != p.ContainerTypeHorse {
 		if !i.prepareHolder() {
@@ -158,6 +164,7 @@ func (i *inventory) showMenu() {
 func (i *inventory) closeMenu(server bool) {
 	i.cancelCraft()
 	m := i.menu
+	i.changed = time.Now()
 	if m.opened && server {
 		i.closing = &packet.ContainerClose{WindowID: m.window, ContainerType: m.layout.ContainerType, ServerSide: true}
 		i.send(i.closing)

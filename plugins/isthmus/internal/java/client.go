@@ -46,6 +46,7 @@ type Client struct {
 
 	// Writes, state transitions and the position used by relative teleports are atomic.
 	mu          sync.Mutex
+	writeBuf    []byte
 	threshold   int
 	playing     bool
 	configuring bool
@@ -203,21 +204,30 @@ func (s *session) emit(e Event) error {
 }
 
 func (c *Client) write(packets ...packet) error {
+	if len(packets) == 0 {
+		return nil
+	}
+	buf := c.writeBuf[:0]
 	for _, p := range packets {
-		b, err := frame(p, c.threshold)
+		var err error
+		buf, err = appendFrame(buf, p, c.threshold)
 		if err != nil {
 			return err
 		}
-		if err = c.conn.SetWriteDeadline(time.Now().Add(10 * time.Second)); err == nil {
-			_, err = c.conn.Write(b)
+	}
+	if cap(buf) <= 64<<10 {
+		c.writeBuf = buf[:0]
+	}
+	err := c.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	if err == nil {
+		_, err = c.conn.Write(buf)
+	}
+	if err != nil {
+		if c.err == nil && !errors.Is(err, net.ErrClosed) {
+			c.err = err
 		}
-		if err != nil {
-			if c.err == nil && !errors.Is(err, net.ErrClosed) {
-				c.err = err
-			}
-			c.Close()
-			return err
-		}
+		c.Close()
+		return err
 	}
 	return nil
 }

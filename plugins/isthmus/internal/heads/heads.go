@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"slices"
+	"time"
 
 	"github.com/go-gl/mathgl/mgl32"
 	"github.com/google/uuid"
@@ -46,16 +47,20 @@ type Pose struct {
 	Yaw, Pitch, Scale float32
 }
 
+// The client shows a whole default body until it has processed a skin, so keep the helper hidden that long.
+const loading = 5 * time.Second
+
 type placed struct {
-	failed  bool
-	stand   func() Pose
-	pose    Pose
-	pos     model.BlockPos
-	texture Texture
-	state   uint32
-	dist    float64
-	runtime uint64
-	pending <-chan protocol.Skin
+	revealAt time.Time
+	failed   bool
+	stand    func() Pose
+	pose     Pose
+	pos      model.BlockPos
+	texture  Texture
+	state    uint32
+	dist     float64
+	runtime  uint64
+	pending  <-chan protocol.Skin
 }
 
 type worn struct {
@@ -123,6 +128,7 @@ func (m *Manager) hide(h *placed) {
 	if h.runtime != 0 {
 		m.send(&packet.RemoveActor{EntityUniqueID: int64(h.runtime)})
 		h.runtime = 0
+		h.revealAt = time.Time{}
 	}
 	h.pending = nil
 }
@@ -220,6 +226,38 @@ func (m *Manager) selectHeads(feet model.Vec3, block func(model.BlockPos) (uint3
 	m.last, m.dirty = feet, false
 }
 
+func movedEnough(a, b model.Vec3) bool {
+	dx, dy, dz := a.X-b.X, a.Y-b.Y, a.Z-b.Z
+	return dx*dx+dy*dy+dz*dz >= 1
+}
+
+// updateStands moves visible armor-stand heads without rescanning or sorting all placed heads.
+// It returns true when a stand enters or leaves range or changes scale and needs a full pass.
+func (m *Manager) updateStands(feet model.Vec3) bool {
+	for _, h := range m.stands {
+		next := h.stand()
+		x, y, z := float64(next.Position[0])-feet.X, float64(next.Position[1])-feet.Y, float64(next.Position[2])-feet.Z
+		dist := x*x + y*y + z*z
+		inRange := dist <= distance*distance && next.Scale > 0
+		if h.runtime == 0 {
+			if inRange && h.pending == nil && !h.failed {
+				return true
+			}
+			continue
+		}
+		if !inRange || h.pose.Scale != next.Scale {
+			return true
+		}
+		if h.pose != next {
+			eye := next.Position
+			eye[1] += 1.62
+			m.send(&packet.MovePlayer{EntityRuntimeID: h.runtime, Position: eye, Yaw: next.Yaw, HeadYaw: next.Yaw, Pitch: next.Pitch, OnGround: true})
+			h.pose = next
+		}
+	}
+	return false
+}
+
 // Tick caps work at eight in-flight placed heads and four spawns per tick.
 func (m *Manager) Tick(feet model.Vec3, block func(model.BlockPos) (uint32, bool)) {
 	budget := 4
@@ -236,8 +274,15 @@ func (m *Manager) Tick(feet model.Vec3, block func(model.BlockPos) (uint32, bool
 		default:
 		}
 	}
-	if m.dirty || feet != m.last || len(m.stands) > 0 {
+	if m.dirty || movedEnough(feet, m.last) || len(m.stands) > 0 && m.updateStands(feet) {
 		m.selectHeads(feet, block)
+	}
+	now := time.Now()
+	for _, h := range m.nearby {
+		if h.runtime != 0 && !h.revealAt.IsZero() && now.After(h.revealAt) {
+			h.revealAt = time.Time{}
+			m.send(&packet.SetActorData{EntityRuntimeID: h.runtime, EntityMetadata: metadata(h)})
+		}
 	}
 	available := 8
 	for _, h := range m.nearby {

@@ -34,6 +34,9 @@ func (a *actors) installEffects() {
 		if !s.ready {
 			return
 		}
+		if s.backlogged() && e.EntityID != s.joined.EntityID {
+			return
+		}
 		sound, ok := effects.LookupSound(e.ID, e.Name)
 		if !ok {
 			return
@@ -90,12 +93,15 @@ func (a *actors) installEffects() {
 			}
 			return
 		}
+		if s.backlogged() && !e.Global {
+			return
+		}
 		c := a.fx()
 		pos := mgl32.Vec3{float32(e.Pos.X) + .5, float32(e.Pos.Y) + .5, float32(e.Pos.Z) + .5}
 		s.send(c.Level(e.ID, e.Data, pos, e.Global)...)
 	})
 	on(s, func(e java.Particles) {
-		if !s.ready {
+		if !s.ready || s.backlogged() {
 			return
 		}
 		fx, n, err := effects.DecodeParticle(e.Data)

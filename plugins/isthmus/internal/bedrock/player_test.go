@@ -168,7 +168,7 @@ func TestQueuePressure(t *testing.T) {
 	for range 127 {
 		p.send <- outgoing{}
 	}
-	p.queued.Store(1<<20 - 1)
+	p.queued.Store(256<<10 - 1)
 	if p.Backlogged() {
 		t.Fatal("premature pressure")
 	}

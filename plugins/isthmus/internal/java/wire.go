@@ -252,14 +252,15 @@ func (f *frameReader) read(in *bufio.Reader, threshold int) ([]byte, error) {
 	return nil, errInvalid
 }
 
-func frame(body packet, threshold int) (packet, error) {
+func appendFrame(dst []byte, body packet, threshold int) ([]byte, error) {
 	if len(body) == 0 || len(body) > maxPacket {
 		return nil, errInvalid
 	}
-	var prefix packet
+	var prefixBuf [8]byte
+	prefix := prefixBuf[:0]
 	if threshold >= 0 {
 		if len(body) >= threshold {
-			prefix.vi(int32(len(body)))
+			prefix = binary.AppendUvarint(prefix, uint64(uint32(len(body))))
 			var out bytes.Buffer
 			z := zlib.NewWriter(&out)
 			if _, err := z.Write(body); err != nil {
@@ -277,8 +278,12 @@ func frame(body packet, threshold int) (packet, error) {
 	if n > maxFrame {
 		return nil, errInvalid
 	}
-	out := make(packet, 0, n+3)
-	out.vi(int32(n))
-	out = append(out, prefix...)
-	return append(out, body...), nil
+	dst = binary.AppendUvarint(dst, uint64(uint32(n)))
+	dst = append(dst, prefix...)
+	return append(dst, body...), nil
+}
+
+func frame(body packet, threshold int) (packet, error) {
+	out, err := appendFrame(make([]byte, 0, len(body)+4), body, threshold)
+	return packet(out), err
 }

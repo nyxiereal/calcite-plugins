@@ -12,8 +12,9 @@ type attackSpeed float32
 type attackCharge struct{}
 type armSwing struct{ animate, miss, touch bool }
 type swingQueue struct {
-	pending             bool
-	ignoreAnimate, next uint64
+	pending   bool
+	hasSwing  bool
+	lastSwing uint64
 }
 
 func piercingWeapon(s items.Stack) bool {
@@ -32,21 +33,24 @@ func piercingWeapon(s items.Stack) bool {
 
 // Windows can send Animate first. Touch repeats it up to two ticks after a miss.
 func (q *swingQueue) accept(now uint64, e armSwing) bool {
+	if q.hasSwing && now < q.lastSwing {
+		q.hasSwing = false
+	}
 	if e.animate {
-		q.pending = now >= q.ignoreAnimate
+		q.pending = !q.hasSwing || now-q.lastSwing >= 3
 		return false
 	}
 	q.pending = false
-	q.ignoreAnimate = now + 3
-	if now < q.next {
+	if q.hasSwing && now == q.lastSwing {
 		return false
 	}
-	q.next = now + 1
+	q.hasSwing = true
+	q.lastSwing = now
 	return true
 }
 
 func (a *blockActions) swing(e armSwing) {
-	if !a.swings.accept(a.clock, e) || a.dead || a.joined.GameMode == 3 {
+	if !a.swings.accept(a.inputTick(), e) || a.dead || a.joined.GameMode == 3 {
 		return
 	}
 	if a.using.shield {

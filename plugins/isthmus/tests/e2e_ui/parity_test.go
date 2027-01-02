@@ -3,6 +3,7 @@
 package ui
 
 import (
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -103,6 +104,7 @@ func TestMobTeam(t *testing.T) {
 	b.command(`execute at @p run summon cow ~ ~ ~1 {NoAI:1b}`)
 	b.command(`execute at @p run summon cow ~ ~ ~2 {NoAI:1b,CustomName:"Daisy",CustomNameVisible:1b}`)
 	var cow uint64
+	known := make(map[uint64]p.EntityMetadata) // later packets only carry what changed
 	waitName := func(what, want string, always byte) {
 		b.until(what, func(pk packet.Packet) bool {
 			var id uint64
@@ -113,8 +115,12 @@ func TestMobTeam(t *testing.T) {
 					return false
 				}
 				id, m = v.EntityRuntimeID, v.EntityMetadata
+				known[id] = m
 			case *packet.SetActorData:
-				id, m = v.EntityRuntimeID, v.EntityMetadata
+				if id, m = v.EntityRuntimeID, known[v.EntityRuntimeID]; m == nil {
+					return false
+				}
+				maps.Copy(m, v.EntityMetadata)
 			default:
 				return false
 			}

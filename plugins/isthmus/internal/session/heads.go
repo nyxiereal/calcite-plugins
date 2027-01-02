@@ -134,7 +134,9 @@ func init() {
 				helmet = current
 				equip(selfID, s.helmetTexture(current))
 			}
-			m.Tick(s.pos.Pos, s.block)
+			if !s.backlogged() {
+				m.Tick(s.pos.Pos, s.block)
+			}
 		})
 		on(s, func(r worldReset) {
 			equip(selfID, heads.Texture{})

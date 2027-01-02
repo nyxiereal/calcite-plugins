@@ -53,18 +53,19 @@ func (a *actors) predict() {
 		if !v.visible || v.vehicle != nil || q.retrieved {
 			continue
 		}
+		bobber := v.state.Type.Java == "minecraft:fishing_bobber"
+		// Avoid extrapolating stale velocity indefinitely after tracking stops.
+		if !bobber && (v.moved || q.ticks >= 60) {
+			continue
+		}
 		pos := v.motion.Position
 		at := cellAt(pos)
 		water := a.blockName(at) == "minecraft:water"
-		if v.state.Type.Java == "minecraft:fishing_bobber" {
+		if bobber {
 			a.hookWater(v, q, at, water)
-			if q.hover != 0 {
+			if q.hover != 0 || v.moved || q.ticks >= 60 {
 				continue
 			}
-		}
-		// Avoid extrapolating stale velocity indefinitely after tracking stops.
-		if v.moved || q.ticks >= 60 {
-			continue
 		}
 		q.ticks++
 		drag := float32(.6)
@@ -126,7 +127,7 @@ func (a *actors) hookWater(v *actor, q *prediction, at model.BlockPos, water boo
 	if water && !q.water && !v.state.Silent() {
 		d := v.motion.Velocity
 		vol := min(1, .2*math.Sqrt(float64(.2*(d[0]*d[0]+d[2]*d[2])+d[1]*d[1])))
-		a.send(&packet.PlaySound{SoundName: "random.splash", Position: v.motion.Position, Volume: float32(vol), Pitch: 1 + .3*rand.Float32(), LoopCount: -1})
+		a.send(&packet.PlaySound{SoundName: "random.splash", Position: v.motion.Position, Volume: float32(vol), Pitch: 1 + .3*rand.Float32()})
 	}
 	q.water = water
 	height := float32(0)

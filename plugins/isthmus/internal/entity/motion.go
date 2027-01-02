@@ -120,7 +120,14 @@ func (s *State) StepMotion(m *Motion, ground, water bool, friction float32) bool
 	return true
 }
 
+// A happy ghast flies slowly and turns wide, so the client can show it 0.4 s late. That hides the short pauses of a
+// phone's connection, which otherwise stop it and then throw it forward.
+const ghastTicks = 8
+
 func (t Type) Interpolation(localMount bool) uint64 {
+	if localMount && t.name() == "happy_ghast" {
+		return ghastTicks
+	}
 	if localMount || t.PredictMotion() {
 		return 1
 	}

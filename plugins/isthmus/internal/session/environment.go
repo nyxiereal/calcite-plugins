@@ -49,7 +49,7 @@ func installEnvironment(s *session) {
 
 	var day dayClock
 	speed := float64(20)
-	var frozen, manual bool
+	var frozen, manual, timeDirty bool
 	var steps int32
 	clockMode := func() {
 		sync := frozen || speed != 20 || day.known && day.rate != 1
@@ -58,10 +58,15 @@ func installEnvironment(s *session) {
 			rule("dodaylightcycle", !manual)
 		}
 	}
-	on(s, func(java.Joined) { day = dayClock{}; speed, frozen, steps = 20, false, 0 })
+	on(s, func(java.Joined) { day = dayClock{}; speed, frozen, steps, timeDirty = 20, false, 0, false })
 	on(s, func(e java.Time) {
 		now := day.update(e)
 		clockMode()
+		if s.backlogged() {
+			timeDirty = true
+			return
+		}
+		timeDirty = false
 		s.send(&packet.SetTime{Time: now})
 	})
 	on(s, func(e java.TickingState) {
@@ -70,6 +75,10 @@ func installEnvironment(s *session) {
 	})
 	on(s, func(e java.TickingStep) { steps = max(0, e.Steps) })
 	on(s, func(tick) {
+		if timeDirty && !s.backlogged() {
+			timeDirty = false
+			s.send(&packet.SetTime{Time: day.time()})
+		}
 		if !manual || !day.known || day.rate == 0 {
 			return
 		}
@@ -84,6 +93,11 @@ func installEnvironment(s *session) {
 		last := day.time()
 		day.current += day.rate * delta
 		if now := day.time(); now != last {
+			if s.backlogged() {
+				timeDirty = true
+				return
+			}
+			timeDirty = false
 			s.send(&packet.SetTime{Time: now})
 		}
 	})

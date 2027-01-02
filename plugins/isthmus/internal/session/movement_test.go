@@ -213,3 +213,137 @@ func TestFlightAfterDeath(t *testing.T) {
 	pk.InputData.Set(packet.InputFlagStartFlying)
 	d.receive(pk, d.moves)
 }
+
+func TestTeleportBurstsAndStaleInput(t *testing.T) {
+	d := driveSession(t, &java.Client{})
+	d.join()
+	d.spawn()
+	var teleports, responses int
+	d.writePacket = func(pk packet.Packet) error {
+		d.rules.check(pk)
+		switch pk.(type) {
+		case *packet.MovePlayer:
+			teleports++
+		case *packet.ItemStackResponse:
+			responses++
+		}
+		return nil
+	}
+	// Trigger a server teleport.
+	d.handle(java.Position{Sequence: 2, Pos: model.Vec3{X: 10, Y: 64, Z: 10}})
+	if teleports != 1 || !d.teleportPending {
+		t.Fatalf("expected 1 teleport and pending flag, got %d %v", teleports, d.teleportPending)
+	}
+	// 25 stale pre-teleport packets within <1s must NOT resend a second teleport.
+	for i := uint64(1); i <= 25; i++ {
+		pk := &packet.PlayerAuthInput{Tick: i, Position: eyes(model.Vec3{X: 0, Y: 64, Z: 0}), InputData: protocol.NewInputFlags(packet.InputFlagCount)}
+		if i == 5 {
+			pk.ItemStackRequest = protocol.Option(protocol.ItemStackRequest{RequestID: -7})
+			pk.BlockActions = protocol.Option([]protocol.PlayerBlockAction{{Action: protocol.PlayerActionStartBreak, BlockPos: protocol.BlockPos{0, 63, 0}, Face: 1}})
+		}
+		if d.receive(pk, d.moves) {
+			t.Fatalf("stale pre-teleport input %d counted as a forwarded move", i)
+		}
+	}
+	if teleports != 1 {
+		t.Fatalf("premature teleport resend during burst: %d", teleports)
+	}
+	if responses != 1 {
+		t.Fatalf("expected exactly 1 ItemStackResponse during teleport, got %d", responses)
+	}
+	// HandledTeleport must get through even when moves has 0 tokens.
+	emptyMoves := rate.NewLimiter(0, 0)
+	ack := &packet.PlayerAuthInput{Tick: 26, Position: eyes(model.Vec3{X: 10, Y: 64, Z: 10}), InputData: protocol.NewInputFlags(packet.InputFlagCount)}
+	ack.InputData.Set(packet.InputFlagHandledTeleport)
+	if !d.receive(ack, emptyMoves) || d.teleportPending {
+		t.Fatalf("teleport ack dropped under empty moves: pending=%v", d.teleportPending)
+	}
+	// Overflow input past moves credit must still answer ItemStackRequest exactly once.
+	overflow := &packet.PlayerAuthInput{
+		Tick:             27,
+		Position:         eyes(model.Vec3{X: 11, Y: 64, Z: 10}),
+		InputData:        protocol.NewInputFlags(packet.InputFlagCount),
+		ItemStackRequest: protocol.Option(protocol.ItemStackRequest{RequestID: -9}),
+	}
+	overflow.InputData.Set(packet.InputFlagStartSneaking)
+	if d.receive(overflow, emptyMoves) {
+		t.Fatal("overflow move should not consume peak")
+	}
+	if responses != 2 {
+		t.Fatalf("expected 2 ItemStackResponses, got %d", responses)
+	}
+	// worldReset must clear pendingFlags so old edges do not leak across respawn.
+	d.reset(true)
+	if d.pendingFlags != [len(transitions)]int{} {
+		t.Fatalf("pendingFlags survived reset: %v", d.pendingFlags)
+	}
+}
+
+func TestStaleStationaryInputCollapses(t *testing.T) {
+	d := driveSession(t, &java.Client{})
+	d.join()
+	d.spawn()
+	d.input = make(chan packet.Packet, 16)
+	pos := eyes(d.pos.Pos)
+	// Establish baseline stationary position.
+	first := &packet.PlayerAuthInput{Tick: 1, Position: pos, InputData: protocol.NewInputFlags(packet.InputFlagCount)}
+	if !d.receive(first, d.moves) {
+		t.Fatal("baseline move not forwarded")
+	}
+	// Queue a command behind stationary packets (simulating a 20s outage burst).
+	d.input <- &packet.CommandRequest{CommandLine: "/linkprobe"}
+	moves := rate.NewLimiter(0, 1)
+	for tick := uint64(2); tick <= 400; tick++ {
+		pk := &packet.PlayerAuthInput{Tick: tick, Position: pos, InputData: protocol.NewInputFlags(packet.InputFlagCount)}
+		if d.receive(pk, moves) {
+			t.Fatalf("stationary backlog tick %d was not collapsed", tick)
+		}
+	}
+	if moves.Tokens() < 1 {
+		t.Fatal("collapsed stationary packets consumed move tokens")
+	}
+	if d.clientTick != 400 {
+		t.Fatalf("clientTick did not advance: %d", d.clientTick)
+	}
+	// When the burst ends (input channel empty), the final packet forwards normally.
+	<-d.input
+	final := &packet.PlayerAuthInput{Tick: 401, Position: pos, InputData: protocol.NewInputFlags(packet.InputFlagCount)}
+	if !d.receive(final, moves) {
+		t.Fatal("final packet after burst did not forward")
+	}
+}
+
+func TestTeleportAnswersCannotBypassTheMovementLimit(t *testing.T) {
+	s := &session{teleportPending: true}
+	pk := &packet.PlayerAuthInput{InputData: protocol.NewInputFlags(packet.InputFlagCount)}
+	if s.lateAck(pk) {
+		t.Fatal("accepted a packet that answers no teleport")
+	}
+	pk.InputData.Set(packet.InputFlagHandledTeleport)
+	passed := 0
+	for range 100 {
+		if s.lateAck(pk) {
+			passed++
+		}
+	}
+	if passed != 3 {
+		t.Fatalf("%d answers passed", passed)
+	}
+}
+
+func TestDismountDoesNotLeaveThePlayerSneaking(t *testing.T) {
+	d := driveSession(t, &java.Client{})
+	d.join()
+	d.spawn()
+	sneaking, seen := false, 0
+	on(d.session, func(e blockInput) { sneaking = e.input.Sneak; seen++ })
+	d.leavingVehicle = true
+	for i := uint64(1); i <= 3; i++ {
+		pk := &packet.PlayerAuthInput{Tick: i, Position: eyes(d.pos.Pos), MoveVector: [2]float32{0, 1}, InputData: protocol.NewInputFlags(packet.InputFlagCount)}
+		d.receive(pk, d.moves)
+		d.leavingVehicle = false
+	}
+	if seen != 3 || sneaking {
+		t.Fatalf("sneaking %t after %d inputs", sneaking, seen)
+	}
+}

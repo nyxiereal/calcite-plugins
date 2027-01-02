@@ -1,6 +1,6 @@
 id = "isthmus"
 name = "Isthmus"
-version = "0.1.0"
+version = "0.1.16"
 api_version = "1.22"
 capabilities = ["events", "live"]
 

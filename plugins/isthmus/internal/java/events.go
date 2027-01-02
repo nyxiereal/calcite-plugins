@@ -104,6 +104,7 @@ type PlayerMove struct {
 	Position
 	HeadYaw            float32
 	OnGround, Teleport bool
+	Forced             bool // a real teleport, not a routine position update
 }
 type EntityRemove struct{ EntityID int32 }
 type Disconnect struct{ Reason, Phase string }

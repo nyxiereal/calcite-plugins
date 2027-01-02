@@ -14,7 +14,7 @@ const (
 	pickup    = 0
 	throw     = 4
 	outside   = -999
-	maxClicks = 104
+	maxClicks = 512 // a whole stack from nine split ingredients
 )
 
 // The last slot is the cursor. Discard the whole plan if any action fails.
@@ -45,7 +45,8 @@ func bundle(a items.Stack) bool {
 
 func (c *clickPlan) cursor() int { return len(c.slots) - 1 }
 
-func (c *clickPlan) click(slot int, button int8, input int32) bool {
+// click also predicts the other slots that the click changes.
+func (c *clickPlan) click(slot int, button int8, input int32, others ...int) bool {
 	if len(c.clicks) >= maxClicks {
 		return false
 	}
@@ -54,6 +55,11 @@ func (c *clickPlan) click(slot int, button int8, input int32) bool {
 	if slot >= 0 {
 		if h, err := c.ctx.Hash(c.slots[slot]); err == nil {
 			k.Changed = []java.SlotChange{{Slot: int16(slot), Stack: h}}
+		}
+	}
+	for _, n := range others {
+		if h, err := c.ctx.Hash(c.slots[n]); err == nil {
+			k.Changed = append(k.Changed, java.SlotChange{Slot: int16(n), Stack: h})
 		}
 	}
 	c.clicks = append(c.clicks, k)

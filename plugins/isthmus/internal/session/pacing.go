@@ -9,6 +9,14 @@ import (
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/world"
 )
 
+func (t *terrain) clearPendingBlocks(cp model.ChunkPos) {
+	for pos := range t.pendingBlocks {
+		if pos.X>>4 == cp.X && pos.Z>>4 == cp.Z {
+			delete(t.pendingBlocks, pos)
+		}
+	}
+}
+
 func (s *session) queueColumn(e java.Chunk) {
 	t, pos := &s.terrain, e.Column.Pos
 	if !t.inView(pos) {
@@ -19,7 +27,8 @@ func (s *session) queueColumn(e java.Chunk) {
 		t.order = t.order[:0]
 	}
 	t.columns[pos] = e.Column
-	if !s.ready && pos == chunkOf(s.pos.Pos) && !s.bed.Backlogged() {
+	t.clearPendingBlocks(pos)
+	if !s.ready && pos == chunkOf(s.pos.Pos) && !s.backlogged() {
 		s.sendColumn(pos)
 	}
 }
@@ -32,6 +41,7 @@ func (s *session) unloadColumn(e java.Unload) {
 	}
 	delete(t.columns, e.Pos)
 	delete(t.replay, e.Pos)
+	t.clearPendingBlocks(e.Pos)
 }
 
 func (s *session) sendColumn(pos model.ChunkPos) {
@@ -65,10 +75,38 @@ func (t *terrain) nearest() model.ChunkPos {
 	}
 }
 
+func (s *session) flushPendingBlocks() {
+	t := &s.terrain
+	if len(t.pendingBlocks) == 0 || s.backlogged() {
+		return
+	}
+	changes := make([]model.BlockChange, 0, min(len(t.pendingBlocks), 256))
+	for pos, state := range t.pendingBlocks {
+		delete(t.pendingBlocks, pos)
+		cp := model.ChunkPos{X: pos.X >> 4, Z: pos.Z >> 4}
+		if _, queued := t.replay[cp]; queued || t.columns[cp] == nil {
+			continue
+		}
+		changes = append(changes, model.BlockChange{Pos: pos, State: state})
+		if len(changes) >= 256 {
+			break
+		}
+	}
+	changes = s.visibleChanges(changes)
+	if len(changes) == 1 {
+		s.send(s.blockUpdates(changes[0])...)
+	} else if len(changes) > 1 {
+		s.send(world.SectionUpdates(changes, s.joined.Dimension)...)
+	}
+}
+
 // Drain before spawn too. Calcite waits for the first batch acknowledgement
 // before it can send another batch containing the player's ground.
 func (s *session) drainTerrain() {
 	t := &s.terrain
+	if s.ready {
+		s.flushPendingBlocks()
+	}
 	if len(t.replay) == 0 && t.batches == 0 {
 		return
 	}
@@ -76,7 +114,7 @@ func (s *session) drainTerrain() {
 		if len(t.replay) == 0 {
 			break
 		}
-		if s.bed.Backlogged() {
+		if s.backlogged() {
 			t.pressured = true
 			return
 		}

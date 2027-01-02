@@ -25,6 +25,10 @@ const (
 	maxSendBytes    = 8 << 20
 	maxSendPackets  = 2048
 	maxBatchPackets = 128
+
+	batchDelay   = 4 * time.Millisecond
+	batchBytes   = 64 << 10
+	batchPackets = 512
 )
 
 var (
@@ -70,6 +74,13 @@ type Player struct {
 	spawned    bool
 	spawnTimer *time.Timer
 	cause      atomic.Pointer[error]
+	rejected   atomic.Pointer[rejection]
+}
+
+// rejection is the last packet of ours that the game said it can't read.
+type rejection struct {
+	at   time.Time
+	text string
 }
 
 // fail keeps the first reason, as closing makes every later read and write fail too.
@@ -77,6 +88,28 @@ func (p *Player) fail(err error) {
 	if !errors.Is(err, net.ErrClosed) && p.Context().Err() == nil {
 		p.cause.CompareAndSwap(nil, &err)
 	}
+}
+
+// Ended says how the client's side of the connection went away, for the log.
+func (p *Player) Ended() string {
+	// Phones drop the connection when the player switches to another app, so the device helps to explain it.
+	ended := fmt.Sprintf("%s, device %d", p.ended(), p.ClientData.DeviceOS)
+	if r := p.rejected.Load(); r != nil {
+		ended += fmt.Sprintf("; %s before that, its game rejected %s", time.Since(r.at).Round(100*time.Millisecond), r.text)
+	}
+	return ended
+}
+
+func (p *Player) ended() string {
+	if err := p.cause.Load(); err != nil && errors.Is(*err, io.EOF) {
+		return "the client said goodbye"
+	}
+	if c, ok := p.conn.(*peer); ok {
+		if reason := c.reason.Load(); reason != nil {
+			return *reason
+		}
+	}
+	return "the connection ended"
 }
 
 // Cause says why the bridge ended the connection. It is nil if the client left or the network failed.
@@ -124,9 +157,12 @@ func (p *Player) ReadPacket() (packet.Packet, error) {
 		_ = p.Close()
 		return nil, err
 	}
-	if ack, ok := pk.(*packet.SetLocalPlayerAsInitialised); ok {
+	switch pk := pk.(type) {
+	case *packet.PacketViolationWarning:
+		p.rejected.Store(&rejection{time.Now(), fmt.Sprintf("packet %d, severity %d, %s", pk.PacketID, pk.Severity, quote(pk.ViolationContext))})
+	case *packet.SetLocalPlayerAsInitialised:
 		p.spawnMu.Lock()
-		if p.spawned && ack.EntityRuntimeID == p.runtimeID {
+		if p.spawned && pk.EntityRuntimeID == p.runtimeID {
 			p.spawnTimer.Stop()
 		}
 		p.spawnMu.Unlock()
@@ -240,10 +276,20 @@ func (p *Player) SendQueue() (packets int, bytes int64) {
 	return len(p.send), bytes
 }
 
-// Backlogged leaves room for corrections and control traffic while terrain waits.
+// Keep each batch short while a slow link drains. One packet can exceed this target.
+func (p *Player) batchLimit() int {
+	if p != nil {
+		if c, ok := p.conn.(*peer); ok && c.slow.Load() {
+			return 16 << 10
+		}
+	}
+	return batchBytes
+}
+
+// Backlogged leaves room for corrections and control traffic after four batches.
 func (p *Player) Backlogged() bool {
 	packets, n := p.SendQueue()
-	return packets >= 128 || n >= 1<<20
+	return packets >= 128 || n >= int64(4*p.batchLimit())
 }
 
 // WritePacket copies the packet before returning. Disconnect slow readers instead of
@@ -288,13 +334,32 @@ func (p *Player) enqueue(out outgoing) error {
 
 func (p *Player) writeLoop() {
 	defer p.Close()
+	var batch [][]byte
 	for {
 		select {
 		case <-p.Context().Done():
 			return
 		case out := <-p.send:
-			err := p.enc.Encode([][]byte{out.data})
-			p.queued.Add(-int64(len(out.data)))
+			// Java sends a tick in many small packets. Together they compress to a fraction, and need far fewer
+			// network packets that can get lost and hold up everything after them.
+			limit := p.batchLimit()
+			if !out.disconnect && len(out.data) < limit {
+				time.Sleep(batchDelay)
+			}
+			batch, size := append(batch[:0], out.data), len(out.data)
+			for !out.disconnect && size < limit && len(batch) < batchPackets {
+				select {
+				case out = <-p.send:
+					batch = append(batch, out.data)
+					size += len(out.data)
+					continue
+				default:
+				}
+				break
+			}
+			err := p.enc.Encode(batch)
+			clear(batch)
+			p.queued.Add(-int64(size))
 			if err != nil {
 				return
 			}

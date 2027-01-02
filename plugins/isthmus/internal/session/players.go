@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/go-gl/mathgl/mgl32"
 	"github.com/google/uuid"
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/java"
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/skin"
@@ -57,6 +58,13 @@ func localSkin(id uuid.UUID) (protocol.Skin, bool) {
 type remotePlayer struct {
 	moved              bool
 	last               java.PlayerMove
+	hasSent            bool
+	sent               java.PlayerMove
+	sentCrawl          bool
+	sentSleep          bool
+	hasVelocity        bool
+	velocity           mgl32.Vec3
+	sentVel            mgl32.Vec3
 	crawling, sleeping bool
 }
 
@@ -107,8 +115,20 @@ func init() {
 		on(s, p.move)
 		on(s, p.pose)
 		on(s, func(e java.Velocity) {
-			if _, ok := p.visible[e.EntityID]; ok {
-				s.send(&packet.SetActorMotion{EntityRuntimeID: s.runtimeID(e.EntityID), Velocity: vector(e.Velocity)})
+			if v, ok := p.visible[e.EntityID]; ok {
+				vel := vector(e.Velocity)
+				if vel == v.sentVel || vel.LenSqr() < 1e-6 && v.sentVel.LenSqr() < 1e-6 {
+					return
+				}
+				if p.backlogged() {
+					v.velocity = vel
+					v.hasVelocity = true
+					p.movesPending = true
+					return
+				}
+				v.hasVelocity = false
+				v.sentVel = vel
+				s.send(&packet.SetActorMotion{EntityRuntimeID: s.runtimeID(e.EntityID), Velocity: vel})
 			}
 		})
 		on(s, func(e java.EntityRemove) { p.hide(e.EntityID) })
@@ -258,7 +278,7 @@ func (p *players) changeSkin(a wornSkin) {
 }
 
 func (p *players) flushSkins(now time.Time) {
-	if len(p.pending) == 0 || p.bed.Backlogged() {
+	if len(p.pending) == 0 || p.backlogged() {
 		return
 	}
 	for id, due := range p.pending {
@@ -294,7 +314,7 @@ func (p *players) move(e java.PlayerMove) {
 		return
 	}
 	v.queueMove(e)
-	if p.bed.Backlogged() {
+	if p.backlogged() {
 		p.movesPending = true
 		return
 	}
@@ -311,12 +331,19 @@ func (p *players) flushMoves() {
 	if !p.movesPending {
 		return
 	}
-	for _, v := range p.visible {
-		if p.bed.Backlogged() {
+	for id, v := range p.visible {
+		if p.backlogged() {
 			return
 		}
 		if v.moved {
 			p.sendMove(v)
+		}
+		if v.hasVelocity {
+			v.hasVelocity = false
+			if v.velocity != v.sentVel && !(v.velocity.LenSqr() < 1e-6 && v.sentVel.LenSqr() < 1e-6) {
+				v.sentVel = v.velocity
+				p.send(&packet.SetActorMotion{EntityRuntimeID: p.runtimeID(id), Velocity: v.velocity})
+			}
 		}
 	}
 	p.movesPending = false
@@ -326,6 +353,10 @@ func (p *players) sendMove(v *remotePlayer) {
 	e := v.last
 	v.last.Teleport = false
 	v.moved = false
+	if !e.Teleport && v.hasSent && e.Pos == v.sent.Pos && e.Rotation == v.sent.Rotation && e.HeadYaw == v.sent.HeadYaw && e.OnGround == v.sent.OnGround && v.crawling == v.sentCrawl && v.sleeping == v.sentSleep {
+		return
+	}
+	v.hasSent, v.sent, v.sentCrawl, v.sentSleep = true, e, v.crawling, v.sleeping
 	pk := movePlayer(p.runtimeID(e.EntityID), e.Position, e.HeadYaw, e.Teleport, e.OnGround)
 	if v.crawling {
 		pk.Pitch = 0

@@ -168,6 +168,11 @@ func (s *session) updateActor(e java.BlockEntityUpdate) {
 			s.send(&packet.UpdateBlock{Position: p.Position, NewBlockRuntimeID: world.NetworkID(id), Flags: packet.BlockUpdateNetwork})
 		}
 	}
+	if _, waits := s.terrain.pendingBlocks[be.Pos]; waits {
+		// Bedrock drops this data while it still shows the old block.
+		delete(s.terrain.pendingBlocks, be.Pos)
+		s.send(s.blockUpdates(model.BlockChange{Pos: be.Pos, State: state})...)
+	}
 	if !s.readingLectern(be.Pos) {
 		s.send(p)
 	}

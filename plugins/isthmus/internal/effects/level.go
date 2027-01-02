@@ -124,7 +124,7 @@ func (c Context) Level(id, data int32, pos mgl32.Vec3, global bool) []packet.Pac
 		out = append(out, &packet.LevelSoundEvent{SoundType: sound, Position: pos, ExtraData: -1, EntityType: emitters[id], EntityUniqueID: -1, DisableRelativeVolume: global})
 	}
 	if name := levelSounds[id]; name != "" {
-		play := &packet.PlaySound{SoundName: name, Position: pos, Pitch: 1, Volume: 1, LoopCount: -1, BypassListenerRangeCheck: global}
+		play := &packet.PlaySound{SoundName: name, Position: pos, Pitch: 1, Volume: 1, BypassListenerRangeCheck: global}
 		if id == 3011 || id == 3014 {
 			play.Pitch = .8 + rand.Float32()*.3
 		}

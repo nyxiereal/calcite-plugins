@@ -24,6 +24,8 @@ type pendingCraft struct {
 	times        int32
 	ttl          int
 	consumed     map[int]int32
+	use          map[int]int32       // what one craft takes from each input slot
+	filled       map[int]items.Stack // the slots this craft uses, as they are once the grid is filled
 }
 type craftDestination struct {
 	slot      int
@@ -70,6 +72,14 @@ func (i *inventory) crafting() {
 		if m := i.menu; i.ready && !i.blocked() && !m.gridAt.IsZero() && !time.Now().Before(m.gridAt) {
 			m.gridAt = time.Time{}
 			i.gridRecipe(true)
+		}
+		if m := i.menu; i.ready && !i.blocked() && !m.quiet.IsZero() && m.pending == nil && time.Now().After(m.quiet) {
+			m.quiet = time.Time{}
+			for n := range m.slots {
+				if m.gridSlot(n) {
+					i.sendSlot(m, n)
+				}
+			}
 		}
 		if c := i.menu.pending; c != nil {
 			c.ttl--
@@ -129,21 +139,21 @@ func (i *inventory) recipePackets() []packet.Packet {
 			}
 		}
 	}
-	i.products = make(map[uint32]p.ItemType)
+	i.products = make(map[uint32]craftRecipe)
 	// Removing a recipe locks it. The client keeps its definition until a full reload.
-	known := func(id uint32, key string, output []p.ItemStack) bool {
+	known := func(id uint32, key string, output []p.ItemStack, width int32, inputs []p.ItemDescriptorCount) bool {
 		old, ok := i.recipeIDs[id]
 		if key != "" && old == "" {
 			add.Recipes = append(add.Recipes, key)
 		}
 		i.recipeIDs[id] = key
 		if len(output) > 0 {
-			i.products[id] = output[0].ItemType
+			i.products[id] = craftRecipe{output: output[0].ItemType, width: int(width), inputs: inputs}
 		}
 		return ok
 	}
 	d.ShapedRecipes = slices.DeleteFunc(d.ShapedRecipes, func(r p.ShapedRecipe) bool {
-		return known(r.RecipeNetworkID, r.RecipeID, r.Output)
+		return known(r.RecipeNetworkID, r.RecipeID, r.Output, r.Width, r.Input)
 	})
 	furnace := false
 	d.ShapelessRecipes = slices.DeleteFunc(d.ShapelessRecipes, func(r p.ShapelessRecipe) bool {
@@ -152,13 +162,13 @@ func (i *inventory) recipePackets() []packet.Packet {
 		if r.Block == "stonecutter" {
 			key = ""
 		}
-		return known(r.RecipeNetworkID, key, r.Output)
+		return known(r.RecipeNetworkID, key, r.Output, 0, r.Input)
 	})
 	d.SmithingTransformRecipes = slices.DeleteFunc(d.SmithingTransformRecipes, func(r p.SmithingTransformRecipe) bool {
-		return known(r.RecipeNetworkID, "", []p.ItemStack{r.Result})
+		return known(r.RecipeNetworkID, "", []p.ItemStack{r.Result}, 0, nil)
 	})
 	d.SmithingTrimRecipes = slices.DeleteFunc(d.SmithingTrimRecipes, func(r p.SmithingTrimRecipe) bool {
-		return known(r.RecipeNetworkID, "", nil)
+		return known(r.RecipeNetworkID, "", nil, 0, nil)
 	})
 	i.indexRecipes(d)
 	data.Data = nil
@@ -202,7 +212,8 @@ func (r *inventoryRequest) craft(req p.ItemStackRequest) bool {
 	output, hasOutput := m.layout.Java(items.Slot{Container: p.ContainerCreatedOutput, Index: 50})
 	c.output = output
 	var id uint32
-	auto := false
+	var button int32
+	auto, fill := false, false
 	switch a := req.Actions[0].(type) {
 	case *p.CraftRecipeStackRequestAction:
 		id = a.RecipeNetworkID
@@ -304,13 +315,14 @@ func (r *inventoryRequest) craft(req p.ItemStackRequest) bool {
 			if !known {
 				return false
 			}
-			c.expected = r.products[id]
+			c.expected = r.products[id].output
 			switch ref.Station {
 			case "stonecutter":
 				if kind != p.ContainerTypeStonecutter || ref.Button < 0 || r.slots[0].ID != ref.StoneInput {
 					return false
 				}
-				r.command = func() error { return r.java.ContainerButton(m.id, ref.Button) }
+				button = ref.Button
+				r.command = func() error { m.cut = button; return r.java.ContainerButton(m.id, button) }
 			case "smithing_table":
 				if kind != p.ContainerTypeSmithingTable {
 					return false
@@ -319,17 +331,7 @@ func (r *inventoryRequest) craft(req p.ItemStackRequest) bool {
 				if kind != 255 && kind != p.ContainerTypeWorkbench {
 					return false
 				}
-				if auto {
-					r.placements = int(c.times)
-					r.command = func() error {
-						for range c.times {
-							if err := r.java.PlaceRecipe(m.id, ref.DisplayID, false); err != nil {
-								return err
-							}
-						}
-						return nil
-					}
-				}
+				fill = auto
 			default:
 				if !auto || holders[kind] != ref.Station {
 					return false
@@ -339,6 +341,7 @@ func (r *inventoryRequest) craft(req p.ItemStackRequest) bool {
 		}
 	}
 	c.consumed = make(map[int]int32)
+	r.consuming = c.consumed
 	for _, action := range req.Actions[1:] {
 		var src, dest p.StackRequestSlotInfo
 		var count byte
@@ -388,14 +391,64 @@ func (r *inventoryRequest) craft(req p.ItemStackRequest) bool {
 	if len(c.destinations) == 0 {
 		return r.command != nil
 	}
+	if fill {
+		before := slices.Clone(r.slots)
+		busy := make(map[int]bool, len(c.destinations)+len(c.consumed))
+		for _, d := range c.destinations {
+			busy[d.slot] = true
+		}
+		for n := range c.consumed {
+			busy[n] = true
+		}
+		var ok bool
+		if c.use, ok = r.fillGrid(r.products[id], c.times, c.consumed, busy); !ok {
+			return false
+		}
+		c.filled = make(map[int]items.Stack)
+		for n, s := range r.slots {
+			if !equalStack(before[n], s) {
+				c.filled[n] = s
+			}
+		}
+		// Java may still be answering the craft before this one. Its older view of these slots doesn't count.
+		for _, d := range c.destinations {
+			c.filled[d.slot] = r.slots[d.slot]
+		}
+		r.wait = &c
+		return true
+	}
+	c.use = perCraft(c.consumed, c.times)
 	if m.slots[output].stack.Count == 0 || r.command != nil && !c.matches(m.slots[output]) {
 		r.wait = &c
 		return true
 	}
-	if kind == p.ContainerTypeStonecutter {
+	// Right before it takes everything, the client selects the first recipe again for the input it is about to empty.
+	if kind == p.ContainerTypeStonecutter && m.cut == button {
 		r.command = nil
 	}
 	return r.finishCraft(c)
+}
+
+// perCraft says what each craft takes, or nil if the client's numbers don't divide evenly.
+func perCraft(consumed map[int]int32, times int32) map[int]int32 {
+	use := make(map[int]int32, len(consumed))
+	for n, count := range consumed {
+		if count%times != 0 {
+			return nil
+		}
+		use[n] = count / times
+	}
+	return use
+}
+
+// gridFilled says whether Java has worked through the clicks that filled the grid.
+func (c pendingCraft) gridFilled(m *inventoryMenu) bool {
+	for n, s := range c.filled {
+		if m.gridSlot(n) && n != c.output && !equalStack(m.slots[n].stack, s) {
+			return false
+		}
+	}
+	return true
 }
 
 func (c pendingCraft) matches(slot *inventorySlot) bool {
@@ -410,9 +463,14 @@ func (r *inventoryRequest) finishCraft(c pendingCraft) bool {
 	if out.Count == 0 || !c.matches(r.menu.slots[c.output]) {
 		return false
 	}
+	for n, s := range c.filled {
+		r.slots[n] = s
+	}
+	r.touched = c.filled
 	var total int32
 	for _, d := range c.destinations {
-		if d.id != r.menu.slots[d.slot].view.StackNetworkID {
+		_, touched := c.filled[d.slot]
+		if !touched && d.id != r.menu.slots[d.slot].view.StackNetworkID {
 			return false
 		}
 		total += d.count
@@ -423,11 +481,38 @@ func (r *inventoryRequest) finishCraft(c pendingCraft) bool {
 	r.consumed = c.consumed
 	// QUICK_MOVE repeats until Java runs out of ingredients. A pickup takes one result.
 	next := 0
-	for range c.times {
-		r.slots[c.output] = out
+	cursor := r.clickPlan.cursor()
+	for left := c.times; left > 0; left-- {
 		d := &c.destinations[next]
+		// Collect results on the cursor and put them down once. Two clicks per result would exceed the limit for a
+		// full stack.
+		if n := min(d.count/out.Count, left); n > 1 && d.slot != cursor && r.slots[cursor].Count == 0 && n*out.Count <= out.MaxCount() {
+			for range n {
+				if !r.takeCraft(&c, out) {
+					return false
+				}
+			}
+			if !r.place(d.slot, n*out.Count) {
+				return false
+			}
+			d.count -= n * out.Count
+			if d.count == 0 {
+				next++
+			}
+			left -= n - 1
+			continue
+		}
 		if d.count >= out.Count {
-			if !r.move(c.output, d.slot, out.Count) {
+			ok := false
+			if d.slot == cursor {
+				ok = r.takeCraft(&c, out)
+			} else if r.slots[cursor].Count == 0 {
+				ok = r.takeCraft(&c, out) && r.place(d.slot, out.Count)
+			} else {
+				r.slots[c.output] = out
+				ok = r.move(c.output, d.slot, out.Count)
+			}
+			if !ok {
 				return false
 			}
 			d.count -= out.Count
@@ -436,7 +521,7 @@ func (r *inventoryRequest) finishCraft(c pendingCraft) bool {
 			}
 			continue
 		}
-		if !r.take(c.output, out.Count) {
+		if r.slots[cursor].Count != 0 || !r.takeCraft(&c, out) {
 			return false
 		}
 		for left := out.Count; left > 0; {
@@ -458,7 +543,7 @@ func (r *inventoryRequest) finishCraft(c pendingCraft) bool {
 func (i *inventory) preview(m *inventoryMenu, n int) {
 	m.scheduleGrid(n)
 	c := m.pending
-	if c == nil || m != i.menu || n != c.output || m.slots[n].stack.Count == 0 || !c.matches(m.slots[n]) {
+	if c == nil || m != i.menu || n != c.output || m.slots[n].stack.Count == 0 || !c.matches(m.slots[n]) || !c.gridFilled(m) {
 		return
 	}
 	m.pending = nil
@@ -468,12 +553,35 @@ func (i *inventory) preview(m *inventoryMenu, n int) {
 		reply.Status = p.ItemStackResponseStatusOK
 	}
 	i.send(&packet.ItemStackResponse{Responses: []p.ItemStackResponse{reply}})
+	if !m.quiet.IsZero() {
+		m.quiet = time.Now().Add(250 * time.Millisecond)
+	}
 	i.sync()
+	i.resume()
+}
+
+// resume handles what the client asked for while the last recipe was waiting for Java.
+func (i *inventory) resume() {
+	batch := i.deferred
+	i.deferred = nil
+	for n, req := range batch {
+		if i.menu.pending != nil || i.refreshing() {
+			i.deferred = append(i.deferred, batch[n:]...)
+			return
+		}
+		i.requests([]p.ItemStackRequest{req})
+	}
 }
 
 func (i *inventory) cancelCraft() {
 	if c := i.menu.pending; c != nil {
 		i.menu.pending = nil
-		i.send(&packet.ItemStackResponse{Responses: []p.ItemStackResponse{{RequestID: c.request, Status: p.ItemStackResponseStatusError}}})
+		i.menu.quiet = time.Time{}
+		failed := []p.ItemStackResponse{{RequestID: c.request, Status: p.ItemStackResponseStatusError}}
+		for _, req := range i.deferred {
+			failed = append(failed, p.ItemStackResponse{RequestID: req.RequestID, Status: p.ItemStackResponseStatusError})
+		}
+		i.deferred = nil
+		i.send(&packet.ItemStackResponse{Responses: failed})
 	}
 }

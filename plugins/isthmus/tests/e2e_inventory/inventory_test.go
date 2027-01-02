@@ -46,15 +46,28 @@ func (b *bot) apply(pk packet.Packet) {
 			}
 		}
 	case *packet.CraftingData:
+		for _, r := range v.ShapedRecipes {
+			if r.Width == 1 && len(r.Input) == 2 && r.Output[0].NetworkID == itemID("stick") && ingredientName(r.Input[0]) == "minecraft:birch_planks" && ingredientName(r.Input[1]) == "minecraft:oak_planks" {
+				b.sticks = r.RecipeNetworkID
+			}
+		}
 		for _, r := range v.ShapelessRecipes {
 			if b.book != nil && r.Block == "crafting_table" && len(r.Input) == 2 && len(r.Output) == 1 {
 				b.book[r.Output[0].NetworkID] = r.RecipeNetworkID
 			}
-			if len(r.Output) == 1 && r.Output[0].NetworkID == itemID("oak_planks") {
+			if len(r.Output) == 1 && r.Output[0].NetworkID == itemID("oak_planks") && ingredientName(r.Input[0]) == "minecraft:oak_log" {
 				b.recipe = r.RecipeNetworkID
 			}
 		}
 	}
+}
+
+func ingredientName(in p.ItemDescriptorCount) string {
+	d, _ := in.Descriptor.(*p.DefaultItemDescriptor)
+	if d == nil {
+		return ""
+	}
+	return d.Name
 }
 
 func itemID(name string) int32 {
@@ -140,6 +153,13 @@ func (b *bot) takeOutput(to int, count byte) *p.TakeStackRequestAction {
 	return a
 }
 
+// consume names the ingredients of a craft, as the client always does.
+func (b *bot) consume(slot int, count byte) *p.ConsumeStackRequestAction {
+	a := &p.ConsumeStackRequestAction{}
+	a.Source, a.Count = b.ref(slot), count
+	return a
+}
+
 func TestCraft(t *testing.T) {
 	b := start(t)
 	b.command("recipe give @a minecraft:oak_planks")
@@ -154,7 +174,7 @@ func TestCraft(t *testing.T) {
 		v, ok := pk.(*packet.ContainerOpen)
 		return ok && v.ContainerType == 255
 	})
-	b.act(true, &p.AutoCraftRecipeStackRequestAction{RecipeNetworkID: b.recipe, NumberOfCrafts: 1}, b.takeOutput(1, 4))
+	b.act(true, &p.AutoCraftRecipeStackRequestAction{RecipeNetworkID: b.recipe, NumberOfCrafts: 1}, b.consume(0, 1), b.takeOutput(1, 4))
 	b.waitSlot(1, "oak_planks", 4)
 	b.verify("items entity @p hotbar.1 oak_planks[count=4] unless items entity @p hotbar.* oak_log")
 	b.command("recipe give @a minecraft:diamond_pickaxe")
@@ -192,12 +212,12 @@ func TestTrade(t *testing.T) {
 	b := start(t)
 	b.command("item replace entity @a hotbar.1 with emerald 1")
 	b.waitSlot(1, "emerald", 1)
-	b.command(`execute at @p run summon minecraft:villager ~ ~ ~2 {NoAI:1b,PersistenceRequired:1b,VillagerData:{profession:"minecraft:farmer",type:"minecraft:plains",level:1},Offers:{Recipes:[{buy:{id:"minecraft:emerald",count:1},sell:{id:"minecraft:bread",count:6},maxUses:12,xp:1}]}}`)
+	b.command(`execute at @p run summon minecraft:villager ~ ~ ~2 {NoAI:1b,CustomName:"Trader",PersistenceRequired:1b,VillagerData:{profession:"minecraft:farmer",type:"minecraft:plains",level:1},Offers:{Recipes:[{buy:{id:"minecraft:emerald",count:1},sell:{id:"minecraft:bread",count:6},maxUses:12,xp:1}]}}`)
 	var id uint64
 	b.until("villager", func(pk packet.Packet) bool {
 		b.apply(pk)
 		v, ok := pk.(*packet.AddActor)
-		if ok && (v.EntityType == "minecraft:villager" || v.EntityType == "minecraft:villager_v2") {
+		if ok && v.EntityMetadata[p.EntityDataKeyName] == "Trader" { // a village may have its own
 			id = v.EntityRuntimeID
 			return true
 		}
@@ -386,7 +406,7 @@ func TestQuickCraft(t *testing.T) {
 	if b.recipe == 0 {
 		b.until("oak planks recipe", func(pk packet.Packet) bool { b.apply(pk); return b.recipe != 0 })
 	}
-	b.act(true, &p.AutoCraftRecipeStackRequestAction{RecipeNetworkID: b.recipe, NumberOfCrafts: 3}, b.takeOutput(8, 12))
+	b.act(true, &p.AutoCraftRecipeStackRequestAction{RecipeNetworkID: b.recipe, NumberOfCrafts: 3}, b.consume(0, 3), b.takeOutput(8, 12))
 	b.until("shift-click result", func(pk packet.Packet) bool {
 		b.apply(pk)
 		for _, s := range b.slots {
@@ -397,6 +417,113 @@ func TestQuickCraft(t *testing.T) {
 		return false
 	})
 	b.verify("items entity @p hotbar.* oak_planks[count=12] if items entity @p hotbar.0 oak_log[count=5]")
+}
+
+// Bedrock can make one craft from two kinds of planks, and puts the result where an ingredient was.
+func TestCraftStackFromMixedPlanks(t *testing.T) {
+	b := start(t)
+	b.command("recipe give @a minecraft:stick")
+	b.command("item replace entity @a hotbar.0 with oak_planks 10")
+	b.waitSlot(0, "oak_planks", 10)
+	b.command("item replace entity @a hotbar.1 with birch_planks 30")
+	b.waitSlot(1, "birch_planks", 30)
+	b.command("item replace entity @a hotbar.2 with oak_planks 40")
+	b.waitSlot(2, "oak_planks", 40)
+	if b.sticks == 0 {
+		b.until("mixed stick recipe", func(pk packet.Packet) bool { b.apply(pk); return b.sticks != 0 })
+	}
+	take := b.takeOutput(0, 64)
+	take.Destination.StackNetworkID = b.request - 2
+	b.act(true, &p.AutoCraftRecipeStackRequestAction{RecipeNetworkID: b.sticks, NumberOfCrafts: 16}, b.consume(1, 16), b.consume(0, 10), b.consume(2, 6), take)
+	b.verify("items entity @p hotbar.0 stick[count=64] if items entity @p hotbar.1 birch_planks[count=14] if items entity @p hotbar.2 oak_planks[count=34]")
+}
+
+// The client selects the first recipe again right before it takes a whole stack of another one.
+func TestCutWholeStack(t *testing.T) {
+	b := start(t)
+	b.command("tp @a 12.5 -60 0.5 0 0")
+	b.until("teleport", func(pk packet.Packet) bool { v, ok := pk.(*packet.MovePlayer); return ok && v.Position[0] == 12.5 })
+	pos := p.BlockPos{12, -60, 2}
+	b.command("setblock 12 -60 2 stonecutter")
+	b.until("stonecutter", func(pk packet.Packet) bool {
+		v, ok := pk.(*packet.UpdateBlock)
+		return ok && v.Layer == 0 && v.Position == pos
+	})
+	b.command("item replace entity @a hotbar.1 with polished_deepslate 64")
+	b.waitSlot(1, "polished_deepslate", 64)
+	b.send(&packet.InventoryTransaction{TransactionData: &p.UseItemTransactionData{ActionType: p.UseItemActionClickBlock, BlockPosition: pos, BlockFace: 2, ClickedPosition: [3]float32{.5, .5, 0}}})
+	var window byte
+	b.until("stonecutter screen", func(pk packet.Packet) bool {
+		b.apply(pk)
+		v, ok := pk.(*packet.ContainerOpen)
+		if ok {
+			window = v.WindowID
+		}
+		return ok
+	})
+	a := &p.PlaceStackRequestAction{}
+	a.Source, a.Destination, a.Count = b.ref(1), p.StackRequestSlotInfo{Container: p.FullContainerName{ContainerID: p.ContainerStonecutterInput}, Slot: 3}, 64
+	b.act(true, a)
+	for index, recipe := range b.cutting {
+		if int32(recipe.Output[0].NetworkID) != itemID("deepslate_bricks") {
+			continue
+		}
+		b.send(&packet.ServerboundStonecutterSetRecipe{ContainerID: window, RecipeIndex: int32(index)})
+		b.until("bricks", func(pk packet.Packet) bool {
+			b.apply(pk)
+			v, ok := pk.(*packet.InventorySlot)
+			return ok && v.Slot == 50 && v.NewItem.Stack.NetworkID == itemID("deepslate_bricks")
+		})
+		b.send(&packet.ServerboundStonecutterSetRecipe{ContainerID: window})
+		b.act(true, &p.CraftRecipeStackRequestAction{RecipeNetworkID: recipe.RecipeNetworkID, NumberOfCrafts: 64}, b.takeOutput(8, 64))
+		b.verify("items entity @p hotbar.8 deepslate_bricks[count=64]")
+		return
+	}
+	t.Fatal("no recipe for bricks")
+}
+
+// A client on a slow link asks for the next craft before it hears about the last one, and names its items by request.
+func TestCraftAhead(t *testing.T) {
+	b := start(t)
+	b.command("recipe give @a minecraft:oak_planks")
+	b.command("item replace entity @a hotbar.0 with oak_log 8")
+	b.waitSlot(0, "oak_log", 8)
+	if b.recipe == 0 {
+		b.until("oak planks recipe", func(pk packet.Packet) bool { b.apply(pk); return b.recipe != 0 })
+	}
+	slot := func(n byte, id int32) p.StackRequestSlotInfo {
+		return p.StackRequestSlotInfo{Container: p.FullContainerName{ContainerID: p.ContainerCombinedHotBarAndInventory}, Slot: n, StackNetworkID: id}
+	}
+	logs, planks := b.ref(0).StackNetworkID, int32(0)
+	var ids []int32
+	for range 3 {
+		b.request -= 2
+		id := b.request
+		consume, place := &p.ConsumeStackRequestAction{}, &p.PlaceStackRequestAction{}
+		consume.Count, consume.Source = 1, slot(0, logs)
+		place.Count, place.Source, place.Destination = 4, p.StackRequestSlotInfo{Container: p.FullContainerName{ContainerID: p.ContainerCreatedOutput}, Slot: 50, StackNetworkID: id}, slot(8, planks)
+		b.send(&packet.ItemStackRequest{Requests: []p.ItemStackRequest{{RequestID: id, Actions: []p.StackRequestAction{&p.AutoCraftRecipeStackRequestAction{RecipeNetworkID: b.recipe, NumberOfCrafts: 1}, consume, place}}}})
+		ids, logs, planks = append(ids, id), id, id
+	}
+	for _, id := range ids {
+		b.until("craft response", func(pk packet.Packet) bool {
+			b.apply(pk)
+			v, ok := pk.(*packet.ItemStackResponse)
+			if !ok {
+				return false
+			}
+			for _, r := range v.Responses {
+				if r.RequestID == id {
+					if r.Status != p.ItemStackResponseStatusOK {
+						b.Fatalf("request %d was refused", id)
+					}
+					return true
+				}
+			}
+			return false
+		})
+	}
+	b.verify("items entity @p hotbar.8 oak_planks[count=12] if items entity @p hotbar.0 oak_log[count=5]")
 }
 
 func TestManualCraft(t *testing.T) {

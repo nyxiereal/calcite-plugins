@@ -3,6 +3,7 @@ package bedrock
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"time"
 
@@ -85,10 +86,13 @@ func (p *Player) startGame(ctx context.Context, d minecraft.GameData, schemas []
 	return errLimit
 }
 
+// A slow phone can spend minutes on "Loading Resources". The transport notices a dead client by itself.
+const loadLimit = 10 * time.Minute
+
 // Spawn releases the client once the ground is ready. ReadPacket observes
 // the acknowledgement without keeping the session from handling other packets.
 func (p *Player) Spawn() error {
-	return p.spawn(time.Minute)
+	return p.spawn(loadLimit)
 }
 
 func (p *Player) spawn(timeout time.Duration) error {
@@ -104,7 +108,10 @@ func (p *Player) spawn(timeout time.Duration) error {
 		return err
 	}
 	p.spawned = true
-	timer := time.AfterFunc(timeout, func() { _ = p.Close() })
+	timer := time.AfterFunc(timeout, func() {
+		p.fail(fmt.Errorf("the client did not finish loading in %s", timeout))
+		_ = p.Close()
+	})
 	p.spawnTimer = timer
 	context.AfterFunc(p.Context(), func() { timer.Stop() })
 	return nil

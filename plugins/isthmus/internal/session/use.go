@@ -2,6 +2,7 @@ package session
 
 import (
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/df-mc/dragonfly/server/item"
@@ -28,17 +29,21 @@ func (a *blockActions) useOn(hand int32, hit java.BlockHit, state uint32) {
 }
 
 type interaction struct {
-	tick uint64
-	pos  model.BlockPos
-	face int32
-	hand byte
-	slot int32
-}
-type activeUse struct {
-	item   int32
+	tick   uint64
+	pos    model.BlockPos
+	face   int32
 	hand   byte
 	slot   int32
-	shield bool
+	placed bool // the client already shows the block and took its item
+}
+type activeUse struct {
+	item           int32
+	hand           byte
+	slot           int32
+	shield         bool
+	started        bool
+	startClock     uint64
+	pendingRelease bool
 }
 
 func (a *blockActions) transaction(pk *packet.InventoryTransaction) {
@@ -54,6 +59,11 @@ func (a *blockActions) transaction(pk *packet.InventoryTransaction) {
 
 func (a *blockActions) release(action int32) {
 	if a.using.item == 0 {
+		return
+	}
+	// A quick bow shot or food tap arriving in one burst would cancel on Java if released on the start tick.
+	if action == java.ReleaseUse && a.using.started && !a.using.shield && a.using.startClock == a.clock {
+		a.using.pendingRelease = true
 		return
 	}
 	a.forward(a.java.Dig(action, model.BlockPos{}, 0, a.next()))
@@ -99,11 +109,21 @@ func finiteClick(v mgl32.Vec3) bool {
 	return true
 }
 
+func (a *blockActions) inputTick() uint64 {
+	if a.clientTick != 0 {
+		return a.clientTick
+	}
+	return a.clock
+}
+
 func (a *blockActions) duplicate(key interaction, held bool) bool {
 	last := a.lastUse
-	if last != nil && key.hand == last.hand && key.slot == last.slot {
+	if last != nil && key.hand == last.hand && key.slot == last.slot && key.tick >= last.tick {
 		// Bedrock can report a single click as both a block and an air transaction.
 		same := key.face < 0 || last.face < 0 || (key.face == last.face && key.pos == last.pos)
+		// Holding the button repeats a click that can't work yet, such as one below a jumping player. The one that
+		// places the block is new, however soon it follows.
+		same = same && (last.placed || !key.placed)
 		if same && (key.tick-last.tick < 3 || held && key.tick-last.tick < 4) {
 			return true
 		}
@@ -128,12 +148,63 @@ func staleCrossbow(actual, reported p.ItemStack) bool {
 	return count == 0
 }
 
+// refuse takes back what the client predicted for a click that Java never hears about.
+func (a *blockActions) refuse(u *p.UseItemTransactionData) {
+	if u.ActionType == p.UseItemActionClickBlock && u.BlockFace >= 0 && u.BlockFace <= 5 {
+		pos := javaPos(u.BlockPosition)
+		for _, at := range [2]model.BlockPos{pos, adjacent(pos, u.BlockFace)} {
+			if inReach(a.eye(), at, 16) {
+				a.restore(at)
+			}
+		}
+	}
+	if u.ClientPrediction == p.ClientPredictionSuccess && u.Hand <= 1 && u.HotBarSlot >= 0 && u.HotBarSlot <= 8 {
+		a.inventory.sendSlot(&a.inventory.own, useSlot(u.Hand, u.HotBarSlot))
+	}
+}
+
+func useSlot(hand byte, slot int32) int {
+	if hand == 1 {
+		return 45
+	}
+	return int(36 + slot)
+}
+
+// spentItem is an item the client took for a click. Java says nothing about the item if it refuses the click.
+type spentItem struct {
+	slot    int
+	id, seq int32
+	due     uint64
+}
+
+// Java can send the changed stack a tick after the acknowledgement.
+const spentGrace = 2
+
+func (a *blockActions) spend(hand byte, slot int32) {
+	n := useSlot(hand, slot)
+	if len(a.spent) < 64 {
+		a.spent = append(a.spent, spentItem{slot: n, id: a.inventory.player[n].view.StackNetworkID, seq: a.seq})
+	}
+}
+
+// returnSpent gives items back for clicks that Java acknowledged without taking anything.
+func (a *blockActions) returnSpent() {
+	for len(a.spent) > 0 {
+		e := a.spent[0]
+		if e.due == 0 || a.clock < e.due {
+			return
+		}
+		a.spent = a.spent[1:]
+		if a.inventory.player[e.slot].view.StackNetworkID == e.id && !slices.ContainsFunc(a.spent, func(next spentItem) bool { return next.slot == e.slot }) {
+			a.inventory.sendSlot(&a.inventory.own, e.slot)
+		}
+	}
+}
+
 func (a *blockActions) use(u p.UseItemTransactionData, rot model.Rotation) {
-	if a.dead || a.budget == 0 || u.Hand > 1 || u.HotBarSlot < 0 || u.HotBarSlot > 8 || !finiteClick(u.Position) || !finiteClick(u.ClickedPosition) || u.TriggerType > p.TriggerTypeSimulationTick {
+	if a.dead || u.Hand > 1 || u.HotBarSlot < 0 || u.HotBarSlot > 8 || !finiteClick(u.Position) || !finiteClick(u.ClickedPosition) || u.TriggerType > p.TriggerTypeSimulationTick {
 		return
 	}
-	a.budget--
-	pos := javaPos(u.BlockPosition)
 	if u.ActionType == p.UseItemActionBreakBlock {
 		if a.joined.GameMode == 1 {
 			a.action(p.PlayerActionCreativePlayerDestroyBlock, u.BlockPosition, u.BlockFace)
@@ -142,7 +213,13 @@ func (a *blockActions) use(u p.UseItemTransactionData, rot model.Rotation) {
 		}
 		return
 	}
-	key := interaction{tick: a.clock, hand: u.Hand, slot: u.HotBarSlot, face: -1}
+	pos := javaPos(u.BlockPosition)
+	if a.budget == 0 {
+		a.refuse(&u)
+		return
+	}
+	a.budget--
+	key := interaction{tick: a.inputTick(), hand: u.Hand, slot: u.HotBarSlot, face: -1}
 	var state uint32
 	switch u.ActionType {
 	case p.UseItemActionClickBlock:
@@ -151,11 +228,13 @@ func (a *blockActions) use(u p.UseItemTransactionData, rot model.Rotation) {
 		}
 		for _, c := range u.ClickedPosition {
 			if math.Abs(float64(c)-.5) >= 1.0000001 {
+				a.refuse(&u)
 				return
 			}
 		}
 		var ok bool
 		if state, ok = a.target(pos); !ok {
+			a.refuse(&u)
 			return
 		}
 		key.pos, key.face = pos, u.BlockFace
@@ -164,19 +243,17 @@ func (a *blockActions) use(u p.UseItemTransactionData, rot model.Rotation) {
 		return
 	}
 	if !a.selectSlot(u.HotBarSlot) {
+		a.refuse(&u)
 		return
 	}
-	slot := 36 + u.HotBarSlot
-	if u.Hand == 1 {
-		slot = 45
-	}
+	slot := useSlot(u.Hand, u.HotBarSlot)
 	actual := a.inventory.player[slot]
-	// A delayed click must not use a new item in the same slot.
-	if staleCrossbow(actual.view.Stack, u.HeldItem.Stack) || actual.view.Stack.ItemType != u.HeldItem.Stack.ItemType || u.HeldItem.StackNetworkID != 0 && actual.view.StackNetworkID != u.HeldItem.StackNetworkID {
-		a.inventory.sendSlot(&a.inventory.own, int(slot))
-		if key.face >= 0 {
-			a.restore(adjacent(pos, key.face))
-		}
+	info := world.Info(state)
+	key.placed = key.face >= 0 && u.ClientPrediction == p.ClientPredictionSuccess && actual.view.Stack.BlockRuntimeID != 0 && (!info.ConsumesClick || a.sneaking)
+	// A delayed click must not use a new item in the same slot, or reopen a window.
+	if a.inventory.settling() || staleCrossbow(actual.view.Stack, u.HeldItem.Stack) || !actual.matchesHeld(u.HeldItem) {
+		a.inventory.sendSlot(&a.inventory.own, slot)
+		a.refuse(&u)
 		return
 	}
 	// Shields are raised by sneak input. Treating a tap as use can leave one raised indefinitely.
@@ -184,6 +261,9 @@ func (a *blockActions) use(u p.UseItemTransactionData, rot model.Rotation) {
 		return
 	}
 	if a.duplicate(key, u.TriggerType == p.TriggerTypeSimulationTick) {
+		if key.placed {
+			a.spend(u.Hand, u.HotBarSlot)
+		}
 		return
 	}
 	if u.ActionType == p.UseItemActionUseAsAttack {
@@ -206,26 +286,33 @@ func (a *blockActions) use(u p.UseItemTransactionData, rot model.Rotation) {
 		return
 	}
 	dest := adjacent(pos, u.BlockFace)
-	if actual.view.Stack.BlockRuntimeID != 0 && !a.insideBorder(dest) && (!world.Info(state).ConsumesClick || a.sneaking) {
-		a.restore(dest)
+	if actual.view.Stack.BlockRuntimeID != 0 && !a.insideBorder(dest) && (!info.ConsumesClick || a.sneaking) {
+		a.refuse(&u)
 		return
 	}
 	if _, ok := a.block(dest); !ok && dest.Y == pos.Y {
+		a.refuse(&u)
 		return
 	}
 	v := u.ClickedPosition
 	hit := java.BlockHit{Pos: pos, Face: u.BlockFace, Cursor: model.Vec3{X: float64(v[0]), Y: float64(v[1]), Z: float64(v[2])}}
-	// A fast bridge click can arrive before Java confirms its supporting block.
-	if state == 0 && a.predictions[pos] != 0 && a.bridge == nil && actual.view.Stack.BlockRuntimeID != 0 && u.BlockFace >= 2 {
-		a.bridge = &bridgePlacement{key, hit, actual.stack.ID, u.BlockRuntimeID}
+	// A fast click on a new block can arrive before Java confirms that block.
+	if state == 0 && (a.predictions[pos] != 0 || a.bridgePending(pos)) && len(a.bridges) < maxBridges && actual.view.Stack.BlockRuntimeID != 0 {
+		if !key.placed {
+			return
+		}
+		if len(a.bridges) == 0 {
+			a.bridgeSince = a.clock
+		}
+		a.bridges = append(a.bridges, bridgePlacement{key, u, hit, actual.stack.ID})
 		return
 	}
-	if state == 0 || u.BlockRuntimeID != 0 && u.BlockRuntimeID != world.NetworkID(state) {
-		a.restore(pos)
-		a.restore(dest)
+	// The client may draw the clicked block a little differently, such as grass that Java has since turned to dirt.
+	// Refuse a click that could open something the client doesn't see, and one into a block the client has lost.
+	if state == 0 || u.BlockRuntimeID == world.NetworkID(0) || u.BlockRuntimeID != 0 && u.BlockRuntimeID != world.NetworkID(state) && info.ConsumesClick && !a.sneaking {
+		a.refuse(&u)
 		return
 	}
-	info := world.Info(state)
 	name := items.JavaName(actual.stack.ID)
 	eye := a.eye()
 	hit.Inside = inReach(eye, pos, 1e-6)
@@ -237,25 +324,32 @@ func (a *blockActions) use(u p.UseItemTransactionData, rot model.Rotation) {
 			a.rememberSound(hit, state, int32(u.Hand))
 		}
 		if u.ClientPrediction == p.ClientPredictionSuccess {
-			switch {
-			case name == "minecraft:bucket":
+			a.spend(u.Hand, u.HotBarSlot)
+			if name != "minecraft:milk_bucket" {
 				a.predict(pos)
-			case strings.HasSuffix(name, "_bucket") && name != "minecraft:milk_bucket", name == "minecraft:lily_pad", name == "minecraft:frogspawn":
 				a.predict(dest)
 			}
 		}
 		return
 	}
+	if key.face >= 0 && u.ClientPrediction == p.ClientPredictionFailure && u.TriggerType == p.TriggerTypeSimulationTick && actual.view.Stack.BlockRuntimeID != 0 && (!info.ConsumesClick || a.sneaking) {
+		// Java would answer that the spot is empty. By then the client may have placed the block, and would remove it.
+		return
+	}
 	a.useOn(int32(u.Hand), hit, state)
 	if u.ClientPrediction == p.ClientPredictionSuccess {
-		if info.ConsumesClick && !a.sneaking || actual.view.Stack.BlockRuntimeID == 0 || info.Name == "minecraft:water" {
-			a.predict(pos)
+		a.spend(u.Hand, u.HotBarSlot)
+		if key.placed && info.Name != "minecraft:water" {
+			a.predict(dest)
 		} else {
+			// Seeds, tools and buckets can change either block.
+			a.predict(pos)
 			a.predict(dest)
 		}
 	}
 }
 
+// rayUse says whether Java ignores a click on this block and uses the item in the air instead.
 func rayUse(name string, block world.BlockInfo, sneaking bool) bool {
 	if !sneaking && (block.ConsumesClick || strings.HasSuffix(block.Name, "cauldron")) {
 		return false
@@ -263,8 +357,17 @@ func rayUse(name string, block world.BlockInfo, sneaking bool) bool {
 	switch name {
 	case "minecraft:powder_snow_bucket", "minecraft:carrot", "minecraft:potato", "minecraft:glow_berries", "minecraft:sweet_berries":
 		return false
-	case "minecraft:bucket", "minecraft:glass_bottle", "minecraft:lily_pad", "minecraft:frogspawn", "minecraft:fishing_rod", "minecraft:ender_pearl", "minecraft:splash_potion", "minecraft:lingering_potion":
+	case "minecraft:bucket", "minecraft:glass_bottle", "minecraft:lily_pad", "minecraft:frogspawn", "minecraft:fishing_rod", "minecraft:ender_pearl", "minecraft:splash_potion", "minecraft:lingering_potion",
+		"minecraft:snowball", "minecraft:egg", "minecraft:blue_egg", "minecraft:brown_egg", "minecraft:wind_charge", "minecraft:experience_bottle",
+		"minecraft:writable_book", "minecraft:written_book", "minecraft:knowledge_book", "minecraft:map", "minecraft:elytra":
 		return true
+	case "minecraft:ender_eye":
+		return block.Name != "minecraft:end_portal_frame"
+	}
+	for _, worn := range []string{"_helmet", "_chestplate", "_leggings", "_boots", "bundle"} {
+		if strings.HasSuffix(name, worn) {
+			return true
+		}
 	}
 	if continuous(name) {
 		return true
@@ -292,7 +395,7 @@ func (a *blockActions) air(hand byte, stack items.Stack, rot model.Rotation) {
 		return
 	}
 	if continuous(name) {
-		a.using = activeUse{item: stack.ID, hand: hand, slot: a.heldSlot()}
+		a.using = activeUse{item: stack.ID, hand: hand, slot: a.heldSlot(), started: true, startClock: a.clock}
 	}
 }
 
@@ -307,11 +410,11 @@ func continuous(name string) bool {
 }
 
 func (a *blockActions) startUsing(rot model.Rotation) {
-	if a.using.item != 0 || a.budget == 0 {
+	if a.using.item != 0 || a.budget == 0 || a.inventory.settling() {
 		return
 	}
 	stack := a.held(false)
-	if a.handView(0).NBTData["chargedItem"] != nil || !continuous(items.JavaName(stack.ID)) || a.duplicate(interaction{tick: a.clock, face: -1, slot: a.heldSlot()}, false) {
+	if a.handView(0).NBTData["chargedItem"] != nil || !continuous(items.JavaName(stack.ID)) || a.duplicate(interaction{tick: a.inputTick(), face: -1, slot: a.heldSlot()}, false) {
 		return
 	}
 	a.budget--

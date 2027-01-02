@@ -152,3 +152,27 @@ func TestWindowProbeTimeout(t *testing.T) {
 		t.Fatal("late probe reopened an abandoned screen")
 	}
 }
+
+func TestSettling(t *testing.T) {
+	i, _ := windowTest(t)
+	horse, _ := items.Horse(0, -1)
+	if i.settling() {
+		t.Fatal("clicks ignored without a window")
+	}
+	i.openMenu(horse, 1, "", 100)
+	if !i.menu.opened || !i.settling() {
+		t.Fatal("a late click can reopen the window")
+	}
+	i.changed = time.Now().Add(-windowSettle)
+	if i.settling() {
+		t.Fatal("a lost window blocks clicks for good")
+	}
+	i.closeMenu(true)
+	if !i.settling() {
+		t.Fatal("a late click can open a window the client is still closing")
+	}
+	i.clientClose(&packet.ContainerClose{WindowID: i.closing.WindowID})
+	if i.settling() {
+		t.Fatal("the first click after a close is lost")
+	}
+}

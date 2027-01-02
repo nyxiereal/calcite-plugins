@@ -15,7 +15,7 @@ func TestComponent(t *testing.T) {
 		`{"translate":"custom","with":["one","two"],"fallback":"%2$s %1$s"}`:                                                       "two one",
 		`{"translate":"custom","with":["one","two"]}`:                                                                              "Custom one two",
 		`{"text":"site","click_event":{"action":"open_url","url":"https://example.org"}}`:                                          "site§b (https://example.org)",
-		`{"text":"help","click_event":{"action":"run_command","command":"/op"},"hover_event":{"action":"show_text","value":"hi"}}`: "help§7 (hi)",
+		`{"text":"help","click_event":{"action":"run_command","command":"/op"},"hover_event":{"action":"show_text","value":"hi"}}`: "help§7 (/op)",
 		`{"color":"green","bold":true,"text":"a","extra":[{"text":"b","bold":false}]}`:                                             "§a§la§r§ab",
 	} {
 		var v any

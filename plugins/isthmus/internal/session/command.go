@@ -167,6 +167,12 @@ func commandPacket(e java.Commands, registries map[string][]string) *packet.Avai
 		return &c.AvailableCommands
 	}
 	seen := map[string]bool{"isthmus": true, "help": true}
+	short := map[string]bool{}
+	for _, id := range e.Nodes[e.Root].Children {
+		if id >= 0 && int(id) < len(e.Nodes) {
+			short[strings.ToLower(e.Nodes[id].Name)] = true
+		}
+	}
 	for i, id := range e.Nodes[e.Root].Children {
 		if i >= 1024 || len(c.Commands) >= 256 {
 			break
@@ -180,6 +186,10 @@ func commandPacket(e java.Commands, registries map[string][]string) *packet.Avai
 		}
 		name := strings.ToLower(n.Name)
 		if seen[name] {
+			continue
+		}
+		// Java lists plugin:command beside command. The copies would use up the budget for an operator's long list.
+		if _, plain, ok := strings.Cut(name, ":"); ok && short[plain] {
 			continue
 		}
 		seen[name] = true
@@ -211,7 +221,7 @@ func commandPacket(e java.Commands, registries map[string][]string) *packet.Avai
 
 // Bound total work as well as output. A small graph can describe exponentially many paths.
 func (c *commandBuilder) walk(cmd *protocol.Command, id int32, path []int32, args []protocol.CommandParameter) {
-	if c.visits >= 4096 || len(path) >= 12 || len(cmd.Overloads) >= 16 || c.params+len(args) > 1024 || id < 0 || int(id) >= len(c.nodes) || slices.Contains(path, id) {
+	if c.visits >= 16384 || len(path) >= 12 || len(cmd.Overloads) >= 16 || c.params+len(args) > 4096 || id < 0 || int(id) >= len(c.nodes) || slices.Contains(path, id) {
 		return
 	}
 	c.visits++
@@ -229,7 +239,7 @@ func (c *commandBuilder) walk(cmd *protocol.Command, id int32, path []int32, arg
 		return
 	}
 	for i, next := range n.Children {
-		if i >= 64 || len(cmd.Overloads) >= 16 || c.visits >= 4096 {
+		if i >= 64 || len(cmd.Overloads) >= 16 || c.visits >= 16384 {
 			break
 		}
 		if next < 0 || int(next) >= len(c.nodes) || slices.Contains(path, next) {

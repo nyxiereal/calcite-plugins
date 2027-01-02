@@ -145,6 +145,9 @@ func TestActorBacklog(t *testing.T) {
 	v := a.all[42]
 	for i := 1; i <= 500; i++ {
 		a.move(java.EntityMove{EntityID: 42, Position: java.Position{Pos: model.Vec3{Z: float64(i)}}, Teleport: i == 1})
+		if i == 1 {
+			_ = v.state.Apply([]byte{0, 0, 1, 255})
+		}
 		v.metadata = true
 		v.velocity = true
 		v.motion.Velocity[2] = float32(i) / 500
@@ -173,8 +176,20 @@ func TestActorBacklog(t *testing.T) {
 			velocities++
 		}
 	}
-	if moves != 1 || metadata != 1 || velocities != 1 || len(a.dirty) != 0 {
+	if moves != 1 || metadata != 1 || velocities != 0 || len(a.dirty) != 0 {
 		t.Fatal(moves, metadata, velocities)
+	}
+	// A velocity-only update (without a concurrent MoveActorDelta) still collapses to one SetActorMotion.
+	*sent = nil
+	for i := 1; i <= 10; i++ {
+		v.velocity = true
+		v.motion.Velocity[2] = float32(i) / 10
+		a.dirty[v] = true
+		a.flushPending(blocked)
+	}
+	a.flush()
+	if len(*sent) != 1 || (*sent)[0].(*packet.SetActorMotion).Velocity[2] != 1 {
+		t.Fatalf("expected 1 collapsed SetActorMotion, got %v", *sent)
 	}
 	a.add(43, uuid.New(), 103, 0, java.Position{}, 0, false)
 	a.flushPending(blocked)

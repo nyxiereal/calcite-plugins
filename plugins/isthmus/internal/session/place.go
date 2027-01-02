@@ -6,9 +6,9 @@ import (
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/entity"
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/java"
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/model"
-	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/world"
 	"github.com/sandertv/gophertunnel/minecraft/protocol"
 	"github.com/sandertv/gophertunnel/minecraft/protocol/packet"
+	"golang.org/x/time/rate"
 )
 
 // Movement dispatches only after it accepts the input and sends sneaking changes.
@@ -37,27 +37,38 @@ type blockActions struct {
 	seq                                int32
 	predictions                        map[model.BlockPos]int32
 	budget                             int
+	feed                               *rate.Limiter
 	clock                              uint64
 	sneaking                           bool
 	shieldReady, hornReady, bookExpiry uint64
+	wakeReady                          uint64
 	moved                              bool
 	pendingMove                        bool
 	pose                               int32
 	reach                              float64
 	dig                                *excavation
-	queuedDig                          *digTarget
+	queuedDigs                         []digTarget
 	remote                             map[int32]cracks
 	effects                            [3]miningEffect
 	lastUse                            *interaction
 	using                              activeUse
-	bridge                             *bridgePlacement
+	bridges                            []bridgePlacement
+	bridgeSince                        uint64 // when the first of bridges came to the front
+	spent                              []spentItem
 }
+
+const (
+	actionBudgetCap = 48
+	maxQueuedDigs   = 4
+	maxBridges      = 16
+	bridgeWaitTicks = 20
+)
 
 func init() {
 	register(func(s *session) {
 		a := &blockActions{}
 		reset := func(worldReset) {
-			*a = blockActions{session: s, seq: a.seq, budget: 24, predictions: make(map[model.BlockPos]int32), remote: make(map[int32]cracks)}
+			*a = blockActions{session: s, seq: a.seq, budget: actionBudgetCap, feed: rate.NewLimiter(10, 8), predictions: make(map[model.BlockPos]int32), remote: make(map[int32]cracks)}
 		}
 		reset(worldReset{})
 		on(s, reset)
@@ -89,10 +100,17 @@ func init() {
 				}
 			}
 		})
-		on(s, func(e java.BlockAck) { a.ack(e.Sequence) })
+		on(s, func(e java.BlockAck) {
+			a.ack(e.Sequence)
+			// The next block of a fast bridge or pillar can go to Java as soon as its support stands.
+			a.continueBridge()
+		})
 		on(s, func(e java.Blocks) {
 			for _, c := range e.Changes {
 				a.confirmSound(c)
+				if state, ok := a.block(c.Pos); ok && state == c.State {
+					continue // Java repeats the blocks around every click. The acknowledgement settles the prediction.
+				}
 				delete(a.predictions, c.Pos)
 				if a.dig != nil && a.dig.pos == c.Pos && a.dig.state != c.State {
 					a.dig.predicted = false
@@ -112,7 +130,10 @@ func init() {
 			if a.swings.pending {
 				a.swing(armSwing{})
 			}
-			a.budget = min(24, a.budget+3)
+			a.budget = min(actionBudgetCap, a.budget+3)
+			if a.using.pendingRelease {
+				a.release(java.ReleaseUse)
+			}
 			a.mineTick()
 			if a.inventory.takeBook && a.clock >= a.bookExpiry {
 				a.inventory.takeBook = false
@@ -121,6 +142,7 @@ func init() {
 				a.shield(true)
 			}
 			a.continueBridge()
+			a.returnSpent()
 			a.moved = a.moved || a.pendingMove
 		})
 		on(s, func(e blockInput) {
@@ -142,6 +164,16 @@ func init() {
 				a.use(u, rot)
 			} else if e.p.InputData.Load(packet.InputFlagStartUsingItem) {
 				a.startUsing(rot)
+			}
+		})
+		on(s, func(e staleUse) { a.use(protocol.UseItemTransactionData(e), a.pos.Rotation) })
+		on(s, func(e staleStops) {
+			for _, act := range e.actions {
+				switch act.Action {
+				case protocol.PlayerActionAbortBreak, protocol.PlayerActionStopItemUseOn, protocol.PlayerActionStopSleeping,
+					protocol.PlayerActionStopBreak, protocol.PlayerActionPredictDestroyBlock:
+					a.action(act.Action, act.BlockPos, act.Face)
+				}
 			}
 		})
 		on(s, func(p *packet.PlayerAction) {
@@ -209,7 +241,7 @@ func adjacent(pos model.BlockPos, face int32) model.BlockPos {
 func (a *blockActions) next() int32 {
 	if a.seq == math.MaxInt32 {
 		clear(a.predictions)
-		a.sounds = nil
+		a.sounds, a.spent = nil, nil
 		a.seq = 0
 	}
 	a.seq++
@@ -230,6 +262,11 @@ func (a *blockActions) ack(seq int32) {
 	}
 	for len(a.sounds) > 0 && a.sounds[0].seq <= seq {
 		a.sounds = a.sounds[1:]
+	}
+	for n := range a.spent {
+		if e := &a.spent[n]; e.seq <= seq && e.due == 0 {
+			e.due = a.clock + spentGrace
+		}
 	}
 	for p, n := range a.predictions {
 		if n <= seq {
@@ -252,29 +289,40 @@ func (a *blockActions) restore(p model.BlockPos) {
 
 type bridgePlacement struct {
 	interaction
-	hit     java.BlockHit
-	item    int32
-	support uint32
+	use  protocol.UseItemTransactionData
+	hit  java.BlockHit
+	item int32
+}
+
+func (a *blockActions) bridgePending(pos model.BlockPos) bool {
+	for _, b := range a.bridges {
+		if adjacent(b.pos, b.face) == pos {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *blockActions) continueBridge() {
-	b := a.bridge
-	if b == nil {
-		return
+	for len(a.bridges) > 0 {
+		b := a.bridges[0]
+		if a.predictions[b.pos] != 0 && a.clock-a.bridgeSince < bridgeWaitTicks {
+			return
+		}
+		a.bridges = a.bridges[1:]
+		a.bridgeSince = a.clock
+		dest := adjacent(b.pos, b.face)
+		id, ok := a.target(b.pos)
+		if !ok || !a.insideBorder(dest) || id == 0 || a.heldSlot() != b.slot || a.held(b.hand == 1).ID != b.item || a.dig != nil {
+			a.refuse(&b.use)
+			continue
+		}
+		if _, ok := a.block(dest); !ok {
+			a.refuse(&b.use)
+			continue
+		}
+		a.useOn(int32(b.hand), b.hit, id)
+		a.spend(b.hand, b.slot)
+		a.predict(dest)
 	}
-	if a.predictions[b.pos] != 0 && a.clock-b.tick < 5 {
-		return
-	}
-	a.bridge = nil
-	dest := adjacent(b.pos, b.face)
-	id, ok := a.target(b.pos)
-	if !ok || !a.insideBorder(dest) || id == 0 || b.support != 0 && b.support != world.NetworkID(id) || a.heldSlot() != b.slot || a.held(b.hand == 1).ID != b.item || a.dig != nil {
-		a.restore(dest)
-		return
-	}
-	if _, ok := a.block(dest); !ok {
-		return
-	}
-	a.useOn(int32(b.hand), b.hit, id)
-	a.predict(dest)
 }

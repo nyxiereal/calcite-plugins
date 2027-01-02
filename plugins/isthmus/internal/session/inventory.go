@@ -1,6 +1,8 @@
 package session
 
 import (
+	"time"
+
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/items"
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/java"
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/world"
@@ -10,12 +12,26 @@ import (
 
 type heldChanged struct{}
 
+// clickBudget covers two whole stacks crafted from split ingredients. It fills up again in 16 ticks.
+const clickBudget = 2 * maxClicks
+
 type inventorySlot struct {
 	stack    items.Stack
 	view     p.ItemInstance
 	request  int32
 	previous [4]int32
+	recent   [4]int32 // prior IDs of the same stack after server consumption or durability wear
+	cooked   [4]int32 // prior IDs of the same stack after Java changed its count either way
 	contents *packet.InventoryContent
+	lost     *lostItem
+}
+
+// lostItem is what a slot held before Java changed it. Java takes items out of a slot for a moment while it works
+// through a recipe. The client's next request still names the request that put them there.
+type lostItem struct {
+	stack       items.Stack
+	id, request int32
+	at          time.Time
 }
 
 type inventory struct {
@@ -32,6 +48,10 @@ type inventory struct {
 	nextWindow   byte
 	takeBook     bool
 	closing      *packet.ContainerClose
+	deferred     []p.ItemStackRequest // sent while a recipe was still waiting for Java
+	changed      time.Time            // when a window last opened or closed
+	refreshAt    time.Time            // when Java last sent a whole window that the client hasn't got yet
+	refreshTicks int
 	latency      int64
 	lastBlock    p.BlockPos
 	lastEntity   int64
@@ -40,7 +60,7 @@ type inventory struct {
 	mounts       map[int32]int
 	recipes      items.RecipeBook
 	available    items.Recipes
-	products     map[uint32]p.ItemType
+	products     map[uint32]craftRecipe
 	recipeDirty  bool
 	recipeReload bool
 	recipeIDs    map[uint32]string
@@ -57,8 +77,9 @@ func init() {
 		i.listen()
 		i.containers()
 		i.crafting()
-		i.budget = 256
-		on(s, func(tick) { i.budget = min(i.budget+32, 256) })
+		i.budget = clickBudget
+		on(s, func(tick) { i.budget = min(i.budget+clickBudget/16, clickBudget) })
+		on(s, func(tick) { i.refresh() })
 		on(s, func(pk *packet.ItemStackRequest) { i.requests(pk.Requests) })
 		on(s, func(pk *packet.PlayerAuthInput) {
 			if r, ok := pk.ItemStackRequest.Value(); ok {

@@ -3,6 +3,7 @@ package text
 
 import (
 	"cmp"
+	"fmt"
 	"net/url"
 	"strings"
 	"unicode"
@@ -180,6 +181,18 @@ func (t tables) normalize(v any, depth int, budget *int) any {
 		// Keep the destination visible. Never execute commands embedded in chat.
 		if link, _ := click["url"].(string); click["action"] == "open_url" && link != x["text"] && SafeURL(link) {
 			extra = append(extra, map[string]any{"text": " (" + link + ")", "color": "aqua"})
+		}
+		// Bedrock chat can't be clicked. Name the command to type instead of a hint to click.
+		command, _ := click["command"].(string)
+		switch click["action"] {
+		case "run_command":
+			name, _, _ := strings.Cut(strings.TrimPrefix(command, "/"), " ")
+			if name != "" && !strings.Contains(fmt.Sprint(m["text"], extra), "/"+name) {
+				extra = append(extra, map[string]any{"text": " (/" + Clip(strings.TrimPrefix(command, "/"), 128) + ")", "color": "gray"})
+			}
+			hover = nil
+		case "suggest_command":
+			hover = nil
 		}
 		if hover["action"] == "show_text" && depth < 4 {
 			if h := next(hover["value"]); h != nil {

@@ -150,7 +150,7 @@ func init() {
 			b = newScoreboard(s.language)
 		})
 		on(s, func(tick) {
-			if !b.dirty {
+			if !b.dirty || s.backlogged() {
 				return
 			}
 			b.dirty = false

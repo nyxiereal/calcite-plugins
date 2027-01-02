@@ -117,9 +117,9 @@ func TestPluginTeleportRequest(t *testing.T) {
 	s.tp(b, 10.5, -60, 2.5, 0, 0)
 	a.stand(3)
 	b.stand(3)
-	a.command("tpa .Host")
+	a.command("tpa .Host ") // as a phone keyboard completes it
 	b.text("/tpaccept")
-	b.command("tpaccept .Guest")
+	b.command("tpaccept  .Guest ")
 	a.pos = until(a, func(m *packet.MovePlayer) bool {
 		return m.EntityRuntimeID == 1 && m.Position[0] == 10.5 && m.Position[2] == 2.5
 	}).Position

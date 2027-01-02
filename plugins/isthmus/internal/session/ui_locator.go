@@ -73,7 +73,7 @@ func init() {
 			clear(changes)
 		})
 		on(s, func(tick) {
-			if len(changes) > 0 {
+			if len(changes) > 0 && !s.backlogged() {
 				pk := &packet.LocatorBar{}
 				for id, w := range changes {
 					action := byte(p.WaypointActionAdd)

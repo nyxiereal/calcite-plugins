@@ -37,7 +37,7 @@ func (v *borderView) refresh() {
 	v.dispatch(&q)
 	v.show(q.bounds, v.resizeMillis > 0 && q.now.Sub(v.resizeStart).Milliseconds() < v.resizeMillis)
 	v.ticks++
-	if q.bounds != nil && v.ticks%10 == 0 {
+	if q.bounds != nil && v.ticks%10 == 0 && !v.backlogged() {
 		for _, point := range borderPoints(v.pos.Pos, q.bounds) {
 			v.send(&packet.LevelEvent{EventType: packet.LevelEventParticleLegacyEvent | packet.ParticleTypeRisingBorderDust, Position: point})
 		}

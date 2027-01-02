@@ -160,7 +160,7 @@ func (s *session) moveEntity(r *reader) error {
 	if !ok {
 		return r.err
 	}
-	p.Teleport = false
+	p.Teleport, p.Forced = false, false
 	switch id {
 	case 36:
 		switch r.varint() {
@@ -210,7 +210,7 @@ func (s *session) moveEntity(r *reader) error {
 	case 129:
 		p.Position = r.teleport(p.Position)
 		p.OnGround = r.bool()
-		p.Teleport = true
+		p.Teleport, p.Forced = true, true
 	}
 	r.check(p.valid())
 	if err := r.done(); err != nil {

@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"time"
 
+	"github.com/go-gl/mathgl/mgl32"
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/bedrock"
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/control"
 	"github.com/nyxiereal/calcite-plugins/plugins/isthmus/internal/java"
@@ -34,14 +35,34 @@ func moveLimits() (peak, moves *rate.Limiter) {
 }
 
 type tick struct{}
+type priorityTick struct{}
 type rawInput struct{ packet *packet.PlayerAuthInput }
+type staleStops struct{ actions []protocol.PlayerBlockAction }
+
+// staleUse is a click from an input whose movement Java won't get. The client has already shown its result.
+type staleUse protocol.UseItemTransactionData
 type worldReset struct{ KeepTerrain, RespawnInPlace bool }
 type spawned struct{}
 type worldStarted struct{}
 
+type authSnap struct {
+	valid      bool
+	pos        mgl32.Vec3
+	pitch, yaw float32
+	move       mgl32.Vec2
+	inputMode  uint32
+	bits       uint16
+}
+
 type session struct {
 	pendingBed                                *model.Vec3
+	sprinting                                 bool // as the client sees it, a round trip ahead of Java
 	pendingFlags                              [len(transitions)]int
+	teleportPending                           bool
+	lateAcks                                  int
+	leavingVehicle                            bool
+	movedThisInput                            bool
+	lastAuth                                  authSnap
 	playerState                               playerState
 	permissions                               playerPermissions
 	local                                     *actor
@@ -55,6 +76,7 @@ type session struct {
 	results                                   chan any
 	ctx                                       context.Context
 	bed                                       *bedrock.Player
+	backloggedFn                              func() bool
 	writePacket                               func(packet.Packet) error
 	java                                      *java.Client
 	config                                    control.Settings
@@ -98,6 +120,26 @@ func (s *session) runtimeID(id int32) uint64 {
 		return self
 	}
 	return uint64(uint32(id)) + 2
+}
+
+func (s *session) backlogged() bool {
+	if s.backloggedFn != nil {
+		return s.backloggedFn()
+	}
+	return s.bed.Backlogged()
+}
+
+// hardBacklogged leaves headroom for teleports, health, inventory answers and chat
+// while collapsing even mount movement during a multi-second outage.
+func (s *session) hardBacklogged() bool {
+	if s.backloggedFn != nil {
+		return s.backloggedFn()
+	}
+	if !s.bed.Backlogged() {
+		return false
+	}
+	packets, bytes := s.bed.SendQueue()
+	return packets >= 128 || bytes >= 128<<10
 }
 
 func (s *session) dispatch(v any) {
@@ -160,7 +202,7 @@ func Run(parent context.Context, p *bedrock.Player, c control.Settings, skins *s
 	}
 	s.loop()
 	if p.Context().Err() != nil {
-		if line := dropped(p.Cause(), s.initialised, time.Since(start)); line != "" {
+		if line := dropped(p.Cause(), p.Ended(), s.initialised, time.Since(start)); line != "" {
 			log(line)
 		}
 		return
@@ -174,17 +216,17 @@ func Run(parent context.Context, p *bedrock.Player, c control.Settings, skins *s
 	_ = p.Disconnect(s.reason)
 }
 
-// dropped describes an end worth a log line: one the bridge caused, or a client that left before it
-// was in the world, as it does after a packet it can't read.
-func dropped(cause error, initialised bool, after time.Duration) string {
+// dropped describes the end of a session. A client that left before it was in the world has often had a
+// packet it can't read.
+func dropped(cause error, ended string, initialised bool, after time.Duration) string {
 	after = after.Round(100 * time.Millisecond)
 	if cause != nil {
 		return fmt.Sprintf("Bedrock connection closed after %s: %v", after, cause)
 	}
 	if !initialised {
-		return fmt.Sprintf("Bedrock client left while joining, after %s", after)
+		return fmt.Sprintf("Bedrock client left while joining, after %s: %s", after, ended)
 	}
-	return ""
+	return fmt.Sprintf("Bedrock client left after %s: %s", after, ended)
 }
 
 func (s *session) loop() {
@@ -193,8 +235,9 @@ func (s *session) loop() {
 	defer clock.Stop()
 	for s.err == nil {
 		input := s.input
-		if s.ready && peak.Tokens() < 1 {
-			// Backpressure only the Bedrock reader. Java corrections and ticks must still run.
+		if s.ready && peak.Tokens() < 1 && moves.Tokens() >= 1 && !s.teleportPending {
+			// Backpressure only while valid moves are being paced at 2x speed.
+			// Overflow moves past Touchstone's credit collapse immediately so commands are not delayed.
 			input = nil
 		}
 		select {
@@ -219,10 +262,9 @@ func (s *session) loop() {
 		case result := <-s.results:
 			s.dispatch(result)
 		case pk := <-input:
-			if _, ok := pk.(*packet.PlayerAuthInput); ok && s.ready {
+			if s.receive(pk, moves) {
 				peak.Allow()
 			}
-			s.receive(pk, moves)
 		case now := <-clock.C:
 			if !s.connectTick(now) {
 				return
@@ -230,6 +272,9 @@ func (s *session) loop() {
 			if !s.ready && s.backend.until.IsZero() && now.After(s.deadline) {
 				s.reason = "Timed out waiting for terrain"
 				return
+			}
+			if s.ready {
+				s.dispatch(priorityTick{})
 			}
 			if s.positioned {
 				s.drainTerrain()
@@ -241,16 +286,115 @@ func (s *session) loop() {
 	}
 }
 
-func (s *session) receive(pk packet.Packet, moves *rate.Limiter) {
+func authBits(p *packet.PlayerAuthInput) uint16 {
+	f := p.InputData.Load
+	var bits uint16
+	for i, flag := range [...]int{
+		packet.InputFlagUp, packet.InputFlagDown, packet.InputFlagLeft, packet.InputFlagRight,
+		packet.InputFlagJumpDown, packet.InputFlagAutoJumpingInWater, packet.InputFlagJumping,
+		packet.InputFlagStartJumping, packet.InputFlagJumpCurrentRaw, packet.InputFlagAscend,
+		packet.InputFlagDescend, packet.InputFlagSneakDown, packet.InputFlagPersistSneak,
+		packet.InputFlagDescendBlock, packet.InputFlagSneakCurrentRaw, packet.InputFlagHorizontalCollision,
+	} {
+		if f(flag) {
+			bits |= 1 << i
+		}
+	}
+	return bits
+}
+
+func snapshotAuth(p *packet.PlayerAuthInput) authSnap {
+	return authSnap{
+		valid:     true,
+		pos:       p.Position,
+		pitch:     p.Pitch,
+		yaw:       p.Yaw,
+		move:      p.MoveVector,
+		inputMode: p.InputMode,
+		bits:      authBits(p),
+	}
+}
+
+func (s *session) collapsibleInput(p *packet.PlayerAuthInput) bool {
+	if !s.ready || s.teleportPending || s.riding || !s.lastAuth.valid || len(s.input) == 0 {
+		return false
+	}
+	if _, ok := p.BlockActions.Value(); ok {
+		return false
+	}
+	if _, ok := p.ItemInteractionData.Value(); ok {
+		return false
+	}
+	if _, ok := p.ItemStackRequest.Value(); ok {
+		return false
+	}
+	f := p.InputData.Load
+	if f(packet.InputFlagStartUsingItem) || f(packet.InputFlagMissedSwing) || f(packet.InputFlagJumpPressedRaw) || f(packet.InputFlagHandledTeleport) {
+		return false
+	}
+	for _, pair := range transitions {
+		if f(pair[0]) || f(pair[1]) {
+			return false
+		}
+	}
+	if s.pendingFlags != [len(transitions)]int{} {
+		return false
+	}
+	a := s.lastAuth
+	return p.Position == a.pos && p.Pitch == a.pitch && p.Yaw == a.yaw && p.MoveVector == a.move && p.InputMode == a.inputMode && authBits(p) == a.bits
+}
+
+func (s *session) staleInput(pk *packet.PlayerAuthInput) {
+	if r, ok := pk.ItemStackRequest.Value(); ok && s.inventory != nil {
+		if s.ready {
+			s.inventory.requests([]protocol.ItemStackRequest{r})
+		} else if s.started {
+			s.send(&packet.ItemStackResponse{Responses: []protocol.ItemStackResponse{{RequestID: r.RequestID, Status: protocol.ItemStackResponseStatusError}}})
+		}
+	}
+	if s.ready {
+		if actions, ok := pk.BlockActions.Value(); ok && len(actions) > 0 && len(actions) <= 16 {
+			s.dispatch(staleStops{actions})
+		}
+		if use, ok := pk.ItemInteractionData.Value(); ok {
+			s.dispatch(staleUse(use))
+		}
+	}
+}
+
+// lateAck lets a few teleport answers past the movement limit, so that a burst cannot leave the player waiting.
+func (s *session) lateAck(pk *packet.PlayerAuthInput) bool {
+	if !s.teleportPending || s.lateAcks >= 3 || !pk.InputData.Load(packet.InputFlagHandledTeleport) {
+		return false
+	}
+	s.lateAcks++
+	return true
+}
+
+func (s *session) receive(pk packet.Packet, moves *rate.Limiter) bool {
 	switch pk := pk.(type) {
 	case *packet.PlayerAuthInput:
-		if !s.ready || !moves.Allow() {
+		if !s.ready {
 			s.mergeFlags(pk, false)
-			return
+			s.staleInput(pk)
+			return false
+		}
+		if s.collapsibleInput(pk) {
+			if pk.Tick > s.clientTick {
+				s.clientTick = pk.Tick
+			}
+			return false
+		}
+		if !moves.Allow() && !s.lateAck(pk) {
+			s.mergeFlags(pk, false)
+			s.staleInput(pk)
+			return false
 		}
 		s.mergeFlags(pk, true)
 		s.clientTick = pk.Tick
+		s.movedThisInput = false
 		s.dispatch(rawInput{pk})
+		return s.movedThisInput
 	case *packet.PlayerAction:
 		if s.ready {
 			s.dispatch(pk)
@@ -267,6 +411,7 @@ func (s *session) receive(pk packet.Packet, moves *rate.Limiter) {
 			s.dispatch(pk)
 		}
 	}
+	return false
 }
 
 func (s *session) readBedrock() {
@@ -287,6 +432,11 @@ func (s *session) readBedrock() {
 
 func (s *session) reset(keep bool) {
 	s.pendingBed = nil
+	s.clientTick = 0
+	s.pendingFlags = [len(transitions)]int{}
+	s.teleportPending = false
+	s.leavingVehicle = false
+	s.lastAuth = authSnap{}
 	s.ready, s.positioned, s.grounded = false, false, false
 	s.waiting = nil
 	s.waitingBytes = 0

@@ -33,16 +33,17 @@ import (
 type bot struct {
 	*testing.T
 	*minecraft.Conn
-	dir        string
-	supervisor int
-	console    io.Writer
-	lines      chan string
-	slots      [36]p.ItemInstance
-	cursor     p.ItemInstance
-	request    int32
-	recipe     uint32
-	book       map[int32]uint32
-	screen     bool
+	dir            string
+	supervisor     int
+	console        io.Writer
+	lines          chan string
+	slots          [36]p.ItemInstance
+	cursor         p.ItemInstance
+	request        int32
+	recipe, sticks uint32
+	book           map[int32]uint32
+	cutting        []p.ShapelessRecipe // what the stonecutter makes of polished deepslate
+	screen         bool
 }
 
 func (b *bot) check(err error) {
@@ -189,6 +190,14 @@ func (b *bot) until(what string, accept func(packet.Packet) bool) {
 		case *packet.ContainerClose:
 			b.screen = false
 		case *packet.CraftingData:
+			if v.ClearRecipes {
+				b.cutting = nil
+			}
+			for _, r := range v.ShapelessRecipes {
+				if in, ok := r.Input[0].Descriptor.(*p.DefaultItemDescriptor); ok && r.Block == "stonecutter" && in.Name == "minecraft:polished_deepslate" {
+					b.cutting = append(b.cutting, r)
+				}
+			}
 			if v.ClearRecipes && b.screen {
 				b.Fatal("recipe clear while screen is open")
 			}

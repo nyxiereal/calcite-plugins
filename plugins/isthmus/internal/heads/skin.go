@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"strconv"
+	"time"
 
 	"github.com/go-gl/mathgl/mgl32"
 	"github.com/google/uuid"
@@ -56,6 +57,20 @@ func skull(head protocol.Skin) protocol.Skin {
 	return out
 }
 
+func metadata(h *placed) protocol.EntityMetadata {
+	meta := protocol.NewEntityMetadata()
+	meta[protocol.EntityDataKeyScale] = float32(1.12)
+	if h.stand != nil {
+		meta[protocol.EntityDataKeyScale] = h.pose.Scale
+	}
+	meta[protocol.EntityDataKeyWidth] = float32(.001)
+	meta[protocol.EntityDataKeyHeight] = float32(.001)
+	if !h.revealAt.IsZero() {
+		meta.SetFlag(protocol.EntityDataKeyFlags, protocol.EntityDataFlagInvisible)
+	}
+	return meta
+}
+
 func (m *Manager) spawn(h *placed, head protocol.Skin) {
 	body := skull(head)
 	if body.SkinData == nil {
@@ -86,16 +101,14 @@ func (m *Manager) spawn(h *placed, head protocol.Skin) {
 		}
 	}
 	// Keep the actor at the block surface so the client samples daylight.
-	scale, pitch := float32(1.12), float32(0)
+	pitch := float32(0)
 	if h.stand != nil {
-		origin, yaw, pitch, scale = h.pose.Position, h.pose.Yaw, h.pose.Pitch, h.pose.Scale
+		origin, yaw, pitch = h.pose.Position, h.pose.Yaw, h.pose.Pitch
 	}
 	id := uuid.New()
 	unique := int64(h.runtime)
-	meta := protocol.NewEntityMetadata()
-	meta[protocol.EntityDataKeyScale] = scale
-	meta[protocol.EntityDataKeyWidth] = float32(.001)
-	meta[protocol.EntityDataKeyHeight] = float32(.001)
+	h.revealAt = time.Now().Add(loading)
+	meta := metadata(h)
 	m.send(&packet.PlayerList{Entries: []protocol.PlayerListEntry{{ActionType: protocol.PlayerListActionAdd, BuildPlatform: int32(protocol.DeviceUnknown), UUID: id, EntityUniqueID: unique, Skin: body}}})
 	m.send(&packet.AddPlayer{UUID: id, BuildPlatform: int32(protocol.DeviceUnknown), EntityRuntimeID: h.runtime, Position: origin, Pitch: pitch, Yaw: yaw, HeadYaw: yaw, EntityMetadata: meta, AbilityData: protocol.AbilityData{EntityUniqueID: unique, Layers: []protocol.AbilityLayer{{Type: protocol.AbilityLayerTypeBase, Abilities: protocol.AbilityCount - 1}}}})
 	m.send(&packet.PlayerList{Entries: []protocol.PlayerListEntry{{ActionType: protocol.PlayerListActionRemove, UUID: id}}})

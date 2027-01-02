@@ -107,3 +107,26 @@ func TestCommandRegistries(t *testing.T) {
 		t.Fatal(buf.Len())
 	}
 }
+
+// Java lists plugin:command beside command. An operator's list must still describe the last ones.
+func TestPluginCommandCopies(t *testing.T) {
+	e := java.Commands{Nodes: []java.CommandNode{{Redirect: -1}}}
+	add := func(name string) {
+		id := int32(len(e.Nodes))
+		e.Nodes[0].Children = append(e.Nodes[0].Children, id)
+		e.Nodes = append(e.Nodes, java.CommandNode{Kind: 1, Name: name, Redirect: -1, Children: []int32{id + 1}}, java.CommandNode{Kind: 2, Name: "target", Parser: "minecraft:entity", Redirect: -1, Executable: true})
+	}
+	for _, name := range []string{"calcentials:tpa", "tpa", "other:only"} {
+		add(name)
+	}
+	names := map[string]bool{}
+	for _, c := range availableCommands(e).Commands {
+		names[c.Name] = true
+		if c.Name == "tpa" && (len(c.Overloads) != 1 || c.Overloads[0].Parameters[0].Name != "target") {
+			t.Fatal(c.Overloads)
+		}
+	}
+	if !names["tpa"] || names["calcentials:tpa"] || !names["other:only"] {
+		t.Fatal(names)
+	}
+}
