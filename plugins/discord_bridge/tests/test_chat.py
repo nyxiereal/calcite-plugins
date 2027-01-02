@@ -188,10 +188,10 @@ def whitelist():
         server.wait_log(rf"Discord user ann_1 \({ANN}\) isn't allowed to use /whitelist")
 
         step("only a real player's name reaches the server")
-        for name in ("@a", "a b", "x\nop Maple_x_", ".Bedrock", "../maple_x_", "", "a" * 17):
+        for name in ("@a", "a b", "x\nop Maple_x_", "", "a" * 17):
             assert "isn't a Java Edition name" in add(name), name
         assert looked_up() == 0
-        assert add("Nobody_1") == r"There is no Java Edition player named Nobody\_1."
+        assert add("Nobody_1") == r"There is no Java Edition player named Nobody\_1. If they play on Bedrock, put a dot in front of the name: **.Nobody\_1**"
         for status in (500, 429, 403):
             discord.accounts_fail = status
             assert "can't be looked up now" in add("Maple_x_"), status
@@ -215,6 +215,8 @@ def whitelist():
         folder = lab.config_file.parent
         assert "Only those who may kick" in add("Oak Tree", messages, edition="bedrock")
         assert "Xbox gamertag" in add("Oak\nTree", edition="bedrock")
+        assert "Xbox gamertag" in add(".") and "Xbox gamertag" in add("..Oak")
+        assert r"**.Oak Tree**" in add("Oak Tree")
         assert not list(folder.glob("bedrock-*.request"))
         helper = runpy.run_path(str(ROOT / "tools/smp-whitelist"))
         uid = helper["floodgate_id"](12345)
@@ -222,8 +224,8 @@ def whitelist():
         get = Mock(side_effect=[OSError(), crafty, {}, {}, {}])
         path = server.folder / "whitelist.json"
         with patch.dict(helper["discord"].__globals__, LIST=path, get=get), ThreadPoolExecutor(1) as pool:
-            for expected in ("Saved", "Couldn't whitelist"):
-                reply = pool.submit(add, "oak tree", edition="bedrock")
+            for given, options, expected in ((".oak_tree", {}, "Saved"), ("oak tree", {"edition": "bedrock"}, "Couldn't whitelist")):
+                reply = pool.submit(add, given, **options)
                 request = wait(lambda: next(folder.glob("bedrock-*.request"), None), 3)
                 assert request.read_text() == "oak tree"
                 helper["discord"](folder)
@@ -239,6 +241,7 @@ def whitelist():
         lab.reload_config()
         wait(lambda: len(discord.commands["whitelist"]["options"]) == 1, 10)
         assert "isn't available" in add("Oak", edition="bedrock")
+        assert add(".Oak").startswith("That isn't a Java Edition name") and "Bedrock" not in add("Oak Tree")
         assert not list(folder.glob("bedrock-*.request"))
 
         step("turned off, it does nothing")

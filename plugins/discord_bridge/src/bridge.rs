@@ -639,7 +639,7 @@ impl Bridge {
             Kind::Lookup(listing) => {
                 let text = match answer.json()["name"].as_str() {
                     Some(name) if listing.name.eq_ignore_ascii_case(name) => self.add_to_whitelist(ctx, &listing, name),
-                    _ if answer.status == 204 => no_player(&listing.name),
+                    _ if answer.status == 204 => self.no_player(&listing.name),
                     _ => "The profile service didn't confirm that player name. Try again later.".into(),
                 };
                 self.finish(now, &listing, &text);
@@ -709,7 +709,7 @@ impl Bridge {
             Kind::Named(..) => {}
             Kind::Message(id, form) => self.message_failed(ctx, now, id, form, request, &answer),
             Kind::Lookup(listing) => {
-                let text = if answer.status == 404 { no_player(&listing.name) } else { format!("Minecraft's accounts can't be looked up now ({}).", answer.status) };
+                let text = if answer.status == 404 { self.no_player(&listing.name) } else { format!("Minecraft's accounts can't be looked up now ({}).", answer.status) };
                 self.finish(now, &listing, &text);
             }
             Kind::Roles(guild) => {
@@ -1092,8 +1092,8 @@ impl Bridge {
             }
             if self.config.whitelist.enabled {
                 let bedrock = self.config.whitelist.bedrock;
-                let description = if bedrock { "Java name or Xbox gamertag, including spaces" } else { "Their Java Edition name" };
-                let mut options = vec![json!({"name": "player", "description": description, "type": 3, "required": true, "min_length": 1, "max_length": 16})];
+                let description = if bedrock { "Java name, or a dot and the Xbox gamertag for Bedrock" } else { "Their Java Edition name" };
+                let mut options = vec![json!({"name": "player", "description": description, "type": 3, "required": true, "min_length": 1, "max_length": if bedrock { 17 } else { 16 }})];
                 if bedrock {
                     options.push(json!({"name": "edition", "description": "Minecraft edition (defaults to Java)", "type": 3,
                         "choices": [{"name": "Java", "value": "java"}, {"name": "Bedrock", "value": "bedrock"}]}));
@@ -1165,18 +1165,36 @@ impl Bridge {
             self.say(ctx, WARN, &format!("Discord user {who} isn't allowed to use /whitelist"));
             return Err("Only those who may kick, ban or time out members can add players.".into());
         }
-        let name = name.trim();
-        match edition {
-            "java" if !is_player_name(name) => return Err("That isn't a Java Edition name. They have up to 16 letters, digits and underscores.".into()),
-            "java" => {}
-            "bedrock" if self.config.whitelist.bedrock => {
-                if !(1..=16).contains(&name.chars().count()) || name.starts_with('.') || name.contains('/') || name.chars().any(char::is_control) {
-                    return Err("Enter the Xbox gamertag without the server's dot prefix.".into());
-                }
-            }
-            _ => return Err("That edition isn't available on this server.".into()),
+        let mut name = name.trim().to_owned();
+        let mut bedrock = edition == "bedrock";
+        // In the game and the log, a Bedrock name has a dot in front and underscores for spaces. No Java name has a dot.
+        if self.config.whitelist.bedrock && let Some(tag) = name.strip_prefix('.') {
+            name = tag.replace('_', " ").trim().to_owned();
+            bedrock = true;
         }
-        Ok(Listing { name: name.into(), bedrock: edition == "bedrock", who, interaction: interaction.id.get(), token: interaction.token.clone() })
+        if bedrock && !self.config.whitelist.bedrock || !matches!(edition, "java" | "bedrock") {
+            return Err("That edition isn't available on this server.".into());
+        }
+        if bedrock && (!(1..=16).contains(&name.chars().count()) || name.contains(['.', '/']) || name.chars().any(char::is_control)) {
+            return Err("That isn't an Xbox gamertag. They have up to 16 characters.".into());
+        }
+        if !bedrock && !is_player_name(&name) {
+            return Err(format!("That isn't a Java Edition name. They have up to 16 letters, digits and underscores.{}", self.bedrock_hint(&name)));
+        }
+        Ok(Listing { name, bedrock, who, interaction: interaction.id.get(), token: interaction.token.clone() })
+    }
+
+    /// How to add the name as a Bedrock player, for someone who forgot to choose the edition.
+    fn bedrock_hint(&self, name: &str) -> String {
+        let gamertag = !name.is_empty() && name.chars().count() <= 16 && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == ' ');
+        if !self.config.whitelist.bedrock || !gamertag {
+            return String::new();
+        }
+        format!(" If they play on Bedrock, put a dot in front of the name: **.{}**", escape(name, Allowed::default()))
+    }
+
+    fn no_player(&self, name: &str) -> String {
+        format!("There is no Java Edition player named {}.{}", escape(name, Allowed::default()), self.bedrock_hint(name))
     }
 
     fn check_bedrock(&mut self, ctx: Ctx, now: i64) {
@@ -1716,10 +1734,6 @@ fn moderates(permissions: Permissions) -> bool {
 /// Whether a Java Edition account can have the name. Such a name is also safe in a command.
 fn is_player_name(name: &str) -> bool {
     (1..=16).contains(&name.len()) && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-}
-
-fn no_player(name: &str) -> String {
-    format!("There is no Java Edition player named {}.", escape(name, Allowed::default()))
 }
 
 fn number(value: &Value) -> Option<u64> {
